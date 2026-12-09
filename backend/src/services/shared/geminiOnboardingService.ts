@@ -7,6 +7,78 @@ import { writeAuditLog } from './auditService';
 export const REQUIRED_GEMINI_MODEL = env.GEMINI_MODEL;
 export const REQUIRED_GEMINI_IMAGE_MODEL = env.GEMINI_IMAGE_MODEL;
 
+export const DEFAULT_COMPATIBLE_TEXT_MODELS = [
+  'gemini-2.5-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-2.0-flash',
+] as const;
+
+export const DEFAULT_COMPATIBLE_IMAGE_MODELS = [
+  'gemini-2.5-flash-image',
+  'gemini-3.1-flash-lite-image',
+  'gemini-nano-banana-2.1',
+  'gemini-3.1-flash-image',
+] as const;
+
+export type ModelPolicyMode = 'COMPATIBLE' | 'STRICT';
+
+export interface Round1ModelPolicy {
+  requiredTextModel: string;
+  textModelMode: ModelPolicyMode;
+  allowedTextModels: string[];
+  requiredImageModel: string;
+  imageModelMode: ModelPolicyMode;
+  allowedImageModels: string[];
+}
+
+function scrubSecrets(text: string): string {
+  return text.replace(/AIza[0-9A-Za-z\-_]{10,}/g, '[REDACTED_KEY]');
+}
+
+export async function resolveRound1ModelPolicy(): Promise<Round1ModelPolicy> {
+  let cfg: any = {};
+  try {
+    const { rows } = await pool.query<{ config_json: any }>(`SELECT config_json FROM rounds WHERE id = 1`);
+    cfg = rows[0]?.config_json ?? {};
+  } catch {
+    cfg = {};
+  }
+
+  const rawTextModel = cfg.required_text_model ?? cfg.requiredTextModel;
+  const requiredTextModel =
+    typeof rawTextModel === 'string' && rawTextModel.trim().length > 0 ? rawTextModel.trim() : REQUIRED_GEMINI_MODEL;
+  const textModelMode: ModelPolicyMode =
+    String(cfg.text_model_mode ?? cfg.textModelMode ?? 'COMPATIBLE').toUpperCase() === 'STRICT' ? 'STRICT' : 'COMPATIBLE';
+
+  const rawImageModel = cfg.required_image_model ?? cfg.requiredImageModel;
+  const requiredImageModel =
+    typeof rawImageModel === 'string' && rawImageModel.trim().length > 0 ? rawImageModel.trim() : REQUIRED_GEMINI_IMAGE_MODEL;
+  const imageModelMode: ModelPolicyMode =
+    String(cfg.image_model_mode ?? cfg.imageModelMode ?? 'COMPATIBLE').toUpperCase() === 'STRICT' ? 'STRICT' : 'COMPATIBLE';
+
+  const allowedTextModels =
+    textModelMode === 'STRICT'
+      ? [requiredTextModel]
+      : Array.from(new Set([requiredTextModel, ...DEFAULT_COMPATIBLE_TEXT_MODELS]));
+
+  const allowedImageModels =
+    imageModelMode === 'STRICT'
+      ? [requiredImageModel]
+      : Array.from(new Set([requiredImageModel, ...DEFAULT_COMPATIBLE_IMAGE_MODELS]));
+
+  return {
+    requiredTextModel,
+    textModelMode,
+    allowedTextModels,
+    requiredImageModel,
+    imageModelMode,
+    allowedImageModels,
+  };
+}
+
 function getDerivedAesKey(): Buffer {
   const masterSecret = env.GEMINI_KEY_ENCRYPTION_SECRET || env.SESSION_SECRET;
   return Buffer.from(
@@ -64,6 +136,8 @@ function classifyGoogleVerificationFailure(status: number, rawBodyText: string, 
   statusCode: number;
   code: string;
   message: string;
+  upstreamStatus: number;
+  upstreamMessage: string;
 } {
   let googleStatus = '';
   let googleReason = '';
@@ -81,13 +155,16 @@ function classifyGoogleVerificationFailure(status: number, rawBodyText: string, 
     googleMessage = rawBodyText.slice(0, 200);
   }
 
+  const safeUpstreamMsg = scrubSecrets((googleMessage || googleStatus || `HTTP ${status}`).trim()).slice(0, 240);
   const combined = `${googleStatus} ${googleReason} ${googleMessage}`.toUpperCase();
 
   if (status === 429 || combined.includes('RESOURCE_EXHAUSTED') || combined.includes('QUOTA') || combined.includes('RATE_LIMIT')) {
     return {
       statusCode: 429,
       code: 'API_QUOTA_EXHAUSTED',
-      message: `API quota is exhausted for this Gemini key. Check your Google AI Studio quota or generate a fresh key with available quota.`,
+      message: `API quota is exhausted for ${model} (${safeUpstreamMsg}). Check your Google AI Studio quota or generate a fresh key with available quota.`,
+      upstreamStatus: status,
+      upstreamMessage: safeUpstreamMsg,
     };
   }
 
@@ -99,7 +176,9 @@ function classifyGoogleVerificationFailure(status: number, rawBodyText: string, 
     return {
       statusCode: 403,
       code: 'MODEL_ACCESS_DENIED',
-      message: `This API key does not have access to the required Gemini 2.5 model (${model}).`,
+      message: `This API key does not have access to "${model}" (Google API: ${safeUpstreamMsg}).`,
+      upstreamStatus: status,
+      upstreamMessage: safeUpstreamMsg,
     };
   }
 
@@ -113,7 +192,9 @@ function classifyGoogleVerificationFailure(status: number, rawBodyText: string, 
     return {
       statusCode: 400,
       code: 'INVALID_API_KEY',
-      message: 'This Gemini API key is invalid, expired, or revoked. Generate a valid key in Google AI Studio and try again.',
+      message: `This Gemini API key is invalid, expired, or revoked (${safeUpstreamMsg}). Generate a valid key in Google AI Studio and try again.`,
+      upstreamStatus: status,
+      upstreamMessage: safeUpstreamMsg,
     };
   }
 
@@ -121,7 +202,9 @@ function classifyGoogleVerificationFailure(status: number, rawBodyText: string, 
     return {
       statusCode: 403,
       code: 'API_KEY_RESTRICTED',
-      message: `This API key is restricted or lacks permission for Gemini 2.5 (${model}). Verify key restrictions and Generative Language API access in Google AI Studio.`,
+      message: `This API key is restricted or lacks permission for "${model}" (${safeUpstreamMsg}). Verify key restrictions and Generative Language API access in Google AI Studio.`,
+      upstreamStatus: status,
+      upstreamMessage: safeUpstreamMsg,
     };
   }
 
@@ -129,23 +212,46 @@ function classifyGoogleVerificationFailure(status: number, rawBodyText: string, 
     return {
       statusCode: 502,
       code: 'VERIFICATION_SERVICE_ERROR',
-      message: `Google Gemini verification service is temporarily unavailable (HTTP ${status}). Please retry in a moment.`,
+      message: `Google Gemini verification service is temporarily unavailable (HTTP ${status}: ${safeUpstreamMsg}). Please retry in a moment.`,
+      upstreamStatus: status,
+      upstreamMessage: safeUpstreamMsg,
     };
   }
 
   return {
     statusCode: 400,
     code: 'VERIFICATION_FAILED',
-    message: `Could not verify this Gemini API key for ${model} (HTTP ${status}). Check the key and try again.`,
+    message: `Could not verify this Gemini API key for ${model} (HTTP ${status}: ${safeUpstreamMsg}). Check the key and try again.`,
+    upstreamStatus: status,
+    upstreamMessage: safeUpstreamMsg,
   };
 }
 
 /**
- * Performs an authentic server-side verification call against Google's Gemini 2.5 API
- * without ever embedding the secret in URLs or logs.
+ * Queries v1beta/models using header auth (non-fatal diagnostic helper when model lookup 404s).
+ * Returns model IDs that support generateContent on this participant's Google project.
  */
-async function verifyKeyWithGoogleGemini(cleanKey: string): Promise<{ model: string }> {
-  const model = REQUIRED_GEMINI_MODEL;
+async function listAvailableModelsForDiagnostic(cleanKey: string): Promise<string[]> {
+  try {
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=40', {
+      method: 'GET',
+      headers: { 'x-goog-api-key': cleanKey },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json().catch(() => null)) as any;
+    const list: any[] = Array.isArray(data?.models) ? data.models : [];
+    return list
+      .filter((m) => Array.isArray(m?.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map((m) => String(m.name || '').replace(/^models\//, ''))
+      .filter((id) => id.startsWith('gemini-') && !id.includes('embedding'))
+      .slice(0, 15);
+  } catch {
+    return [];
+  }
+}
+
+async function probeSingleTextModel(cleanKey: string, model: string): Promise<{ model: string }> {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
   let res: Response;
@@ -160,7 +266,7 @@ async function verifyKeyWithGoogleGemini(cleanKey: string): Promise<{ model: str
       body: JSON.stringify({
         contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }],
         generationConfig: {
-          maxOutputTokens: 4,
+          maxOutputTokens: 8,
           temperature: 0,
         },
       }),
@@ -178,6 +284,11 @@ async function verifyKeyWithGoogleGemini(cleanKey: string): Promise<{ model: str
     throw Object.assign(new Error(classified.message), {
       statusCode: classified.statusCode,
       code: classified.code,
+      details: {
+        modelAttempted: model,
+        upstreamStatus: classified.upstreamStatus,
+        upstreamMessage: classified.upstreamMessage,
+      },
     });
   }
 
@@ -195,6 +306,77 @@ async function verifyKeyWithGoogleGemini(cleanKey: string): Promise<{ model: str
   }
 
   return { model };
+}
+
+/**
+ * Performs an authentic server-side verification call against Google's Gemini API.
+ * In COMPATIBLE mode, starts with requiredTextModel (default gemini-2.5-flash-lite) and, if Google
+ * returns 404 MODEL_ACCESS_DENIED (such as Google restricting 2.5 on newly created projects), verifies
+ * approved Gemini 3.5/3.8 candidates or discovered generateContent flash models without masking other errors.
+ */
+async function verifyKeyWithGoogleGemini(cleanKey: string, policy?: Round1ModelPolicy): Promise<{ model: string }> {
+  const effectivePolicy = policy ?? (await resolveRound1ModelPolicy());
+  const candidates = [...effectivePolicy.allowedTextModels];
+  const attempted: string[] = [];
+  let lastErr: any = null;
+
+  for (const model of candidates) {
+    attempted.push(model);
+    try {
+      return await probeSingleTextModel(cleanKey, model);
+    } catch (err: any) {
+      lastErr = err;
+      // Abort immediately on invalid/restricted/quota/network errors; break cleanly on STRICT 404 to still attach availableModels diagnostic
+      if (err?.code !== 'MODEL_ACCESS_DENIED') {
+        throw err;
+      }
+      if (effectivePolicy.textModelMode === 'STRICT') {
+        break;
+      }
+    }
+  }
+
+  // All predefined candidates 404'd — inspect key's actual supported models list cleanly
+  const availableModels = await listAvailableModelsForDiagnostic(cleanKey);
+  if (effectivePolicy.textModelMode === 'COMPATIBLE') {
+    const discoveredFlash = availableModels.find(
+      (m) => !attempted.includes(m) && (m.includes('flash') || m.includes('gemini-3') || m.includes('gemini-2.5'))
+    );
+    if (discoveredFlash) {
+      attempted.push(discoveredFlash);
+      try {
+        return await probeSingleTextModel(cleanKey, discoveredFlash);
+      } catch (err: any) {
+        lastErr = err;
+      }
+    }
+  }
+
+  console.warn('[GEMINI ONBOARDING FAIL]', {
+    attemptedModels: attempted,
+    code: lastErr?.code,
+    upstreamStatus: lastErr?.details?.upstreamStatus,
+    upstreamMessage: lastErr?.details?.upstreamMessage,
+    availableModels,
+  });
+
+  if (lastErr) {
+    lastErr.details = {
+      ...(lastErr.details ?? {}),
+      attemptedModels: attempted,
+      availableModels,
+    };
+    throw lastErr;
+  }
+
+  throw Object.assign(
+    new Error(`This API key does not have access to any configured Gemini models (${attempted.join(', ')}).`),
+    {
+      statusCode: 403,
+      code: 'MODEL_ACCESS_DENIED',
+      details: { attemptedModels: attempted, availableModels },
+    }
+  );
 }
 
 /**
@@ -251,11 +433,16 @@ export async function verifyImageModelWithGoogleGemini(
       ? 'IMAGE_MODEL_ACCESS_DENIED'
       : classified.code;
     const message = isQuotaOrBilling
-      ? `API key lacks active quota/billing for image model "${requiredImageModel}". Enable billing or image quota in Google AI Studio, or submit a key with ${requiredImageModel} access.`
+      ? `API key lacks active quota/billing for image model "${requiredImageModel}" (${classified.upstreamMessage}). Enable billing or image quota in Google AI Studio, or submit a key with ${requiredImageModel} access.`
       : classified.message;
     throw Object.assign(new Error(message), {
       statusCode: classified.statusCode,
       code,
+      details: {
+        modelAttempted: requiredImageModel,
+        upstreamStatus: classified.upstreamStatus,
+        upstreamMessage: classified.upstreamMessage,
+      },
     });
   }
 
@@ -293,21 +480,24 @@ export async function verifyImageModelWithGoogleGemini(
   };
 }
 
-async function resolveActiveRound1ImageModel(): Promise<string> {
-  try {
-    const { rows } = await pool.query<{ config_json: any }>(`SELECT config_json FROM rounds WHERE id = 1`);
-    const configured = rows[0]?.config_json?.required_image_model ?? rows[0]?.config_json?.requiredImageModel;
-    if (typeof configured === 'string' && configured.trim().length > 0) {
-      return configured.trim();
+async function verifyImageModelWithPolicy(cleanKey: string, policy?: Round1ModelPolicy) {
+  const effectivePolicy = policy ?? (await resolveRound1ModelPolicy());
+  let lastErr: any = null;
+  for (const imgModel of effectivePolicy.allowedImageModels) {
+    try {
+      return await verifyImageModelWithGoogleGemini(cleanKey, imgModel);
+    } catch (err: any) {
+      lastErr = err;
+      if (err?.code !== 'IMAGE_MODEL_ACCESS_DENIED' || effectivePolicy.imageModelMode === 'STRICT') {
+        throw err;
+      }
     }
-  } catch {
-    // fallback cleanly to configured env default
   }
-  return REQUIRED_GEMINI_IMAGE_MODEL;
+  throw lastErr;
 }
 
 export async function getParticipantOnboardingStatus(userId: string) {
-  const requiredImageModel = await resolveActiveRound1ImageModel();
+  const policy = await resolveRound1ModelPolicy();
   const { rows } = await pool.query(
     `SELECT u.api_onboarding_completed, u.api_key_status, u.api_key_verified_at,
             u.api_key_updated_at, u.api_key_last_error, u.api_key_replacement_count,
@@ -323,9 +513,13 @@ export async function getParticipantOnboardingStatus(userId: string) {
   if (!row) {
     throw Object.assign(new Error('Participant account not found.'), { statusCode: 404, code: 'NOT_FOUND' });
   }
+  const actualImgModel = row.gemini_image_model ?? row.verified_image_model ?? null;
   const imageVerified =
     Boolean(row.gemini_image_verified) &&
-    (row.gemini_image_model ?? row.verified_image_model ?? null) === requiredImageModel;
+    Boolean(actualImgModel) &&
+    (policy.imageModelMode === 'STRICT'
+      ? actualImgModel === policy.requiredImageModel
+      : policy.allowedImageModels.includes(actualImgModel));
 
   return {
     onboardingCompleted: Boolean(row.api_onboarding_completed),
@@ -334,12 +528,16 @@ export async function getParticipantOnboardingStatus(userId: string) {
     updatedAt: row.api_key_updated_at,
     lastErrorCode: row.api_key_last_error,
     replacementCount: Number(row.api_key_replacement_count ?? 0),
-    requiredModel: REQUIRED_GEMINI_MODEL,
+    requiredModel: policy.requiredTextModel,
+    textModelMode: policy.textModelMode,
+    allowedTextModels: policy.allowedTextModels,
     verifiedModel: row.verified_model ?? null,
     keyVersion: row.key_version ? Number(row.key_version) : 0,
     imageGenerationVerified: imageVerified,
-    requiredImageModel,
-    verifiedImageModel: row.gemini_image_model ?? row.verified_image_model ?? null,
+    requiredImageModel: policy.requiredImageModel,
+    imageModelMode: policy.imageModelMode,
+    allowedImageModels: policy.allowedImageModels,
+    verifiedImageModel: actualImgModel,
     imageVerifiedAt: row.gemini_image_verified_at ?? null,
     lastImageErrorCode: row.gemini_image_error_code ?? null,
   };
@@ -373,10 +571,11 @@ export async function submitAndVerifyParticipantGeminiKey(params: {
     );
   }
 
-  const requiredImageModel = await resolveActiveRound1ImageModel();
+  const policy = await resolveRound1ModelPolicy();
+  const requiredImageModel = policy.requiredImageModel;
 
   try {
-    const verified = await verifyKeyWithGoogleGemini(cleanKey);
+    const verified = await verifyKeyWithGoogleGemini(cleanKey, policy);
 
     let imageVerified = false;
     let verifiedImageModel: string | null = null;
@@ -384,7 +583,7 @@ export async function submitAndVerifyParticipantGeminiKey(params: {
     let imageVerificationMessage: string | null = null;
 
     try {
-      const imgCheck = await verifyImageModelWithGoogleGemini(cleanKey, requiredImageModel);
+      const imgCheck = await verifyImageModelWithPolicy(cleanKey, policy);
       imageVerified = true;
       verifiedImageModel = imgCheck.model;
     } catch (imgErr: any) {
@@ -515,12 +714,16 @@ export async function submitAndVerifyParticipantGeminiKey(params: {
         verifiedAt: userUpd.rows[0].api_key_verified_at,
         updatedAt: userUpd.rows[0].api_key_updated_at,
         replacementCount: Number(userUpd.rows[0].api_key_replacement_count ?? 0),
-        requiredModel: REQUIRED_GEMINI_MODEL,
+        requiredModel: policy.requiredTextModel,
+        textModelMode: policy.textModelMode,
+        allowedTextModels: policy.allowedTextModels,
         verifiedModel: keyUpsert.rows[0].verified_model,
         keyVersion: Number(keyUpsert.rows[0].key_version),
         replaced: isReplacement,
         imageGenerationVerified: Boolean(userUpd.rows[0].gemini_image_verified),
         requiredImageModel,
+        imageModelMode: policy.imageModelMode,
+        allowedImageModels: policy.allowedImageModels,
         verifiedImageModel: userUpd.rows[0].gemini_image_model ?? null,
         imageVerifiedAt: userUpd.rows[0].gemini_image_verified_at ?? null,
         lastImageErrorCode: userUpd.rows[0].gemini_image_error_code ?? null,
@@ -551,7 +754,14 @@ export async function submitAndVerifyParticipantGeminiKey(params: {
           targetEntity: 'USER',
           targetId: params.userId,
           ipAddress: params.ipAddress,
-          details: { errorCode, model: REQUIRED_GEMINI_MODEL, imageModel: requiredImageModel },
+          details: {
+            errorCode,
+            model: policy.requiredTextModel,
+            textModelMode: policy.textModelMode,
+            imageModel: requiredImageModel,
+            upstreamStatus: err?.details?.upstreamStatus ?? null,
+            upstreamMessage: err?.details?.upstreamMessage ?? null,
+          },
         },
         client
       );
@@ -580,9 +790,9 @@ export async function reverifyParticipantImageCapability(params: {
       code: 'API_ONBOARDING_REQUIRED',
     });
   }
-  const requiredImageModel = await resolveActiveRound1ImageModel();
+  const policy = await resolveRound1ModelPolicy();
   try {
-    const imgCheck = await verifyImageModelWithGoogleGemini(cleanKey, requiredImageModel);
+    const imgCheck = await verifyImageModelWithPolicy(cleanKey, policy);
     await withTransaction(async (client) => {
       await client.query(
         `UPDATE users
@@ -660,19 +870,54 @@ export async function getDecryptedParticipantGeminiKey(userId: string): Promise<
   });
 }
 
+export async function getDecryptedParticipantGeminiContext(userId: string): Promise<{
+  apiKey: string;
+  verifiedTextModel: string | null;
+  verifiedImageModel: string | null;
+} | null> {
+  const { rows } = await pool.query<{
+    encrypted_key: string;
+    key_iv: string;
+    key_auth_tag: string;
+    verified_model: string | null;
+    verified_image_model: string | null;
+  }>(
+    `SELECT k.encrypted_key, k.key_iv, k.key_auth_tag, k.verified_model, COALESCE(u.gemini_image_model, k.verified_image_model) AS verified_image_model
+       FROM participant_gemini_keys k
+       JOIN users u ON u.id = k.user_id
+      WHERE k.user_id = $1
+        AND u.api_onboarding_completed = TRUE
+        AND u.api_key_status = 'VERIFIED'`,
+    [userId]
+  );
+  if (rows.length === 0) return null;
+  return {
+    apiKey: decryptGeminiApiKey({
+      encryptedKey: rows[0].encrypted_key,
+      ivHex: rows[0].key_iv,
+      authTagHex: rows[0].key_auth_tag,
+    }),
+    verifiedTextModel: rows[0].verified_model ?? null,
+    verifiedImageModel: rows[0].verified_image_model ?? null,
+  };
+}
+
 /**
  * Admin-only read-only status summary across all participants (never exposes keys).
  */
 export async function listParticipantOnboardingStatuses() {
-  const requiredImageModel = await resolveActiveRound1ImageModel();
+  const policy = await resolveRound1ModelPolicy();
+  const requiredImageModel = policy.requiredImageModel;
   const { rows } = await pool.query(
     `SELECT u.id AS user_id, u.username, u.display_name AS participant_name, u.is_active,
             u.api_onboarding_completed, u.api_key_status, u.api_key_verified_at,
             u.api_key_updated_at, u.api_key_last_error, u.api_key_replacement_count,
             u.gemini_image_verified, u.gemini_image_model, u.gemini_image_verified_at,
             u.gemini_image_error_code,
+            k.verified_model,
             t.id AS team_id, t.team_code, t.team_name, t.status AS team_status
        FROM users u
+       LEFT JOIN participant_gemini_keys k ON k.user_id = u.id
        LEFT JOIN teams t ON t.id = u.team_id
       WHERE u.role_code = 'TEAM'
       ORDER BY t.team_code ASC NULLS LAST, u.username ASC`
@@ -681,14 +926,22 @@ export async function listParticipantOnboardingStatuses() {
   const totalParticipants = rows.length;
   const verifiedCount = rows.filter((r) => Boolean(r.api_onboarding_completed) && r.api_key_status === 'VERIFIED').length;
   const imageVerifiedCount = rows.filter(
-    (r) => Boolean(r.api_onboarding_completed) && Boolean(r.gemini_image_verified) && r.gemini_image_model === requiredImageModel
+    (r) =>
+      Boolean(r.api_onboarding_completed) &&
+      Boolean(r.gemini_image_verified) &&
+      Boolean(r.gemini_image_model) &&
+      (policy.imageModelMode === 'STRICT'
+        ? r.gemini_image_model === requiredImageModel
+        : policy.allowedImageModels.includes(r.gemini_image_model))
   ).length;
   const failedCount = rows.filter((r) => !r.api_onboarding_completed && r.api_key_status === 'FAILED').length;
   const pendingCount = totalParticipants - verifiedCount;
 
   return {
-    requiredModel: REQUIRED_GEMINI_MODEL,
+    requiredModel: policy.requiredTextModel,
+    textModelMode: policy.textModelMode,
     requiredImageModel,
+    imageModelMode: policy.imageModelMode,
     summary: {
       totalParticipants,
       verifiedCount,

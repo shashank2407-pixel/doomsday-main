@@ -159,7 +159,10 @@ const roundConfigSchema = z.object({
   referenceAssetId: z.string().uuid().optional(),
   // Round 1 CMS Controls (Part 8)
   maxGenerations: z.number().int().min(1).max(50).nullable().optional(),
+  requiredTextModel: z.string().min(3).max(96).optional(),
+  textModelMode: z.enum(['COMPATIBLE', 'STRICT']).optional(),
   requiredImageModel: z.string().min(3).max(96).optional(),
+  imageModelMode: z.enum(['COMPATIBLE', 'STRICT']).optional(),
   aiAssistantEnabled: z.boolean().optional(),
   bonusPointsEnabled: z.boolean().optional(),
   maxBonusPoints: z.number().min(1).max(50).optional(),
@@ -212,7 +215,10 @@ adminRouter.patch('/rounds/:id/config', validateBody(roundConfigSchema), async (
 
     const configPatch: Record<string, any> = {};
     if (body.maxGenerations !== undefined) configPatch.max_generations = body.maxGenerations;
+    if (body.requiredTextModel !== undefined) configPatch.required_text_model = body.requiredTextModel;
+    if (body.textModelMode !== undefined) configPatch.text_model_mode = body.textModelMode;
     if (body.requiredImageModel !== undefined) configPatch.required_image_model = body.requiredImageModel;
+    if (body.imageModelMode !== undefined) configPatch.image_model_mode = body.imageModelMode;
     if (body.aiAssistantEnabled !== undefined) configPatch.ai_assistant_enabled = body.aiAssistantEnabled;
     if (body.bonusPointsEnabled !== undefined) configPatch.bonus_points_enabled = body.bonusPointsEnabled;
     if (body.maxBonusPoints !== undefined) configPatch.max_bonus_points = body.maxBonusPoints;

@@ -220,6 +220,7 @@ export async function generateRound1ImageWithGemini(params: {
  */
 export async function chatRound1AssistantWithGemini(params: {
   apiKey: string;
+  model?: string | null;
   challengeTitle: string;
   challengeTagline: string;
   challengeBrief?: string;
@@ -232,7 +233,7 @@ export async function chatRound1AssistantWithGemini(params: {
   history: Array<{ role: 'USER' | 'ASSISTANT'; content: string }>;
   userMessage: string;
 }): Promise<GeminiAssistantChatResult> {
-  const model = env.GEMINI_MODEL;
+  const model = params.model?.trim() || env.GEMINI_MODEL;
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
   let selectedImageData: { mimeType: string; base64: string } | null = null;

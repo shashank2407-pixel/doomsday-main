@@ -43,8 +43,17 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
   const [maxGenerations, setMaxGenerations] = useState<string>(
     typeof cfg.max_generations === 'number' ? String(cfg.max_generations) : ''
   );
+  const [requiredTextModel, setRequiredTextModel] = useState<string>(
+    cfg.required_text_model || 'gemini-2.5-flash-lite'
+  );
+  const [textModelMode, setTextModelMode] = useState<'COMPATIBLE' | 'STRICT'>(
+    cfg.text_model_mode === 'STRICT' ? 'STRICT' : 'COMPATIBLE'
+  );
   const [requiredImageModel, setRequiredImageModel] = useState<string>(
     cfg.required_image_model || 'gemini-2.5-flash-image'
+  );
+  const [imageModelMode, setImageModelMode] = useState<'COMPATIBLE' | 'STRICT'>(
+    cfg.image_model_mode === 'STRICT' ? 'STRICT' : 'COMPATIBLE'
   );
   const [aiAssistantEnabled, setAiAssistantEnabled] = useState<boolean>(cfg.ai_assistant_enabled ?? true);
   const [firstFinisherEnabled, setFirstFinisherEnabled] = useState<boolean>(cfg.first_finisher_enabled ?? true);
@@ -68,7 +77,10 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
   useEffect(() => {
     const c = round1?.config_json ?? {};
     setMaxGenerations(typeof c.max_generations === 'number' ? String(c.max_generations) : '');
+    setRequiredTextModel(c.required_text_model || 'gemini-2.5-flash-lite');
+    setTextModelMode(c.text_model_mode === 'STRICT' ? 'STRICT' : 'COMPATIBLE');
     setRequiredImageModel(c.required_image_model || 'gemini-2.5-flash-image');
+    setImageModelMode(c.image_model_mode === 'STRICT' ? 'STRICT' : 'COMPATIBLE');
     setAiAssistantEnabled(c.ai_assistant_enabled ?? true);
     setFirstFinisherEnabled(c.first_finisher_enabled ?? true);
     setSubmissionLocked(c.submission_locked ?? false);
@@ -100,7 +112,10 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
     try {
       const payload: Record<string, any> = {
         maxGenerations: parsedMax,
+        requiredTextModel: requiredTextModel.trim() || 'gemini-2.5-flash-lite',
+        textModelMode,
         requiredImageModel: requiredImageModel.trim() || 'gemini-2.5-flash-image',
+        imageModelMode,
         aiAssistantEnabled,
         firstFinisherEnabled,
         submissionLocked,
@@ -202,16 +217,56 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
           </div>
 
           <div>
-            <label htmlFor="cms-r1-model" className="block font-mono text-[11px] font-bold text-slate-200 mb-1">
-              Required Gemini Image Model
+            <label htmlFor="cms-r1-text-model" className="block font-mono text-[11px] font-bold text-slate-200 mb-1">
+              Text / Assistant Gemini Model
             </label>
-            <input
+            <select
+              id="cms-r1-text-model"
+              value={requiredTextModel}
+              onChange={(e) => setRequiredTextModel(e.target.value)}
+              className="command-inset w-full rounded-lg px-2.5 py-2 font-mono text-xs text-arcblue mb-1.5"
+            >
+              <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (2.5 Legacy)</option>
+              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Free Tier New Keys)</option>
+              <option value="gemini-3.8-flash">gemini-3.8-flash (Latest Flash)</option>
+              <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
+              <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+            </select>
+            <select
+              aria-label="Text model policy mode"
+              value={textModelMode}
+              onChange={(e) => setTextModelMode(e.target.value as 'COMPATIBLE' | 'STRICT')}
+              className="command-inset w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px] text-slate-200"
+            >
+              <option value="COMPATIBLE">Compatible: Allow 2.5 + 3.5/3.8 Keys (Recommended)</option>
+              <option value="STRICT">Strict: Selected Text Model Only</option>
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="cms-r1-model" className="block font-mono text-[11px] font-bold text-slate-200 mb-1">
+              Round 1 Image Gemini Model
+            </label>
+            <select
               id="cms-r1-model"
-              type="text"
               value={requiredImageModel}
               onChange={(e) => setRequiredImageModel(e.target.value)}
-              className="command-inset w-full rounded-lg px-3 py-2 font-mono text-sm text-arcblue"
-            />
+              className="command-inset w-full rounded-lg px-2.5 py-2 font-mono text-xs text-arcblue mb-1.5"
+            >
+              <option value="gemini-2.5-flash-image">gemini-2.5-flash-image (Nano Banana)</option>
+              <option value="gemini-3.1-flash-lite-image">gemini-3.1-flash-lite-image (Nano Banana 2 Lite)</option>
+              <option value="gemini-nano-banana-2.1">gemini-nano-banana-2.1 (Nano Banana 2.1)</option>
+              <option value="gemini-3.1-flash-image">gemini-3.1-flash-image (Nano Banana 2)</option>
+            </select>
+            <select
+              aria-label="Image model policy mode"
+              value={imageModelMode}
+              onChange={(e) => setImageModelMode(e.target.value as 'COMPATIBLE' | 'STRICT')}
+              className="command-inset w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px] text-slate-200"
+            >
+              <option value="COMPATIBLE">Compatible: Allow 2.5 + 3.1/2.1 Nano Banana (Recommended)</option>
+              <option value="STRICT">Strict: Selected Image Model Only</option>
+            </select>
           </div>
 
           <div>

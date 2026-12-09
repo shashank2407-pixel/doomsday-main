@@ -375,4 +375,59 @@ describe('Mandatory Google Gemini 2.5 API Key Onboarding Gate (All 14 Scenarios)
     expect((await judge.agent.get('/api/v1/admin/onboarding-status')).status).toBe(403);
     expect((await judge.agent.get('/api/v1/onboarding/gemini-status')).status).toBe(403);
   });
+
+  it('Scenario 15: handles Google new-project 2.5 restriction seamlessly in COMPATIBLE mode & exposes verbatim diagnostics in STRICT mode', async () => {
+    const t4 = await loginAs('onb04', 'TeamSecret#2026!');
+    const admin = await loginAs('onb_admin', 'AdminSecret#2026!');
+    const newProjectKey = 'AIzaSyNewProject35FlashLiteKey778899';
+
+    mockGeminiEndpoint(async (_key, url) => {
+      if (url.includes('gemini-2.5-flash-lite')) {
+        return {
+          status: 404,
+          body: { error: { status: 'NOT_FOUND', message: 'models/gemini-2.5-flash-lite is not found for new projects' } },
+        };
+      }
+      if (url.includes('gemini-3.5-flash-lite')) {
+        return { status: 200, body: { candidates: [{ content: { parts: [{ text: 'OK' }] } }] } };
+      }
+      if (url.includes('/v1beta/models?')) {
+        return {
+          status: 200,
+          body: {
+            models: [
+              { name: 'models/gemini-3.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
+            ],
+          },
+        };
+      }
+      return { status: 404, body: { error: { status: 'NOT_FOUND', message: 'Not found' } } };
+    });
+
+    // In default COMPATIBLE mode, key seamlessly verifies on gemini-3.5-flash-lite
+    const compatRes = await t4.agent
+      .post('/api/v1/onboarding/gemini-key')
+      .set('X-CSRF-Token', t4.csrf)
+      .send({ apiKey: newProjectKey });
+    expect(compatRes.status).toBe(200);
+    expect(compatRes.body.onboardingCompleted).toBe(true);
+    expect(compatRes.body.verifiedModel).toBe('gemini-3.5-flash-lite');
+
+    // Switch CMS to STRICT mode requiring gemini-2.5-flash-lite only -> reports verbatim Google upstream error + availableModels
+    const strictCfg = await admin.agent
+      .patch('/api/v1/admin/rounds/1/config')
+      .set('X-CSRF-Token', admin.csrf)
+      .send({ textModelMode: 'STRICT', requiredTextModel: 'gemini-2.5-flash-lite' });
+    expect(strictCfg.status).toBe(200);
+
+    const strictFail = await t4.agent
+      .post('/api/v1/onboarding/gemini-key')
+      .set('X-CSRF-Token', t4.csrf)
+      .send({ apiKey: newProjectKey });
+    expect(strictFail.status).toBe(403);
+    expect(strictFail.body.error).toBe('MODEL_ACCESS_DENIED');
+    expect(strictFail.body.details.upstreamMessage).toContain('gemini-2.5-flash-lite');
+    expect(strictFail.body.details.availableModels).toContain('gemini-3.5-flash-lite');
+  });
 });

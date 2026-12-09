@@ -3,7 +3,12 @@ import { env } from '../config/env';
 import { DbQueryable, pool, withTransaction } from '../db/pool';
 import { clearSessionCache } from '../middleware/authMiddleware';
 import { writeAuditLog } from './shared/auditService';
-import { getDecryptedParticipantGeminiKey } from './shared/geminiOnboardingService';
+import {
+  DEFAULT_COMPATIBLE_IMAGE_MODELS,
+  DEFAULT_COMPATIBLE_TEXT_MODELS,
+  getDecryptedParticipantGeminiContext,
+  ModelPolicyMode,
+} from './shared/geminiOnboardingService';
 import { notifyLeaderboardUpdate } from './shared/scoringService';
 import { sseHub } from './shared/sseHubService';
 import { assertRoundActiveAndUnpaused, invalidateSnapshotCache } from './shared/stateMachineService';
@@ -33,7 +38,12 @@ export const DEFAULT_R1_RUBRIC_DIMENSIONS: RubricDimensionConfig[] = [
 
 export interface ParsedRound1Config {
   maxGenerations: number | null; // Strictly null unless Admin configured in CMS
+  requiredTextModel: string;
+  textModelMode: ModelPolicyMode;
+  allowedTextModels: string[];
   requiredImageModel: string;
+  imageModelMode: ModelPolicyMode;
+  allowedImageModels: string[];
   aiAssistantEnabled: boolean;
   bonusPointsEnabled: boolean;
   maxBonusPoints: number;
@@ -51,9 +61,25 @@ export function parseRound1Config(rawConfig: any): ParsedRound1Config {
   const maxGenerations =
     typeof rawMaxGen === 'number' && Number.isInteger(rawMaxGen) && rawMaxGen > 0 ? rawMaxGen : null;
 
+  const rawTextModel = cfg.required_text_model ?? cfg.requiredTextModel;
+  const requiredTextModel =
+    typeof rawTextModel === 'string' && rawTextModel.trim().length > 0 ? rawTextModel.trim() : env.GEMINI_MODEL;
+  const textModelMode: ModelPolicyMode =
+    String(cfg.text_model_mode ?? cfg.textModelMode ?? 'COMPATIBLE').toUpperCase() === 'STRICT' ? 'STRICT' : 'COMPATIBLE';
+  const allowedTextModels =
+    textModelMode === 'STRICT'
+      ? [requiredTextModel]
+      : Array.from(new Set([requiredTextModel, ...DEFAULT_COMPATIBLE_TEXT_MODELS]));
+
   const rawModel = cfg.required_image_model ?? cfg.requiredImageModel;
   const requiredImageModel =
     typeof rawModel === 'string' && rawModel.trim().length > 0 ? rawModel.trim() : env.GEMINI_IMAGE_MODEL;
+  const imageModelMode: ModelPolicyMode =
+    String(cfg.image_model_mode ?? cfg.imageModelMode ?? 'COMPATIBLE').toUpperCase() === 'STRICT' ? 'STRICT' : 'COMPATIBLE';
+  const allowedImageModels =
+    imageModelMode === 'STRICT'
+      ? [requiredImageModel]
+      : Array.from(new Set([requiredImageModel, ...DEFAULT_COMPATIBLE_IMAGE_MODELS]));
 
   const aiAssistantEnabled =
     typeof cfg.ai_assistant_enabled === 'boolean'
@@ -98,7 +124,12 @@ export function parseRound1Config(rawConfig: any): ParsedRound1Config {
 
   return {
     maxGenerations,
+    requiredTextModel,
+    textModelMode,
+    allowedTextModels,
     requiredImageModel,
+    imageModelMode,
+    allowedImageModels,
     aiAssistantEnabled,
     bonusPointsEnabled,
     maxBonusPoints,
@@ -168,7 +199,7 @@ export async function getRound1Workspace(params: {
     getOrCreateSession(client, params.teamId, params.userId, cfg.maxGenerations)
   );
 
-  const [genCountRes, genRowsRes, subRes, chatRes] = await Promise.all([
+  const [genCountRes, genRowsRes, subRes, chatRes, userModelRes] = await Promise.all([
     pool.query<{ total: number }>(
       `SELECT COUNT(*)::int AS total FROM r1_generations WHERE session_id = $1 AND status <> 'RESERVED'`,
       [session.id]
@@ -200,7 +231,12 @@ export async function getRound1Workspace(params: {
         LIMIT 80`,
       [session.id]
     ),
+    pool.query<{ gemini_image_model: string | null }>(
+      `SELECT gemini_image_model FROM users WHERE id = $1`,
+      [params.userId]
+    ),
   ]);
+  const userVerifiedImageModel = userModelRes.rows[0]?.gemini_image_model ?? null;
 
   let selectedGeneration = null;
   if (session.selected_generation_id) {
@@ -234,7 +270,9 @@ export async function getRound1Workspace(params: {
     },
     config: {
       maxGenerations: totalAllowance,
-      requiredImageModel: cfg.requiredImageModel,
+      requiredImageModel: userVerifiedImageModel || cfg.requiredImageModel,
+      configuredImageModel: cfg.requiredImageModel,
+      imageModelMode: cfg.imageModelMode,
       aiAssistantEnabled: cfg.aiAssistantEnabled,
       firstFinisherEnabled: cfg.firstFinisherEnabled,
       submissionLocked: cfg.submissionLocked,
@@ -315,16 +353,25 @@ export async function generateRound1ImageForTeam(params: {
     }
 
     const uRow = userCheck.rows[0];
-    if (!uRow?.gemini_image_verified || uRow.gemini_image_model !== cfg.requiredImageModel) {
+    const verifiedImgModel = uRow?.gemini_image_model ?? null;
+    const isModelPermitted =
+      Boolean(uRow?.gemini_image_verified) &&
+      Boolean(verifiedImgModel) &&
+      (cfg.imageModelMode === 'STRICT'
+        ? verifiedImgModel === cfg.requiredImageModel
+        : cfg.allowedImageModels.includes(verifiedImgModel!));
+
+    if (!isModelPermitted || !verifiedImgModel) {
       throw Object.assign(
         new Error(
-          `Your API key is not verified for Round 1 image model "${cfg.requiredImageModel}". Re-verify or replace your key first.`
+          `Your API key is not verified for Round 1 image model (${cfg.imageModelMode === 'STRICT' ? cfg.requiredImageModel : cfg.allowedImageModels.join(' / ')}). Re-verify or replace your key first.`
         ),
         {
           statusCode: 403,
           code: 'R1_IMAGE_CAPABILITY_UNVERIFIED',
           details: {
             requiredImageModel: cfg.requiredImageModel,
+            allowedImageModels: cfg.allowedImageModels,
             lastImageErrorCode: uRow?.gemini_image_error_code ?? null,
           },
         }
@@ -426,13 +473,14 @@ export async function generateRound1ImageForTeam(params: {
          (session_id, round_id, team_id, user_id, generation_number, prompt_text, prompt_sha256, idempotency_key, model_name, status)
        VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8, 'RESERVED')
        RETURNING *`,
-      [session.id, params.teamId, params.userId, nextNum, cleanPrompt, promptSha, cleanIdem, cfg.requiredImageModel]
+      [session.id, params.teamId, params.userId, nextNum, cleanPrompt, promptSha, cleanIdem, verifiedImgModel]
     );
 
     return {
       kind: 'RESERVED' as const,
       sessionId: session.id as string,
       generation: insRes.rows[0],
+      targetImageModel: verifiedImgModel,
       cfg,
     };
   });
@@ -446,8 +494,8 @@ export async function generateRound1ImageForTeam(params: {
 
   // Phase 2: External Gemini API Call + Image Processing & Storage (zero DB locks held)
   try {
-    const apiKey = await getDecryptedParticipantGeminiKey(params.userId);
-    if (!apiKey) {
+    const ctx = await getDecryptedParticipantGeminiContext(params.userId);
+    if (!ctx?.apiKey) {
       throw Object.assign(new Error('Participant Gemini API key is missing or unverified.'), {
         statusCode: 403,
         code: 'API_ONBOARDING_REQUIRED',
@@ -455,8 +503,8 @@ export async function generateRound1ImageForTeam(params: {
     }
 
     const genOut = await generateRound1ImageWithGemini({
-      apiKey,
-      model: reservation.cfg.requiredImageModel,
+      apiKey: ctx.apiKey,
+      model: reservation.targetImageModel,
       prompt: cleanPrompt,
     });
 
@@ -857,8 +905,8 @@ export async function sendRound1AssistantChat(params: {
     });
   }
 
-  const apiKey = await getDecryptedParticipantGeminiKey(params.userId);
-  if (!apiKey) {
+  const ctx = await getDecryptedParticipantGeminiContext(params.userId);
+  if (!ctx?.apiKey) {
     throw Object.assign(new Error('Verified Gemini API key required to run Creative Assistant.'), {
       statusCode: 403,
       code: 'API_ONBOARDING_REQUIRED',
@@ -896,7 +944,8 @@ export async function sendRound1AssistantChat(params: {
   );
 
   const aiReply = await chatRound1AssistantWithGemini({
-    apiKey,
+    apiKey: ctx.apiKey,
+    model: ctx.verifiedTextModel || cfg.requiredTextModel,
     challengeTitle: round.title,
     challengeTagline: round.tagline,
     challengeBrief: typeof round.config_json?.challenge_brief === 'string' ? round.config_json.challenge_brief : undefined,

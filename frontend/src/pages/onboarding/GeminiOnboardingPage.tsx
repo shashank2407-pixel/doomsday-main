@@ -26,14 +26,25 @@ interface OnboardingStatus {
   lastErrorCode: string | null;
   replacementCount: number;
   requiredModel: string;
+  textModelMode?: 'COMPATIBLE' | 'STRICT';
+  allowedTextModels?: string[];
   verifiedModel: string | null;
   keyVersion: number;
   imageGenerationVerified?: boolean;
   requiredImageModel?: string;
+  imageModelMode?: 'COMPATIBLE' | 'STRICT';
+  allowedImageModels?: string[];
   verifiedImageModel?: string | null;
   imageVerifiedAt?: string | null;
   lastImageErrorCode?: string | null;
   imageVerificationMessage?: string | null;
+}
+
+interface VerificationErrorDetails {
+  upstreamStatus?: number;
+  upstreamMessage?: string;
+  attemptedModels?: string[];
+  availableModels?: string[];
 }
 
 const GOOGLE_AI_STUDIO_URL = 'https://aistudio.google.com/app/apikey';
@@ -47,6 +58,7 @@ export const GeminiOnboardingPage: React.FC = () => {
   const [showKey, setShowKey] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState('');
+  const [errorDetails, setErrorDetails] = useState<VerificationErrorDetails | null>(null);
   const [successMsg, setSuccessMsg] = useState('');
   const [reverifyBusy, setReverifyBusy] = useState(false);
 
@@ -66,6 +78,7 @@ export const GeminiOnboardingPage: React.FC = () => {
   const handleReverifyImage = async () => {
     if (reverifyBusy) return;
     setError('');
+    setErrorDetails(null);
     setSuccessMsg('');
     setReverifyBusy(true);
     try {
@@ -76,6 +89,7 @@ export const GeminiOnboardingPage: React.FC = () => {
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
+        setErrorDetails((err.details as VerificationErrorDetails) ?? null);
       } else {
         setError('Unable to re-verify image generation capability right now.');
       }
@@ -89,11 +103,12 @@ export const GeminiOnboardingPage: React.FC = () => {
     e.preventDefault();
     if (verifying) return;
     setError('');
+    setErrorDetails(null);
     setSuccessMsg('');
 
     const trimmed = apiKeyInput.trim();
     if (!trimmed) {
-      setError('Missing API key: please paste your Google Gemini 2.5 API key from Google AI Studio.');
+      setError('Missing API key: please paste your Google Gemini API key from Google AI Studio.');
       return;
     }
 
@@ -112,12 +127,12 @@ export const GeminiOnboardingPage: React.FC = () => {
       if (res.replaced) {
         setSuccessMsg(
           res.imageGenerationVerified
-            ? `Replacement Gemini 2.5 key verified for text (${res.verifiedModel}) and Round 1 image (${res.verifiedImageModel}) (Key v${res.keyVersion}).`
+            ? `Replacement Gemini key verified for text (${res.verifiedModel}) and Round 1 image (${res.verifiedImageModel}) (Key v${res.keyVersion}).`
             : `Text model verified (${res.verifiedModel}, Key v${res.keyVersion}), but Round 1 image check (${res.requiredImageModel}) needs attention: ${res.imageVerificationMessage || res.lastImageErrorCode}`
         );
       } else if (res.imageGenerationVerified) {
         setSuccessMsg(
-          `Gemini 2.5 text & Round 1 image access verified (${res.verifiedModel} + ${res.verifiedImageModel})! Entering Command Console...`
+          `Gemini text & Round 1 image access verified (${res.verifiedModel} + ${res.verifiedImageModel})! Entering Command Console...`
         );
         window.setTimeout(() => {
           navigate('/app', { replace: true });
@@ -130,6 +145,7 @@ export const GeminiOnboardingPage: React.FC = () => {
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
+        setErrorDetails((err.details as VerificationErrorDetails) ?? null);
       } else {
         setError('Verification service encountered an unexpected error. Please retry.');
       }
@@ -222,8 +238,11 @@ export const GeminiOnboardingPage: React.FC = () => {
                 POWER UP YOUR ACCESS
               </h1>
               <p className="text-sm leading-relaxed text-slate-200 sm:text-base">
-                Google Gemini 2.5 API access (<code className="rounded bg-[#070A14] px-1.5 py-0.5 font-mono text-xs text-arcblue">{requiredModel}</code>) is{' '}
-                <strong className="text-avengergold">mandatory</strong> for every participant before unlocking the Command Console or entering any event round.
+                Google Gemini API access (<code className="rounded bg-[#070A14] px-1.5 py-0.5 font-mono text-xs text-arcblue">{requiredModel}</code>
+                {status?.textModelMode !== 'STRICT' ? (
+                  <> or compatible <code className="rounded bg-[#070A14] px-1.5 py-0.5 font-mono text-xs text-arcblue">gemini-3.5-flash-lite / 3.8</code></>
+                ) : null}
+                ) is <strong className="text-avengergold">mandatory</strong> for every participant before unlocking the Command Console or entering any event round.
               </p>
             </div>
 
@@ -348,8 +367,23 @@ export const GeminiOnboardingPage: React.FC = () => {
                   className="flex items-start gap-2.5 rounded-xl border border-crimson bg-crimson/20 px-4 py-3 text-sm text-[#FFE4E6]"
                 >
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-crimson" />
-                  <div>
+                  <div className="space-y-1.5 min-w-0">
                     <p className="font-semibold">{error}</p>
+                    {errorDetails?.upstreamMessage && (
+                      <p className="rounded bg-black/35 px-2.5 py-1.5 font-mono text-[11px] text-red-100 break-words">
+                        Upstream (HTTP {errorDetails.upstreamStatus ?? 'ERR'}): {errorDetails.upstreamMessage}
+                      </p>
+                    )}
+                    {Array.isArray(errorDetails?.attemptedModels) && errorDetails.attemptedModels.length > 0 && (
+                      <p className="font-mono text-[11px] text-red-200/90">
+                        Models checked: {errorDetails.attemptedModels.join(', ')}
+                      </p>
+                    )}
+                    {Array.isArray(errorDetails?.availableModels) && errorDetails.availableModels.length > 0 && (
+                      <p className="font-mono text-[11px] text-amber-200">
+                        Models enabled on this key: {errorDetails.availableModels.join(', ')}
+                      </p>
+                    )}
                     <p className="mt-0.5 text-xs text-red-200/90">
                       You can fix or generate a new key and retry immediately without logging in again.
                     </p>
