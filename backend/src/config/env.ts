@@ -40,6 +40,7 @@ const envSchema = z.object({
   GEMINI_API_KEY: z.string().optional(),
   GEMINI_API_KEYS: z.string().optional(),
   GEMINI_MODEL: z.string().default('gemini-2.5-flash-lite'),
+  GEMINI_IMAGE_MODEL: z.string().default('gemini-2.5-flash-image'),
   GEMINI_RPM_LIMIT: z.coerce.number().int().min(0).max(10000).default(0),
   GROQ_API_KEY: z.string().optional(),
   GROQ_API_KEYS: z.string().optional(),

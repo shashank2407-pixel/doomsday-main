@@ -55,6 +55,7 @@ describe('Mandatory Google Gemini 2.5 API Key Onboarding Gate (All 14 Scenarios)
       '003_round5_strategy.sql',
       '005_admin_purge_guard.sql',
       '006_gemini_onboarding.sql',
+      '007_round1_overhaul.sql',
     ]) {
       const sql = fs.readFileSync(path.resolve(__dirname, '../../database/migrations', mig), 'utf8');
       await pg.exec(sql);
@@ -219,13 +220,26 @@ describe('Mandatory Google Gemini 2.5 API Key Onboarding Gate (All 14 Scenarios)
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 
-    let seenUrl = '';
+    const seenUrls: string[] = [];
     let seenHeaderKey = '';
     mockGeminiEndpoint(async (apiKeyHeader, url) => {
-      seenUrl = url;
+      seenUrls.push(url);
       seenHeaderKey = apiKeyHeader;
       if (apiKeyHeader === validKey1 || apiKeyHeader === validKey2) {
-        return { status: 200, body: { candidates: [{ content: { parts: [{ text: 'OK' }] } }] } };
+        return {
+          status: 200,
+          body: {
+            candidates: [
+              {
+                content: {
+                  parts: url.includes('flash-image')
+                    ? [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==' } }]
+                    : [{ text: 'OK' }],
+                },
+              },
+            ],
+          },
+        };
       }
       return { status: 400, body: { error: { status: 'INVALID_ARGUMENT', details: [{ reason: 'API_KEY_INVALID' }] } } };
     });
@@ -240,9 +254,10 @@ describe('Mandatory Google Gemini 2.5 API Key Onboarding Gate (All 14 Scenarios)
     expect(verifyRes.body.onboardingCompleted).toBe(true);
     expect(verifyRes.body.verificationStatus).toBe('VERIFIED');
     expect(verifyRes.body.verifiedModel).toBe(REQUIRED_GEMINI_MODEL);
+    expect(verifyRes.body.imageGenerationVerified).toBe(true);
     expect(verifyRes.body.keyVersion).toBe(1);
-    expect(seenUrl).toContain(encodeURIComponent(REQUIRED_GEMINI_MODEL));
-    expect(seenUrl).not.toContain(validKey1); // Key NEVER in URL!
+    expect(seenUrls.some((u) => u.includes(encodeURIComponent(REQUIRED_GEMINI_MODEL)))).toBe(true);
+    expect(seenUrls.every((u) => !u.includes(validKey1))).toBe(true); // Key NEVER in URL!
     expect(seenHeaderKey).toBe(validKey1);
     expect(JSON.stringify(verifyRes.body)).not.toContain(validKey1);
 

@@ -157,7 +157,11 @@ export async function resetEventData(input: ResetEventInput) {
     // Clear all round activity, CMS questions/dossiers/batches, scores & teams
     await client.query(`DELETE FROM r1_judge_scores`);
     await client.query(`DELETE FROM r1_ai_jobs`);
+    await client.query(`DO $$ BEGIN DELETE FROM r1_bonus_point_awards; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN DELETE FROM r1_ai_chat_messages; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
     await client.query(`DELETE FROM r1_submissions`);
+    await client.query(`DO $$ BEGIN DELETE FROM r1_generations; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN DELETE FROM r1_generation_sessions; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
 
     await client.query(`DELETE FROM r2_chat_messages`);
     await client.query(`DELETE FROM r2_chat_sessions`);

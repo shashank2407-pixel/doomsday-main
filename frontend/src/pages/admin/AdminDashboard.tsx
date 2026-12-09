@@ -1,3 +1,4 @@
+import { Round1CmsPanel } from './Round1CmsPanel';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { LogOut, Monitor, Play, Pause, ShieldAlert, SkipForward, Trash2, Users } from 'lucide-react';
@@ -102,8 +103,15 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
     }
   };
 
-  const transition = (targetStatus: string, roundNumber?: number, reason?: string) =>
-    runAction(
+  const transition = (targetStatus: string, roundNumber?: number, reason?: string) => {
+    const r1 = snapshot?.rounds?.find((r) => r.id === 1);
+    const hasR1Allowance = typeof r1?.config_json?.max_generations === 'number' && r1.config_json.max_generations > 0;
+    if (targetStatus === 'ROUND_ACTIVE' && (roundNumber ?? activeRoundNum) === 1 && !hasR1Allowance) {
+      setMsg('');
+      setError('Configure Round 1 Max Image Generations in the Round 1 Competition panel below before opening Round 1.');
+      return Promise.resolve();
+    }
+    return runAction(
       () =>
         apiRequest('/admin/event/transition', {
           method: 'POST',
@@ -116,6 +124,7 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
         }),
       `Transitioned to ${targetStatus}`
     );
+  };
 
   const createTeam = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -644,44 +653,19 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
               })()}
             </section>
 
-            {r1Subs.length > 0 && (
-              <section className="rounded-lg border border-slateborder bg-slatecard p-5 space-y-3">
-                <h3 className="font-display text-sm font-bold text-avengergold">
-                  Round 1 Locked Submissions &amp; Generated Images ({r1Subs.length})
-                </h3>
-                <div className="space-y-2">
-                  {r1Subs.map((s) => (
-                    <div key={s.submission_id} className="flex flex-wrap items-center justify-between gap-3 rounded border border-slateborder bg-obsidian p-3 text-xs">
-                      <div className="max-w-xl space-y-1">
-                        <p className="font-mono text-avengergold">
-                          {s.team_code} ({s.team_name}) • Alias: {s.blind_alias ?? 'Not assigned'} • Job: {s.job_status ?? 'NO_JOB'}
-                        </p>
-                        <p className="text-slate-300">{s.prompt_text}</p>
-                        {s.error_message && <p className="text-red-300">Error: {s.error_message}</p>}
-                      </div>
-                      <label className="cursor-pointer rounded border border-arcblue/60 px-3 py-1.5 font-mono text-[11px] text-arcblue hover:bg-arcblue/10">
-                        {s.output_asset_id ? 'Replace Image' : 'Upload Generated Image'}
-                        <input
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp"
-                          className="hidden"
-                          onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            if (!file) return;
-                            const fd = new FormData();
-                            fd.append('file', file);
-                            void runAction(
-                              () => apiRequest(`/admin/round1/submissions/${s.submission_id}/upload-image`, { method: 'POST', body: fd }),
-                              `Uploaded generated image for ${s.team_code}`
-                            );
-                          }}
-                        />
-                      </label>
-                    </div>
-                  ))}
-                </div>
-              </section>
-            )}
+            <Round1CmsPanel
+              round1={snapshot?.rounds?.find((r) => r.id === 1)}
+              userRole={user?.role ?? 'ADMIN'}
+              submissions={r1Subs}
+              onUpdated={async () => {
+                refreshSnapshot?.();
+                await loadOpsData();
+              }}
+              onNotice={(text) => {
+                setError('');
+                setMsg(text);
+              }}
+            />
 
             {pitches.length > 0 && (
               <section className="rounded-lg border border-slateborder bg-slatecard p-5 space-y-3">
@@ -755,22 +739,37 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
                       <td className="text-slate-200">{t.participant_name || t.team_name}</td>
                       <td className="font-mono text-slate-300">{t.username}</td>
                       <td className="font-mono text-slate-200">{t.status}</td>
-                      <td className="py-2 font-mono">
-                        {t.api_onboarding_completed && t.api_key_status === 'VERIFIED' ? (
-                          <span
-                            className="inline-flex items-center gap-1 rounded border border-latveria/55 bg-latveria/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300"
-                            title={t.api_key_verified_at ? `Verified at ${new Date(t.api_key_verified_at).toLocaleString()}` : 'Verified'}
-                          >
-                            COMPLETED • VERIFIED
-                          </span>
-                        ) : t.api_key_status === 'FAILED' ? (
-                          <span className="inline-flex items-center gap-1 rounded border border-crimson/60 bg-crimson/15 px-2 py-0.5 text-[10px] font-bold text-[#FFE4E6]">
-                            INCOMPLETE • FAILED ({t.api_key_last_error || 'ERR'})
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 rounded border border-amber-400/50 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-200">
-                            PENDING • NOT_SUBMITTED
-                          </span>
+                      <td className="py-2 font-mono space-y-1">
+                        <div>
+                          {t.api_onboarding_completed && t.api_key_status === 'VERIFIED' ? (
+                            <span
+                              className="inline-flex items-center gap-1 rounded border border-latveria/55 bg-latveria/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300"
+                              title={t.api_key_verified_at ? `Verified at ${new Date(t.api_key_verified_at).toLocaleString()}` : 'Verified'}
+                            >
+                              COMPLETED • VERIFIED
+                            </span>
+                          ) : t.api_key_status === 'FAILED' ? (
+                            <span className="inline-flex items-center gap-1 rounded border border-crimson/60 bg-crimson/15 px-2 py-0.5 text-[10px] font-bold text-[#FFE4E6]">
+                              INCOMPLETE • FAILED ({t.api_key_last_error || 'ERR'})
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded border border-amber-400/50 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-200">
+                              PENDING • NOT_SUBMITTED
+                            </span>
+                          )}
+                        </div>
+                        {t.api_onboarding_completed && (
+                          <div className="text-[10px]">
+                            <span
+                              className={
+                                t.gemini_image_verified
+                                  ? 'text-arcblue font-bold'
+                                  : 'text-amber-300 font-semibold'
+                              }
+                            >
+                              R1 Image: {t.gemini_image_verified ? `READY (${t.gemini_image_model || 'gemini-2.5-flash-image'})` : t.gemini_image_error_code || 'UNVERIFIED'}
+                            </span>
+                          </div>
                         )}
                       </td>
                       <td className="py-2 text-right">

@@ -28,6 +28,12 @@ interface OnboardingStatus {
   requiredModel: string;
   verifiedModel: string | null;
   keyVersion: number;
+  imageGenerationVerified?: boolean;
+  requiredImageModel?: string;
+  verifiedImageModel?: string | null;
+  imageVerifiedAt?: string | null;
+  lastImageErrorCode?: string | null;
+  imageVerificationMessage?: string | null;
 }
 
 const GOOGLE_AI_STUDIO_URL = 'https://aistudio.google.com/app/apikey';
@@ -42,6 +48,7 @@ export const GeminiOnboardingPage: React.FC = () => {
   const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+  const [reverifyBusy, setReverifyBusy] = useState(false);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -55,6 +62,28 @@ export const GeminiOnboardingPage: React.FC = () => {
   useEffect(() => {
     void loadStatus();
   }, [loadStatus]);
+
+  const handleReverifyImage = async () => {
+    if (reverifyBusy) return;
+    setError('');
+    setSuccessMsg('');
+    setReverifyBusy(true);
+    try {
+      const res = await apiRequest<OnboardingStatus>('/onboarding/gemini-verify-image', { method: 'POST' });
+      setStatus(res);
+      await refreshMe();
+      setSuccessMsg(`Round 1 image model verified (${res.verifiedImageModel || res.requiredImageModel})! Full Round 1 access unlocked.`);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setError(err.message);
+      } else {
+        setError('Unable to re-verify image generation capability right now.');
+      }
+      await loadStatus();
+    } finally {
+      setReverifyBusy(false);
+    }
+  };
 
   const handleVerifyAndSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -82,15 +111,21 @@ export const GeminiOnboardingPage: React.FC = () => {
 
       if (res.replaced) {
         setSuccessMsg(
-          `Replacement Gemini 2.5 key verified (${res.verifiedModel}) and encrypted on server (Key v${res.keyVersion}).`
+          res.imageGenerationVerified
+            ? `Replacement Gemini 2.5 key verified for text (${res.verifiedModel}) and Round 1 image (${res.verifiedImageModel}) (Key v${res.keyVersion}).`
+            : `Text model verified (${res.verifiedModel}, Key v${res.keyVersion}), but Round 1 image check (${res.requiredImageModel}) needs attention: ${res.imageVerificationMessage || res.lastImageErrorCode}`
         );
-      } else {
+      } else if (res.imageGenerationVerified) {
         setSuccessMsg(
-          `Gemini 2.5 access verified (${res.verifiedModel})! Power core online — entering Command Console...`
+          `Gemini 2.5 text & Round 1 image access verified (${res.verifiedModel} + ${res.verifiedImageModel})! Entering Command Console...`
         );
         window.setTimeout(() => {
           navigate('/app', { replace: true });
         }, 900);
+      } else {
+        setSuccessMsg(
+          `Core text model verified (${res.verifiedModel}), enabling dashboard access. Note: Round 1 image model (${res.requiredImageModel}) was not verified (${res.imageVerificationMessage || res.lastImageErrorCode}). Enable billing or submit an image-capable key before entering Round 1.`
+        );
       }
     } catch (err) {
       if (err instanceof ApiError) {
@@ -237,6 +272,26 @@ export const GeminiOnboardingPage: React.FC = () => {
                   <p className="mt-1.5 text-slate-200">
                     Your Gemini 2.5 clearance is active. You can enter the arena anytime or submit a new key below to safely replace your stored key.
                   </p>
+                )}
+                {status.onboardingCompleted && (
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-[#070A14]/70 px-3 py-2">
+                    <span className="font-mono text-[11px]">
+                      ROUND 1 IMAGE MODEL ({status.requiredImageModel || 'gemini-2.5-flash-image'}):{' '}
+                      <strong className={status.imageGenerationVerified ? 'text-latveria' : 'text-amber-300'}>
+                        {status.imageGenerationVerified ? 'VERIFIED' : status.lastImageErrorCode || 'UNVERIFIED'}
+                      </strong>
+                    </span>
+                    {!status.imageGenerationVerified && (
+                      <button
+                        type="button"
+                        disabled={reverifyBusy}
+                        onClick={() => void handleReverifyImage()}
+                        className="rounded border border-avengergold/60 bg-avengergold/15 px-2.5 py-1 font-mono text-[11px] font-bold text-avengergold hover:bg-avengergold hover:text-[#04060B] disabled:opacity-60"
+                      >
+                        {reverifyBusy ? 'Testing Image Output...' : 'Re-Verify Image Access'}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             )}

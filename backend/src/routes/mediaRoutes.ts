@@ -178,6 +178,27 @@ mediaRouter.get('/display/:assetId', async (req, res, next) => {
  * Serves protected PRIVATE assets to authenticated users after role & phase verification.
  */
 mediaRouter.get('/private/:assetId', authMiddleware, requireApiOnboarding(), async (req, res, next) => {
+  const requestedAssetId = String(req.params.assetId || '');
+  if (
+    req.auth?.role === 'TEAM' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestedAssetId)
+  ) {
+    const ownerRes = await pool
+      .query<{ team_id: string }>(
+        `SELECT team_id FROM r1_generations WHERE full_asset_id = $1 OR thumbnail_asset_id = $1
+         UNION
+         SELECT team_id FROM r1_submissions WHERE final_asset_id = $1
+         LIMIT 1`,
+        [requestedAssetId]
+      )
+      .catch(() => ({ rows: [] as Array<{ team_id: string }> }));
+    if (ownerRes.rows.length > 0 && ownerRes.rows[0].team_id !== req.auth.teamId) {
+      return res.status(403).json({
+        error: 'ASSET_TEAM_ISOLATED',
+        message: 'Access denied: Round 1 generated media belongs strictly to the creating squad.',
+      });
+    }
+  }
   try {
     const assetId = String(req.params.assetId);
     const meta = await loadAssetMeta(assetId);

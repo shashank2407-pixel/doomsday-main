@@ -36,6 +36,7 @@ async function main() {
     '004_performance_indexes.sql',
     '005_admin_purge_guard.sql',
     '006_gemini_onboarding.sql',
+    '007_round1_overhaul.sql',
   ]) {
     const sql = fs.readFileSync(path.join(PROJECT_ROOT, 'database/migrations', mig), 'utf8');
     await pg.exec(sql);

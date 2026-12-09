@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { env } from '../config/env';
 import { UserRole } from './authMiddleware';
 import { writeAuditLog } from '../services/shared/auditService';
 
@@ -59,6 +60,37 @@ export function requireActiveTeam(options?: { allowMultiverse?: boolean; finalis
       return res.status(403).json({
         error: 'TEAM_NOT_ELIGIBLE',
         message: `Your squad status (${req.auth.teamStatus ?? 'UNKNOWN'}) is not eligible for this action.`,
+      });
+    }
+    return next();
+  };
+}
+
+export function requireRound1ImageCapability() {
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (!req.auth || req.auth.role !== 'TEAM' || !req.auth.teamId) {
+      return res.status(403).json({ error: 'TEAM_ONLY', message: 'Squad account required.' });
+    }
+    if (!req.auth.apiOnboardingCompleted) {
+      return res.status(403).json({
+        error: 'API_ONBOARDING_REQUIRED',
+        message: 'Mandatory Google Gemini 2.5 API key verification required before accessing event features.',
+      });
+    }
+    if (!req.auth.teamStatus || !['ACTIVE', 'FINALIST'].includes(req.auth.teamStatus)) {
+      return res.status(403).json({
+        error: 'TEAM_NOT_ELIGIBLE',
+        message: `Your squad status (${req.auth.teamStatus ?? 'UNKNOWN'}) is not eligible for Round 1.`,
+      });
+    }
+    if (!req.auth.imageGenerationVerified) {
+      return res.status(403).json({
+        error: 'R1_IMAGE_CAPABILITY_UNVERIFIED',
+        message: `Round 1 requires verified image generation access on "${env.GEMINI_IMAGE_MODEL}". Re-verify your existing key or submit an updated Gemini API key with Nano Banana image output enabled.`,
+        details: {
+          requiredImageModel: env.GEMINI_IMAGE_MODEL,
+          lastImageErrorCode: req.auth.imageGenerationErrorCode,
+        },
       });
     }
     return next();

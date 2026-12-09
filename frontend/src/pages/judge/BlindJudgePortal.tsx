@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Round1JudgeConsole } from './Round1JudgeConsole';
 import {
   Activity,
   AlertTriangle,
@@ -689,56 +690,14 @@ export const BlindJudgePortal: React.FC<{
         {/* ROUND 1 */}
         {tab === 'r1' && (
           <div className="space-y-5">
-            <div className="command-surface flex flex-wrap items-center justify-between gap-3 rounded-xl p-4 text-xs font-mono">
-              <div className="flex flex-wrap items-center gap-3">
-                <span className="inline-flex items-center gap-1.5 font-bold text-avengergold">
-                  <Eye className="h-4 w-4" /> Round 1 Blind Visual Rubric
-                </span>
-                <span className="rounded border border-slateborder bg-[#070A14] px-2.5 py-1 text-slate-200">
-                  Phase: <strong className="text-white">{roundMap.get(1)?.status ?? r1Data.roundStatus ?? 'LOCKED'}</strong>
-                </span>
-                <span className="rounded border border-slateborder bg-[#070A14] px-2.5 py-1 text-slate-200">
-                  Entries: <strong className="text-white">{r1Data.entries.length}</strong>
-                </span>
-                <span className="rounded border border-slateborder bg-[#070A14] px-2.5 py-1 text-slate-200">
-                  Images Ready: <strong className="text-arcblue">{r1RenderedCount}</strong>
-                </span>
-                <span className="rounded border border-slateborder bg-[#070A14] px-2.5 py-1 text-slate-200">
-                  Locked by You: <strong className="text-latveria">{r1LockedScored} / {r1Data.entries.length}</strong>
-                </span>
-              </div>
-              {r1Data.referenceAssetId && (
-                <span className="inline-flex items-center gap-1.5 text-emerald-300">
-                  <ShieldCheck className="h-4 w-4" /> Reference Image Linked
-                </span>
-              )}
-            </div>
-
-            {r1Data.entries.length === 0 ? (
-              <div className="command-surface rounded-2xl border border-slateborder p-8 text-center space-y-3">
-                <AlertTriangle className="mx-auto h-9 w-9 text-avengergold" />
-                <h2 className="font-display text-xl font-bold uppercase text-white">
-                  No Blind Round 1 Entries Ready Yet
-                </h2>
-                <p className="mx-auto max-w-xl text-sm text-slate-200">
-                  {Number(r1Data.totalLockedCount ?? 0) === 0
-                    ? `No squads have locked a Round 1 submission yet (Round 1 is currently ${roundMap.get(1)?.status ?? 'LOCKED'}). As soon as squads submit and Command enters Lock Submissions or Evaluation, blind cards will appear here automatically.`
-                    : `${r1Data.totalLockedCount} locked submission(s) exist — click Refresh or ask Admin to run Lock / Evaluation to reveal them.`}
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-5">
-                {r1Data.entries.map((entry) => (
-                  <R1EntryCard
-                    key={entry.submission_id}
-                    entry={entry}
-                    referenceAssetId={r1Data.referenceAssetId}
-                    onSave={saveR1Score}
-                  />
-                ))}
-              </div>
-            )}
-
+            <Round1JudgeConsole
+              data={r1Data as any}
+              onRefresh={loadAll}
+              onStatusMsg={(text) => {
+                setError('');
+                setMsg(text);
+              }}
+            />
             {renderStandingsCard(1, 'Official Round 1 Standings (Published)')}
           </div>
         )}

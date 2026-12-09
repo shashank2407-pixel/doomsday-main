@@ -15,6 +15,10 @@ export interface AuthUser {
   apiKeyVerifiedAt: string | null;
   apiKeyUpdatedAt: string | null;
   apiKeyReplacementCount: number;
+  imageGenerationVerified?: boolean;
+  imageGenerationModel?: string | null;
+  imageGenerationVerifiedAt?: string | null;
+  imageGenerationErrorCode?: string | null;
 }
 
 interface AuthContextValue {

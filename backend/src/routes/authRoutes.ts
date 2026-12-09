@@ -72,6 +72,10 @@ authRouter.get('/me', authMiddleware, (req, res) => {
       apiKeyVerifiedAt: req.auth!.apiKeyVerifiedAt,
       apiKeyUpdatedAt: req.auth!.apiKeyUpdatedAt,
       apiKeyReplacementCount: req.auth!.apiKeyReplacementCount,
+      imageGenerationVerified: req.auth!.imageGenerationVerified,
+      imageGenerationModel: req.auth!.imageGenerationModel,
+      imageGenerationVerifiedAt: req.auth!.imageGenerationVerifiedAt,
+      imageGenerationErrorCode: req.auth!.imageGenerationErrorCode,
     },
     csrfToken: req.auth!.csrfToken,
   });

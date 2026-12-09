@@ -1,13 +1,17 @@
+import { Round1CmsPanel } from './Round1CmsPanel';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { apiRequest, ApiError } from '../../api/httpClient';
+import { useAuth } from '../../hooks/useAuth';
 
 export const CmsManager: React.FC = () => {
+  const { user } = useAuth();
   const [msg, setMsg] = useState('');
   const [error, setError] = useState('');
   const [uploadedAssetId, setUploadedAssetId] = useState('');
   const [r1AssetInput, setR1AssetInput] = useState('');
   const [r1LinkedAssetId, setR1LinkedAssetId] = useState<string | null>(null);
+  const [round1Data, setRound1Data] = useState<any>(null);
   const [r3AssetInput, setR3AssetInput] = useState('');
   const [teams, setTeams] = useState<any[]>([]);
   const [heats, setHeats] = useState<any[]>([]);
@@ -40,6 +44,7 @@ export const CmsManager: React.FC = () => {
         apiRequest<{ questions: any[] }>('/admin/round5/cms'),
       ]);
       const r1 = (evRes.rounds ?? []).find((r: any) => r.id === 1);
+      setRound1Data(r1 ?? null);
       setR1LinkedAssetId(r1?.reference_asset_id ?? null);
       if (r1?.reference_asset_id) {
         setR1AssetInput((prev) => prev || r1.reference_asset_id);
@@ -363,6 +368,16 @@ export const CmsManager: React.FC = () => {
           <button type="submit" className="rounded bg-amber-500 px-4 py-2 font-mono text-xs font-bold text-obsidian">Upload Audio</button>
         </form>
       </div>
+
+      <Round1CmsPanel
+        round1={round1Data}
+        userRole={user?.role ?? 'ADMIN'}
+        onUpdated={loadRefs}
+        onNotice={(text) => {
+          setError('');
+          setMsg(text);
+        }}
+      />
 
       <div className="grid gap-5 md:grid-cols-2">
         <form onSubmit={linkR1Reference} className="rounded-lg border border-slateborder bg-slatecard p-5 space-y-2.5 text-xs">

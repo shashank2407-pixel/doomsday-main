@@ -26,6 +26,10 @@ export interface AuthContext {
   apiKeyVerifiedAt: string | null;
   apiKeyUpdatedAt: string | null;
   apiKeyReplacementCount: number;
+  imageGenerationVerified: boolean;
+  imageGenerationModel: string | null;
+  imageGenerationVerifiedAt: string | null;
+  imageGenerationErrorCode: string | null;
   csrfToken: string;
 }
 
@@ -64,9 +68,7 @@ async function resolveSessionAuth(tokenHash: string): Promise<AuthContext | { er
   const loader = (async (): Promise<AuthContext | { error: string; message: string }> => {
     const { rows } = await pool.query(
       `SELECT s.user_id, s.csrf_token, s.session_epoch, s.expires_at,
-              u.username, u.display_name, u.role_code, u.team_id, u.is_active,
-              u.api_onboarding_completed, u.api_key_status, u.api_key_verified_at,
-              u.api_key_updated_at, u.api_key_replacement_count,
+              u.*,
               t.team_code, t.team_name, t.status AS team_status,
               e.session_epoch AS global_epoch
          FROM sessions s
@@ -105,6 +107,10 @@ async function resolveSessionAuth(tokenHash: string): Promise<AuthContext | { er
       apiKeyVerifiedAt: row.api_key_verified_at ?? null,
       apiKeyUpdatedAt: row.api_key_updated_at ?? null,
       apiKeyReplacementCount: Number(row.api_key_replacement_count ?? 0),
+      imageGenerationVerified: Boolean(row.gemini_image_verified),
+      imageGenerationModel: (row.gemini_image_model as string | null) ?? null,
+      imageGenerationVerifiedAt: row.gemini_image_verified_at ?? null,
+      imageGenerationErrorCode: (row.gemini_image_error_code as string | null) ?? null,
       csrfToken: row.csrf_token,
     };
 

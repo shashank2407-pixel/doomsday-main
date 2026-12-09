@@ -21,6 +21,10 @@ import {
   enqueueAndProcessRound1Batch,
 } from '../services/round1Service';
 import {
+  adminAllowRound1Resubmission,
+  analyzeRound1ExceptionalQueue,
+} from '../services/round1OverhaulService';
+import {
   awardBestTrickBonus,
   bulkAssignRound2Sessions,
   resetRound2Heat,
@@ -153,6 +157,28 @@ const roundConfigSchema = z.object({
   graceBufferSeconds: z.number().int().min(0).max(30).optional(),
   extendSeconds: z.number().int().min(10).max(3600).optional(),
   referenceAssetId: z.string().uuid().optional(),
+  // Round 1 CMS Controls (Part 8)
+  maxGenerations: z.number().int().min(1).max(50).nullable().optional(),
+  requiredImageModel: z.string().min(3).max(96).optional(),
+  aiAssistantEnabled: z.boolean().optional(),
+  bonusPointsEnabled: z.boolean().optional(),
+  maxBonusPoints: z.number().min(1).max(50).optional(),
+  firstFinisherEnabled: z.boolean().optional(),
+  submissionLocked: z.boolean().optional(),
+  blindJudging: z.boolean().optional(),
+  challengeBrief: z.string().max(4000).optional(),
+  maxPromptChars: z.number().int().min(200).max(20000).optional(),
+  rubricDimensions: z
+    .array(
+      z.object({
+        key: z.enum(['subject', 'composition', 'spatial', 'color_lighting', 'background', 'fine_details']),
+        label: z.string().min(2).max(120),
+        description: z.string().min(2).max(300),
+        maxPoints: z.number().positive().max(100),
+      })
+    )
+    .length(6)
+    .optional(),
 }).strict();
 
 adminRouter.patch('/rounds/:id/config', validateBody(roundConfigSchema), async (req, res, next) => {
@@ -161,19 +187,82 @@ adminRouter.patch('/rounds/:id/config', validateBody(roundConfigSchema), async (
     if (!Number.isInteger(id) || id < 1 || id > 5) {
       return res.status(400).json({ error: 'INVALID_ROUND_ID', message: 'Round ID must be an integer between 1 and 5.' });
     }
+
+    const body = req.body as Record<string, any>;
+    const touchesScoringRules =
+      body.bonusPointsEnabled !== undefined ||
+      body.maxBonusPoints !== undefined ||
+      body.rubricDimensions !== undefined;
+    if (touchesScoringRules && req.auth!.role !== 'SUPER_ADMIN') {
+      return res.status(403).json({
+        error: 'SUPER_ADMIN_ONLY',
+        message: 'Bonus-point eligibility and evaluation rubric rules may only be configured by a Super Admin.',
+      });
+    }
+
+    if (Array.isArray(body.rubricDimensions)) {
+      const totalWeight = body.rubricDimensions.reduce((sum: number, d: any) => sum + Number(d.maxPoints || 0), 0);
+      if (Math.abs(totalWeight - 100) > 0.01) {
+        return res.status(422).json({
+          error: 'INVALID_RUBRIC_SUM',
+          message: `Rubric dimension weights must sum to 100 points (received ${totalWeight}).`,
+        });
+      }
+    }
+
+    const configPatch: Record<string, any> = {};
+    if (body.maxGenerations !== undefined) configPatch.max_generations = body.maxGenerations;
+    if (body.requiredImageModel !== undefined) configPatch.required_image_model = body.requiredImageModel;
+    if (body.aiAssistantEnabled !== undefined) configPatch.ai_assistant_enabled = body.aiAssistantEnabled;
+    if (body.bonusPointsEnabled !== undefined) configPatch.bonus_points_enabled = body.bonusPointsEnabled;
+    if (body.maxBonusPoints !== undefined) configPatch.max_bonus_points = body.maxBonusPoints;
+    if (body.firstFinisherEnabled !== undefined) configPatch.first_finisher_enabled = body.firstFinisherEnabled;
+    if (body.submissionLocked !== undefined) configPatch.submission_locked = body.submissionLocked;
+    if (body.blindJudging !== undefined) configPatch.blind_judging = body.blindJudging;
+    if (body.challengeBrief !== undefined) configPatch.challenge_brief = body.challengeBrief;
+    if (body.maxPromptChars !== undefined) configPatch.max_prompt_chars = body.maxPromptChars;
+    if (body.rubricDimensions !== undefined) configPatch.rubric_dimensions = body.rubricDimensions;
+
+    const hasPatch = Object.keys(configPatch).length > 0;
+
     const upd = await pool.query(
       `UPDATE rounds
           SET advancement_count = COALESCE($2, advancement_count),
               grace_buffer_seconds = COALESCE($3, grace_buffer_seconds),
               reference_asset_id = COALESCE($4, reference_asset_id),
               closes_at = CASE WHEN $5::int IS NOT NULL AND closes_at IS NOT NULL THEN closes_at + ($5 || ' seconds')::interval ELSE closes_at END,
+              config_json = CASE WHEN $6::boolean THEN COALESCE(config_json, '{}'::jsonb) || $7::jsonb ELSE config_json END,
               version = version + 1,
               updated_at = NOW()
         WHERE id = $1
         RETURNING *`,
-      [id, req.body.advancementCount ?? null, req.body.graceBufferSeconds ?? null, req.body.referenceAssetId ?? null, req.body.extendSeconds ?? null]
+      [
+        id,
+        body.advancementCount ?? null,
+        body.graceBufferSeconds ?? null,
+        body.referenceAssetId ?? null,
+        body.extendSeconds ?? null,
+        hasPatch,
+        JSON.stringify(configPatch),
+      ]
     );
     if (upd.rows.length === 0) return res.status(404).json({ error: 'ROUND_NOT_FOUND' });
+
+    if (hasPatch || body.advancementCount !== undefined || body.extendSeconds !== undefined || body.referenceAssetId !== undefined) {
+      await writeAuditLog({
+        actorUserId: req.auth!.userId,
+        actorRole: req.auth!.role,
+        actionType: 'ROUND_CONFIG_UPDATED',
+        targetEntity: 'ROUND',
+        targetId: String(id),
+        details: {
+          ...configPatch,
+          advancementCount: body.advancementCount,
+          extendSeconds: body.extendSeconds,
+        },
+      }).catch(() => {});
+    }
+
     invalidateSnapshotCache();
     const snapshot = await getPublicEventSnapshot();
     sseHub.broadcastPublicState(snapshot);
@@ -219,7 +308,10 @@ adminRouter.get('/teams', async (_req, res, next) => {
               u.api_key_verified_at,
               u.api_key_updated_at,
               u.api_key_last_error,
-              u.api_key_replacement_count
+              u.api_key_replacement_count,
+              u.gemini_image_verified,
+              u.gemini_image_model,
+              u.gemini_image_error_code
          FROM teams t
          LEFT JOIN users u ON u.team_id = t.id
         ORDER BY t.team_code ASC`
@@ -328,14 +420,26 @@ adminRouter.get('/round1/submissions', async (_req, res, next) => {
     const { rows } = await pool.query(
       `SELECT s.id AS submission_id, t.team_code, t.team_name, s.prompt_text,
               s.char_count, s.blind_alias, s.submitted_at,
-              j.id AS job_id, j.status AS job_status, j.output_asset_id, j.error_message
+              s.submission_order, s.time_taken_ms, s.generation_count_used,
+              s.max_generations_allowance, s.generation_number_used, s.is_first_finisher,
+              s.ai_flag_status, s.ai_flag_json, s.resubmission_count,
+              j.id AS job_id,
+              CASE WHEN s.final_asset_id IS NOT NULL THEN 'SUCCEEDED' ELSE j.status END AS job_status,
+              COALESCE(s.final_asset_id, j.output_asset_id) AS output_asset_id,
+              j.error_message,
+              COALESCE(b.bonus_total, 0)::numeric AS bonus_total
          FROM r1_submissions s
          JOIN teams t ON t.id = s.team_id
          LEFT JOIN LATERAL (
            SELECT * FROM r1_ai_jobs WHERE submission_id = s.id ORDER BY created_at DESC LIMIT 1
          ) j ON TRUE
+         LEFT JOIN (
+           SELECT submission_id, COALESCE(SUM(points), 0) AS bonus_total
+             FROM r1_bonus_point_awards
+            GROUP BY submission_id
+         ) b ON b.submission_id = s.id
         WHERE s.status = 'LOCKED'
-        ORDER BY s.submitted_at ASC`
+        ORDER BY COALESCE(s.submission_order, 999999) ASC, s.submitted_at ASC`
     );
     res.json({ submissions: rows });
   } catch (err) {
@@ -392,6 +496,33 @@ adminRouter.post('/round1/aggregate', async (req, res, next) => {
   try {
     const out = await aggregateRound1Scores(req.auth!.userId);
     sseHub.emit('event:auth', 'state_update', { type: 'EVALUATION_DATA_UPDATED', roundId: 1 });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r1ResubmitSchema = z.object({
+  reason: z.string().min(5).max(500),
+}).strict();
+
+adminRouter.post('/round1/submissions/:submissionId/allow-resubmit', validateBody(r1ResubmitSchema), async (req, res, next) => {
+  try {
+    const out = await adminAllowRound1Resubmission({
+      submissionId: String(req.params.submissionId),
+      adminUserId: req.auth!.userId,
+      adminRole: req.auth!.role,
+      reason: req.body.reason,
+    });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round1/analyze-exceptional', async (req, res, next) => {
+  try {
+    const out = await analyzeRound1ExceptionalQueue(req.auth!.userId);
     res.json(out);
   } catch (err) {
     next(err);

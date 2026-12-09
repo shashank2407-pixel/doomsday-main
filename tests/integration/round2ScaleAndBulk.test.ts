@@ -40,6 +40,7 @@ describe('Round 2 Scale — Multi-Squad Bulk Access & 100-Squad AI Rate-Limit Ga
       '003_round5_strategy.sql',
       '005_admin_purge_guard.sql',
       '006_gemini_onboarding.sql',
+      '007_round1_overhaul.sql',
     ]) {
       const sql = fs.readFileSync(path.resolve(__dirname, '../../database/migrations', mig), 'utf8');
       await pg.exec(sql);

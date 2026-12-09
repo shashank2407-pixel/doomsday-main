@@ -152,6 +152,10 @@ export async function loginWithPassword(params: {
         apiKeyVerifiedAt: user.api_key_verified_at ?? null,
         apiKeyUpdatedAt: user.api_key_updated_at ?? null,
         apiKeyReplacementCount: Number(user.api_key_replacement_count ?? 0),
+        imageGenerationVerified: Boolean(user.gemini_image_verified),
+        imageGenerationModel: (user.gemini_image_model as string | null) ?? null,
+        imageGenerationVerifiedAt: user.gemini_image_verified_at ?? null,
+        imageGenerationErrorCode: (user.gemini_image_error_code as string | null) ?? null,
       },
     };
   });

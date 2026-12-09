@@ -34,11 +34,13 @@ describe('QA Director — Adversarial, Concurrency, State Machine & Persistence 
     const sql3 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/003_round5_strategy.sql'), 'utf8');
     const sql5 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/005_admin_purge_guard.sql'), 'utf8');
     const sql6 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/006_gemini_onboarding.sql'), 'utf8');
+    const sql7 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/007_round1_overhaul.sql'), 'utf8');
     await pg.exec(sql1);
     await pg.exec(sql2);
     await pg.exec(sql3);
     await pg.exec(sql5);
     await pg.exec(sql6);
+    await pg.exec(sql7);
 
     const saHash = await hashPassword('SuperSecret#2026!');
     const admHash = await hashPassword('AdminSecret#2026!');
