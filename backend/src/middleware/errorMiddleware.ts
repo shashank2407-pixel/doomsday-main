@@ -38,6 +38,11 @@ export function errorMiddleware(err: AppError, req: Request, res: Response, _nex
     message = 'An internal server error occurred.';
   }
 
+  const retryAfter = (err.details as any)?.retryAfterSeconds;
+  if (statusCode === 429 && typeof retryAfter === 'number' && retryAfter > 0) {
+    res.setHeader('Retry-After', String(retryAfter));
+  }
+
   res.status(statusCode).json({
     error: errorCode,
     message,

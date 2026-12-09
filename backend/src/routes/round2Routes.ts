@@ -10,8 +10,8 @@ export const round2Router = Router();
 
 const chatCooldownLimiter = createRateLimiter({
   name: 'r2_chat',
-  capacity: 2,
-  refillPerSec: 0.35, // ~1 message every ~3s per squad
+  capacity: 6,
+  refillPerSec: 1, // HTTP flood backstop; per-squad AI cooldown & single-flight lock enforced inside round2Service
   keyBy: 'authUser',
 });
 

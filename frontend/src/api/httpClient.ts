@@ -41,7 +41,16 @@ export async function apiRequest<T = any>(
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new ApiError(res.status, data.error || 'HTTP_ERROR', data.message || `Request failed (${res.status})`, data.details);
+    let msg = data.message || `Request failed (${res.status})`;
+    if (data.error === 'VALIDATION_ERROR' && data.details && typeof data.details === 'object') {
+      const firstErrors = Object.entries(data.details)
+        .flatMap(([field, errs]) => (Array.isArray(errs) && errs.length > 0 ? [`${field}: ${errs[0]}`] : []))
+        .slice(0, 3);
+      if (firstErrors.length > 0) {
+        msg = `${msg} (${firstErrors.join('; ')})`;
+      }
+    }
+    throw new ApiError(res.status, data.error || 'HTTP_ERROR', msg, data.details);
   }
   return data as T;
 }

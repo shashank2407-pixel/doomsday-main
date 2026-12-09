@@ -16,6 +16,18 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
   const [sessions, setSessions] = useState<any[]>([]);
   const [pitches, setPitches] = useState<any[]>([]);
   const [decrees, setDecrees] = useState<any[]>([]);
+  const [aiStatus, setAiStatus] = useState<any>(null);
+  const [aiForm, setAiForm] = useState<{
+    primaryProvider: string;
+    fallbackProvider: string;
+    maxConcurrency: number;
+    geminiRpmLimit: number;
+    groqRpmLimit: number;
+    squadCooldownMs: number;
+    exhaustedMode: string;
+  } | null>(null);
+  const [r2Search, setR2Search] = useState('');
+  const [r2HeatFilter, setR2HeatFilter] = useState('ALL');
   const [sysHealth, setSysHealth] = useState<{
     ok: boolean;
     db: string;
@@ -34,7 +46,7 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
       const [tRes, r1Res, r2Res, r4Res, r5Res, hRes] = await Promise.all([
         apiRequest<{ teams: any[] }>('/admin/teams'),
         apiRequest<{ submissions: any[] }>('/admin/round1/submissions'),
-        apiRequest<{ heats: any[]; sessions: any[] }>('/admin/round2/heats'),
+        apiRequest<{ heats: any[]; sessions: any[]; aiStatus?: any }>('/admin/round2/heats'),
         apiRequest<{ pitches: any[] }>('/round4/arena'),
         apiRequest<{ decrees: any[] }>('/admin/round5/cms'),
         apiRequest<any>('/health').catch(() => null),
@@ -43,6 +55,10 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
       setR1Subs(r1Res.submissions);
       setHeats(r2Res.heats);
       setSessions(r2Res.sessions);
+      if (r2Res.aiStatus) {
+        setAiStatus(r2Res.aiStatus);
+        setAiForm((prev) => prev ?? r2Res.aiStatus.policy);
+      }
       setPitches(r4Res.pitches);
       setDecrees(r5Res.decrees);
       if (hRes) setSysHealth(hRes);
@@ -351,13 +367,161 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
             </div>
 
             <section className="rounded-lg border border-slateborder bg-slatecard p-5 space-y-4">
-              <h3 className="font-display text-sm font-bold text-crimson">Round 2 — JARVIS Gone Rogue (Batches &amp; Squad Sessions)</h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-display text-sm font-bold text-crimson">Round 2 — JARVIS Gone Rogue (Batches &amp; Squad Sessions)</h3>
+                <button
+                  type="button"
+                  onClick={() => setTab('cms')}
+                  className="rounded border border-avengergold/60 bg-avengergold/15 px-3 py-1 font-mono text-[11px] font-bold text-avengergold hover:bg-avengergold hover:text-obsidian"
+                >
+                  + Bulk Assign Squads in CMS
+                </button>
+              </div>
+
+              {/* AI Rate-Limit & Capacity Guard */}
+              {aiStatus && aiForm && (
+                <div className="rounded-lg border border-arcblue/40 bg-obsidian p-4 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono font-bold text-arcblue">AI Rate-Limit Gateway (100-Squad Guard)</span>
+                    <div className="flex flex-wrap gap-2 font-mono text-[11px]">
+                      <span className="rounded border border-slateborder bg-slatecard px-2 py-0.5 text-slate-200">
+                        60s Req: {aiStatus.metricsLast60s?.totalRequests ?? 0}
+                      </span>
+                      <span className="rounded border border-latveria/50 bg-latveria/10 px-2 py-0.5 text-emerald-300">
+                        Live OK: {aiStatus.metricsLast60s?.liveSucceeded ?? 0}
+                      </span>
+                      <span className={`rounded border px-2 py-0.5 ${(aiStatus.metricsLast60s?.rateLimited429 ?? 0) > 0 ? 'border-amber-400 bg-amber-500/15 text-amber-200' : 'border-slateborder bg-slatecard text-slate-300'}`}>
+                        429 Cooldowns: {aiStatus.metricsLast60s?.rateLimited429 ?? 0}
+                      </span>
+                      <span className="rounded border border-slateborder bg-slatecard px-2 py-0.5 text-slate-300">
+                        Fallbacks: {aiStatus.metricsLast60s?.simulationFallbacks ?? 0} • Avg {aiStatus.metricsLast60s?.avgLatencyMs ?? 0}ms
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2 font-mono text-[11px]">
+                    {(aiStatus.providers ?? []).map((p: any) => (
+                      <span
+                        key={p.name}
+                        className={`rounded border px-2.5 py-1 ${
+                          !p.configured
+                            ? 'border-slateborder/60 text-slate-400'
+                            : p.healthyKeys > 0
+                            ? 'border-latveria/50 bg-latveria/10 text-emerald-200'
+                            : 'border-amber-500/60 bg-amber-500/15 text-amber-200'
+                        }`}
+                      >
+                        {p.name.toUpperCase()}: {p.configured ? `${p.healthyKeys}/${p.totalKeys} keys ready • act:${p.activeInFlight} q:${p.queued}` : 'not configured'}
+                        {p.soonestRecoverySec > 0 ? ` (cool ${p.soonestRecoverySec}s)` : ''}
+                      </span>
+                    ))}
+                  </div>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void runAction(
+                        async () => {
+                          const res = await apiRequest<{ status: any }>('/admin/round2/ai-config', {
+                            method: 'PATCH',
+                            body: JSON.stringify(aiForm),
+                          });
+                          setAiStatus(res.status);
+                          setAiForm(res.status.policy);
+                        },
+                        'Updated Round 2 AI rate-limit & cooldown policy.'
+                      );
+                    }}
+                    className="grid gap-2 border-t border-slateborder/60 pt-3 sm:grid-cols-4 lg:grid-cols-7 items-end"
+                  >
+                    <label className="space-y-1">
+                      <span className="block font-mono text-[10px] text-slate-400">Primary AI</span>
+                      <select
+                        value={aiForm.primaryProvider}
+                        onChange={(e) => setAiForm({ ...aiForm, primaryProvider: e.target.value })}
+                        className="w-full rounded border border-slateborder bg-slatecard p-1.5 text-white"
+                      >
+                        <option value="gemini">gemini</option>
+                        <option value="groq">groq</option>
+                        <option value="ollama">ollama</option>
+                        <option value="simulation">simulation</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block font-mono text-[10px] text-slate-400">Fallback AI</span>
+                      <select
+                        value={aiForm.fallbackProvider}
+                        onChange={(e) => setAiForm({ ...aiForm, fallbackProvider: e.target.value })}
+                        className="w-full rounded border border-slateborder bg-slatecard p-1.5 text-white"
+                      >
+                        <option value="groq">groq</option>
+                        <option value="gemini">gemini</option>
+                        <option value="ollama">ollama</option>
+                        <option value="simulation">simulation</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block font-mono text-[10px] text-slate-400">Max Concurrent</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={100}
+                        value={aiForm.maxConcurrency}
+                        onChange={(e) => setAiForm({ ...aiForm, maxConcurrency: Number(e.target.value || 10) })}
+                        className="w-full rounded border border-slateborder bg-slatecard p-1.5 text-white"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block font-mono text-[10px] text-slate-400">Gemini RPM (0=auto)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={10000}
+                        value={aiForm.geminiRpmLimit}
+                        onChange={(e) => setAiForm({ ...aiForm, geminiRpmLimit: Number(e.target.value || 0) })}
+                        className="w-full rounded border border-slateborder bg-slatecard p-1.5 text-white"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block font-mono text-[10px] text-slate-400">Squad Cooldown (ms)</span>
+                      <input
+                        type="number"
+                        min={500}
+                        max={30000}
+                        step={500}
+                        value={aiForm.squadCooldownMs}
+                        onChange={(e) => setAiForm({ ...aiForm, squadCooldownMs: Number(e.target.value || 4000) })}
+                        className="w-full rounded border border-slateborder bg-slatecard p-1.5 text-white"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block font-mono text-[10px] text-slate-400">On 429 Saturated</span>
+                      <select
+                        value={aiForm.exhaustedMode}
+                        onChange={(e) => setAiForm({ ...aiForm, exhaustedMode: e.target.value })}
+                        className="w-full rounded border border-slateborder bg-slatecard p-1.5 text-white"
+                      >
+                        <option value="RETRY_429">Ask Squad Retry (429)</option>
+                        <option value="SIMULATION_FALLBACK">Fallback Simulation</option>
+                      </select>
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="rounded bg-arcblue px-3 py-1.5 font-mono font-bold text-obsidian hover:bg-sky-300 disabled:opacity-50"
+                    >
+                      Save Guard
+                    </button>
+                  </form>
+                </div>
+              )}
+
               <div className="space-y-2">
                 {heats.map((h) => (
                   <div key={h.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-slateborder bg-obsidian p-3 text-xs">
                     <div>
                       <span className="font-mono font-bold text-crimson">Batch #{h.heat_number}</span>{' '}
-                      <span className="text-slate-400">• {h.duration_seconds}s • Status: </span>
+                      <span className="text-slate-400">• {h.duration_seconds}s • {h.total_sessions ?? 0} squad(s) ({h.solved_sessions ?? 0} solved) • Status: </span>
                       <span className={`font-mono font-bold ${h.status === 'ACTIVE' ? 'text-emerald-400' : h.status === 'COMPLETED' ? 'text-amber-300' : 'text-slate-300'}`}>
                         {h.status}
                       </span>
@@ -391,39 +555,85 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
                 ))}
               </div>
 
-              {sessions.length > 0 && (
-                <div className="grid gap-2 md:grid-cols-2">
-                  {sessions.map((s) => (
-                    <div key={s.id} className="rounded border border-slateborder bg-obsidian p-3 text-xs space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono font-bold text-avengergold">{s.team_code} ({s.team_name})</span>
-                        <span className="font-mono text-slate-300">{s.status} {s.speed_points > 0 ? `• +${s.speed_points} pts` : ''}</span>
-                      </div>
-                      <p className="text-slate-400">
-                        Target: <span className="text-slate-200">&quot;{s.secret_target_phrase}&quot;</span> • Banned: {Array.isArray(s.forbidden_words_json) ? s.forbidden_words_json.join(', ') : ''}
-                      </p>
-                      <div className="flex flex-wrap gap-2 pt-1">
-                        <button
-                          onClick={() => void runAction(() => apiRequest(`/admin/round2/sessions/${s.id}/feature`, { method: 'POST' }), `Featuring ${s.team_code} on /display`)}
-                          className={`rounded border px-2.5 py-1 font-mono text-[11px] ${
-                            s.is_featured_on_display
-                              ? 'border-arcblue bg-arcblue/20 font-bold text-arcblue'
-                              : 'border-slateborder text-slate-300'
-                          }`}
+              {sessions.length > 0 && (() => {
+                const filtered = sessions.filter((s) => {
+                  const matchHeat = r2HeatFilter === 'ALL' || String(s.heat_id) === r2HeatFilter;
+                  const q = r2Search.trim().toLowerCase();
+                  const matchText =
+                    !q ||
+                    String(s.team_code || '').toLowerCase().includes(q) ||
+                    String(s.team_name || '').toLowerCase().includes(q);
+                  return matchHeat && matchText;
+                });
+                return (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-mono text-slate-300">
+                        Squad Sessions ({filtered.length} of {sessions.length})
+                      </span>
+                      <div className="flex flex-wrap gap-2">
+                        <select
+                          value={r2HeatFilter}
+                          onChange={(e) => setR2HeatFilter(e.target.value)}
+                          className="rounded border border-slateborder bg-obsidian px-2.5 py-1 text-white"
                         >
-                          {s.is_featured_on_display ? '★ Featured on /display' : 'Feature on /display'}
-                        </button>
-                        <button
-                          onClick={() => void runAction(() => apiRequest(`/admin/round2/sessions/${s.id}/best-trick`, { method: 'POST', body: JSON.stringify({ bonusPoints: 5 }) }), `Awarded +5 Best Trick bonus to ${s.team_code}`)}
-                          className="rounded border border-avengergold/50 px-2.5 py-1 font-mono text-[11px] text-avengergold hover:bg-avengergold/10"
-                        >
-                          +5 Best Trick ({s.best_trick_bonus ?? 0})
-                        </button>
+                          <option value="ALL">All Batches</option>
+                          {heats.map((h) => (
+                            <option key={h.id} value={h.id}>
+                              Batch #{h.heat_number}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={r2Search}
+                          onChange={(e) => setR2Search(e.target.value)}
+                          placeholder="Search squad..."
+                          className="rounded border border-slateborder bg-obsidian px-2.5 py-1 text-white"
+                        />
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
+                    <div className="grid gap-2 md:grid-cols-2">
+                      {filtered.slice(0, 24).map((s) => (
+                        <div key={s.id} className="rounded border border-slateborder bg-obsidian p-3 text-xs space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="font-mono font-bold text-avengergold">
+                              B#{s.heat_number ?? '?'} • {s.team_code} ({s.team_name})
+                            </span>
+                            <span className="font-mono text-slate-300">{s.status} {s.speed_points > 0 ? `• +${s.speed_points} pts` : ''}</span>
+                          </div>
+                          <p className="text-slate-400">
+                            Target: <span className="text-slate-200">&quot;{s.secret_target_phrase}&quot;</span> • Banned: {Array.isArray(s.forbidden_words_json) ? s.forbidden_words_json.join(', ') : ''}
+                          </p>
+                          <div className="flex flex-wrap gap-2 pt-1">
+                            <button
+                              onClick={() => void runAction(() => apiRequest(`/admin/round2/sessions/${s.id}/feature`, { method: 'POST' }), `Featuring ${s.team_code} on /display`)}
+                              className={`rounded border px-2.5 py-1 font-mono text-[11px] ${
+                                s.is_featured_on_display
+                                  ? 'border-arcblue bg-arcblue/20 font-bold text-arcblue'
+                                  : 'border-slateborder text-slate-300'
+                              }`}
+                            >
+                              {s.is_featured_on_display ? '★ Featured on /display' : 'Feature on /display'}
+                            </button>
+                            <button
+                              onClick={() => void runAction(() => apiRequest(`/admin/round2/sessions/${s.id}/best-trick`, { method: 'POST', body: JSON.stringify({ bonusPoints: 5 }) }), `Awarded +5 Best Trick bonus to ${s.team_code}`)}
+                              className="rounded border border-avengergold/50 px-2.5 py-1 font-mono text-[11px] text-avengergold hover:bg-avengergold/10"
+                            >
+                              +5 Best Trick ({s.best_trick_bonus ?? 0})
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    {filtered.length > 24 && (
+                      <p className="font-mono text-[11px] text-slate-400">
+                        Showing first 24 of {filtered.length} matching sessions — filter by batch or squad code above.
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
             </section>
 
             {r1Subs.length > 0 && (

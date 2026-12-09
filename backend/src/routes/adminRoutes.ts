@@ -19,7 +19,18 @@ import {
   assignBlindAliasesForRound1,
   enqueueAndProcessRound1Batch,
 } from '../services/round1Service';
-import { awardBestTrickBonus, resetRound2Heat, startRound2Heat, stopRound2Heat } from '../services/round2Service';
+import {
+  awardBestTrickBonus,
+  bulkAssignRound2Sessions,
+  resetRound2Heat,
+  startRound2Heat,
+  stopRound2Heat,
+} from '../services/round2Service';
+import {
+  getAiGatewayStatus,
+  syncAiPolicyFromRoundConfig,
+  updateAiGatewayPolicy,
+} from '../services/ai/aiRouter';
 import { getRound3CinematicRevealPackage, scoreRound3Auto } from '../services/round3Service';
 import { applyDoomPlusOneTwist, forgeVillainForPitch, openPitchVoting } from '../services/round4Service';
 import { activateDoomDecree } from '../services/round5Service';
@@ -380,14 +391,87 @@ adminRouter.delete('/round1/reference', async (_req, res, next) => {
   }
 });
 
-// 6. Round 2 Heats & Sessions CMS
+// 6. Round 2 Heats, Multi-Squad Sessions & AI Rate-Limit Gateway
 adminRouter.get('/round2/heats', async (_req, res, next) => {
   try {
-    const heats = await pool.query(`SELECT * FROM r2_heats ORDER BY heat_number ASC`);
-    const sessions = await pool.query(
-      `SELECT cs.*, t.team_code, t.team_name FROM r2_chat_sessions cs JOIN teams t ON t.id = cs.team_id ORDER BY t.team_code ASC`
+    const [heats, sessions, r2Round] = await Promise.all([
+      pool.query(
+        `SELECT h.*,
+                COUNT(cs.id)::int AS total_sessions,
+                COUNT(cs.id) FILTER (WHERE cs.status = 'ACTIVE')::int AS active_sessions,
+                COUNT(cs.id) FILTER (WHERE cs.status = 'SOLVED')::int AS solved_sessions,
+                COUNT(cs.id) FILTER (WHERE cs.status = 'WAITING')::int AS waiting_sessions
+           FROM r2_heats h
+           LEFT JOIN r2_chat_sessions cs ON cs.heat_id = h.id
+          GROUP BY h.id
+          ORDER BY h.heat_number ASC`
+      ),
+      pool.query(
+        `SELECT cs.*, t.team_code, t.team_name, h.heat_number
+           FROM r2_chat_sessions cs
+           JOIN teams t ON t.id = cs.team_id
+           JOIN r2_heats h ON h.id = cs.heat_id
+          ORDER BY h.heat_number ASC, t.team_code ASC`
+      ),
+      pool.query(`SELECT config_json FROM rounds WHERE id = 2`),
+    ]);
+    if (r2Round.rows[0]?.config_json) {
+      syncAiPolicyFromRoundConfig(r2Round.rows[0].config_json);
+    }
+    res.json({ heats: heats.rows, sessions: sessions.rows, aiStatus: getAiGatewayStatus() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.get('/round2/ai-status', async (_req, res, next) => {
+  try {
+    const r2Round = await pool.query(`SELECT config_json FROM rounds WHERE id = 2`);
+    if (r2Round.rows[0]?.config_json) {
+      syncAiPolicyFromRoundConfig(r2Round.rows[0].config_json);
+    }
+    res.json(getAiGatewayStatus());
+  } catch (err) {
+    next(err);
+  }
+});
+
+const aiConfigSchema = z.object({
+  primaryProvider: z.enum(['gemini', 'groq', 'ollama', 'simulation']).optional(),
+  fallbackProvider: z.enum(['gemini', 'groq', 'ollama', 'simulation']).optional(),
+  maxConcurrency: z.number().int().min(1).max(100).optional(),
+  geminiRpmLimit: z.number().int().min(0).max(10000).optional(),
+  groqRpmLimit: z.number().int().min(0).max(10000).optional(),
+  squadCooldownMs: z.number().int().min(500).max(30000).optional(),
+  exhaustedMode: z.enum(['RETRY_429', 'SIMULATION_FALLBACK']).optional(),
+}).strict();
+
+adminRouter.patch('/round2/ai-config', validateBody(aiConfigSchema), async (req, res, next) => {
+  try {
+    const updatedPolicy = updateAiGatewayPolicy(req.body);
+    await pool.query(
+      `UPDATE rounds
+          SET config_json = COALESCE(config_json, '{}'::jsonb) || jsonb_build_object(
+                'chat_cooldown_ms', $1::int,
+                'ai_policy', $2::jsonb
+              ),
+              version = version + 1,
+              updated_at = NOW()
+        WHERE id = 2`,
+      [updatedPolicy.squadCooldownMs, JSON.stringify(updatedPolicy)]
     );
-    res.json({ heats: heats.rows, sessions: sessions.rows });
+    await writeAuditLog({
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role,
+      actionType: 'R2_AI_CONFIG_UPDATED',
+      targetEntity: 'ROUND_2',
+      targetId: '2',
+      details: updatedPolicy as any,
+    });
+    invalidateSnapshotCache();
+    const snapshot = await getPublicEventSnapshot();
+    sseHub.broadcastPublicState(snapshot);
+    res.json({ ok: true, status: getAiGatewayStatus() });
   } catch (err) {
     next(err);
   }
@@ -435,6 +519,35 @@ adminRouter.post('/round2/sessions', validateBody(r2SessionSchema), async (req, 
       [heatId, teamId, secretTargetPhrase, JSON.stringify(forbiddenWords), hintText ?? null]
     );
     res.status(201).json({ session: ins.rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r2PresetSchema = z.object({
+  secretTargetPhrase: z.string().min(2).max(160),
+  forbiddenWords: z.array(z.string().min(1).max(40)).min(1).max(10),
+  hintText: z.string().max(300).nullable().optional(),
+}).strict();
+
+const r2BulkSessionsSchema = z.object({
+  mode: z.enum(['SINGLE_BATCH', 'AUTO_SPLIT']),
+  heatId: z.string().uuid().optional(),
+  batchSize: z.number().int().min(1).max(200).optional(),
+  durationSeconds: z.number().int().min(30).max(900).optional(),
+  systemPromptModifier: z.string().max(500).optional(),
+  targetScope: z.enum(['SELECTED', 'ALL_ACTIVE', 'UNASSIGNED_ACTIVE']),
+  teamIds: z.array(z.string().uuid()).max(500).optional(),
+  presets: z.array(r2PresetSchema).min(1).max(25),
+}).strict();
+
+adminRouter.post('/round2/sessions/bulk', validateBody(r2BulkSessionsSchema), async (req, res, next) => {
+  try {
+    const out = await bulkAssignRound2Sessions({
+      actorUserId: req.auth!.userId,
+      ...req.body,
+    });
+    res.status(201).json(out);
   } catch (err) {
     next(err);
   }

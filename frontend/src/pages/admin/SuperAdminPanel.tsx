@@ -221,7 +221,7 @@ export const SuperAdminPanel: React.FC = () => {
             <h2 className="font-display text-base font-bold uppercase text-avengergold">Create Staff Account</h2>
             <input name="username" placeholder="Username" required className="command-inset w-full rounded-lg p-2.5 text-white" />
             <input name="displayName" placeholder="Display Name" required className="command-inset w-full rounded-lg p-2.5 text-white" />
-            <input name="password" type="password" placeholder="Password (min 8 chars)" required className="command-inset w-full rounded-lg p-2.5 text-white" />
+            <input name="password" type="password" minLength={8} placeholder="Password (min 8 chars)" required className="command-inset w-full rounded-lg p-2.5 text-white" />
             <select name="roleCode" className="command-inset w-full rounded-lg p-2.5 text-white">
               <option value="JUDGE">JUDGE</option>
               <option value="ADMIN">ADMIN</option>

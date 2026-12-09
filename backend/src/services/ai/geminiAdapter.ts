@@ -1,18 +1,27 @@
 import { env } from '../../config/env';
-import { TextAiProvider, TextAiResponse, TextGenerationMessage } from './aiProvider.interface';
+import {
+  parseApiKeyPool,
+  parseRetryAfterMs,
+  TextAiProvider,
+  TextAiResponse,
+  TextGenerationMessage,
+  TextGenerationOptions,
+} from './aiProvider.interface';
 
 export class GeminiAdapter implements TextAiProvider {
   readonly name = 'gemini';
 
-  isConfigured(): boolean {
-    return Boolean(env.GEMINI_API_KEY && env.GEMINI_API_KEY.trim().length > 0);
+  getApiKeys(): string[] {
+    return parseApiKeyPool(process.env.GEMINI_API_KEYS ?? env.GEMINI_API_KEYS, process.env.GEMINI_API_KEY ?? env.GEMINI_API_KEY);
   }
 
-  async generate(
-    messages: TextGenerationMessage[],
-    options?: { maxTokens?: number; temperature?: number; jsonMode?: boolean }
-  ): Promise<TextAiResponse> {
-    if (!this.isConfigured()) throw new Error('GEMINI_API_KEY not configured');
+  isConfigured(): boolean {
+    return this.getApiKeys().length > 0;
+  }
+
+  async generate(messages: TextGenerationMessage[], options?: TextGenerationOptions): Promise<TextAiResponse> {
+    const apiKey = options?.apiKey ?? this.getApiKeys()[0];
+    if (!apiKey) throw Object.assign(new Error('GEMINI_API_KEY not configured'), { statusCode: 503 });
     const t0 = Date.now();
 
     const systemMsg = messages.find((m) => m.role === 'system')?.content;
@@ -23,7 +32,7 @@ export class GeminiAdapter implements TextAiProvider {
         parts: [{ text: m.content }],
       }));
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY!)}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(apiKey)}`;
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -41,7 +50,11 @@ export class GeminiAdapter implements TextAiProvider {
 
     if (!res.ok) {
       const txt = await res.text().catch(() => '');
-      throw Object.assign(new Error(`Gemini HTTP ${res.status}: ${txt.slice(0, 120)}`), { statusCode: res.status });
+      const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'), txt);
+      throw Object.assign(new Error(`Gemini HTTP ${res.status}: ${txt.slice(0, 140)}`), {
+        statusCode: res.status,
+        retryAfterMs,
+      });
     }
     const data = (await res.json()) as any;
     const text = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';

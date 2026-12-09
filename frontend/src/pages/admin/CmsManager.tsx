@@ -16,6 +16,20 @@ export const CmsManager: React.FC = () => {
   const [r3Images, setR3Images] = useState<any[]>([]);
   const [r5Questions, setR5Questions] = useState<any[]>([]);
 
+  // Multi-squad Round 2 session assignment state
+  const [assignMode, setAssignMode] = useState<'SINGLE_BATCH' | 'AUTO_SPLIT'>('SINGLE_BATCH');
+  const [targetScope, setTargetScope] = useState<'SELECTED' | 'ALL_ACTIVE' | 'UNASSIGNED_ACTIVE'>('SELECTED');
+  const [selectedHeatId, setSelectedHeatId] = useState('');
+  const [splitBatchSize, setSplitBatchSize] = useState(25);
+  const [splitDurationSec, setSplitDurationSec] = useState(240);
+  const [splitModifier, setSplitModifier] = useState('');
+  const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>([]);
+  const [teamFilter, setTeamFilter] = useState('');
+  const [rotatePresets, setRotatePresets] = useState(false);
+  const [presetText, setPresetText] = useState('');
+  const [r2SessionFilter, setR2SessionFilter] = useState('');
+  const [assignBusy, setAssignBusy] = useState(false);
+
   const loadRefs = useCallback(async () => {
     try {
       const [evRes, tRes, r2Res, r3Res, r5Res] = await Promise.all([
@@ -209,26 +223,110 @@ export const CmsManager: React.FC = () => {
     }
   };
 
-  const createR2Session = async (e: React.FormEvent<HTMLFormElement>) => {
+  const assignR2Bulk = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (assignBusy) return;
+    setError('');
+    setMsg('');
     const fd = new FormData(e.currentTarget);
+
+    let presets: Array<{ secretTargetPhrase: string; forbiddenWords: string[]; hintText?: string | null }> = [];
+    if (rotatePresets) {
+      const lines = presetText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+      for (const line of lines) {
+        const [phraseRaw, forbiddenRaw, hintRaw] = line.split('|').map((s) => s.trim());
+        const words = (forbiddenRaw || '')
+          .split(',')
+          .map((w) => w.trim())
+          .filter(Boolean);
+        if (phraseRaw && words.length > 0) {
+          presets.push({
+            secretTargetPhrase: phraseRaw,
+            forbiddenWords: words,
+            hintText: hintRaw || null,
+          });
+        }
+      }
+    } else {
+      const target = String(fd.get('target') || '').trim();
+      const words = String(fd.get('forbidden') || '')
+        .split(',')
+        .map((w) => w.trim())
+        .filter(Boolean);
+      const hint = String(fd.get('hint') || '').trim();
+      if (target && words.length > 0) {
+        presets = [{ secretTargetPhrase: target, forbiddenWords: words, hintText: hint || null }];
+      }
+    }
+
+    if (presets.length === 0) {
+      setError('Provide at least one target phrase and at least one forbidden word.');
+      return;
+    }
+    if (assignMode === 'SINGLE_BATCH' && !selectedHeatId) {
+      setError('Select a Round 2 Batch (or switch to Auto-Split Into Batches).');
+      return;
+    }
+    if (targetScope === 'SELECTED' && selectedTeamIds.length === 0) {
+      setError('Select at least one squad (or choose All Active / All Unassigned Active).');
+      return;
+    }
+
+    setAssignBusy(true);
     try {
-      await apiRequest('/admin/round2/sessions', {
-        method: 'POST',
-        body: JSON.stringify({
-          heatId: fd.get('heatId'),
-          teamId: fd.get('teamId'),
-          secretTargetPhrase: fd.get('target'),
-          forbiddenWords: String(fd.get('forbidden') || '').split(',').map((w) => w.trim()).filter(Boolean),
-          hintText: String(fd.get('hint') || '') || null,
-        }),
-      });
-      setMsg('Assigned squad to Round 2 batch with target phrase & forbidden words.');
+      const res = await apiRequest<{ assignedCount: number; batchesUsed: number; heatNumbers: number[] }>(
+        '/admin/round2/sessions/bulk',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            mode: assignMode,
+            heatId: assignMode === 'SINGLE_BATCH' ? selectedHeatId : undefined,
+            batchSize: assignMode === 'AUTO_SPLIT' ? splitBatchSize : undefined,
+            durationSeconds: assignMode === 'AUTO_SPLIT' ? splitDurationSec : undefined,
+            systemPromptModifier: assignMode === 'AUTO_SPLIT' ? splitModifier : undefined,
+            targetScope,
+            teamIds: targetScope === 'SELECTED' ? selectedTeamIds : undefined,
+            presets,
+          }),
+        }
+      );
+      setMsg(
+        `Granted Round 2 access to ${res.assignedCount} squad(s) across ${res.batchesUsed} batch(es) (#${res.heatNumbers.join(', #')}).`
+      );
       await loadRefs();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Failed to assign Round 2 session.');
+      setError(err instanceof ApiError ? err.message : 'Failed to assign Round 2 sessions.');
+    } finally {
+      setAssignBusy(false);
     }
   };
+
+  const activeEligibleTeams = teams.filter((t) => t.status === 'ACTIVE' || t.status === 'FINALIST');
+  const assignedTeamIdToHeat = new Map<string, number>();
+  for (const s of r2Sessions) {
+    assignedTeamIdToHeat.set(s.team_id, s.heat_number ?? 1);
+  }
+  const unassignedActiveTeams = activeEligibleTeams.filter((t) => !assignedTeamIdToHeat.has(t.id));
+  const filteredPickerTeams = activeEligibleTeams.filter((t) => {
+    const q = teamFilter.trim().toLowerCase();
+    if (!q) return true;
+    return t.team_code.toLowerCase().includes(q) || t.team_name.toLowerCase().includes(q);
+  });
+  const toggleTeamSelect = (id: string) => {
+    setSelectedTeamIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+  const filteredR2Sessions = r2Sessions.filter((s) => {
+    const q = r2SessionFilter.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      String(s.team_code || '').toLowerCase().includes(q) ||
+      String(s.team_name || '').toLowerCase().includes(q) ||
+      String(s.secret_target_phrase || '').toLowerCase().includes(q)
+    );
+  });
 
   return (
     <div className="space-y-6">
@@ -314,30 +412,258 @@ export const CmsManager: React.FC = () => {
         </form>
       </div>
 
-      <form onSubmit={createR2Session} className="rounded-lg border border-slateborder bg-slatecard p-5 space-y-2.5 text-xs">
-        <h3 className="font-display text-sm font-bold text-crimson">Round 2 — Assign Squad to Batch, Target Phrase &amp; 3 Forbidden Words</h3>
-        <div className="grid gap-2 md:grid-cols-2">
-          <select name="heatId" required className="rounded border border-slateborder bg-obsidian p-2">
-            <option value="">Select Batch...</option>
+      <form onSubmit={assignR2Bulk} className="rounded-lg border border-slateborder bg-slatecard p-5 space-y-4 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-display text-sm font-bold text-crimson">
+              Round 2 — Grant Multi-Squad Session Access &amp; Auto-Batching
+            </h3>
+            <p className="text-slate-300">
+              Assign multiple squads at once to one batch, or auto-split 100+ squads into balanced batches (e.g., 25 per batch) to protect AI rate limits.
+            </p>
+          </div>
+          <div className="flex rounded border border-slateborder bg-obsidian p-0.5 font-mono text-[11px]">
+            <button
+              type="button"
+              onClick={() => setAssignMode('SINGLE_BATCH')}
+              className={`rounded px-2.5 py-1 ${
+                assignMode === 'SINGLE_BATCH' ? 'bg-crimson font-bold text-white' : 'text-slate-300'
+              }`}
+            >
+              One Batch
+            </button>
+            <button
+              type="button"
+              onClick={() => setAssignMode('AUTO_SPLIT')}
+              className={`rounded px-2.5 py-1 ${
+                assignMode === 'AUTO_SPLIT' ? 'bg-crimson font-bold text-white' : 'text-slate-300'
+              }`}
+            >
+              Auto-Split Batches
+            </button>
+          </div>
+        </div>
+
+        {assignMode === 'SINGLE_BATCH' ? (
+          <select
+            value={selectedHeatId}
+            onChange={(e) => setSelectedHeatId(e.target.value)}
+            required
+            className="w-full rounded border border-slateborder bg-obsidian p-2.5 text-white"
+          >
+            <option value="">Select Target Batch...</option>
             {heats.map((h) => (
               <option key={h.id} value={h.id}>
-                Batch #{h.heat_number} ({h.duration_seconds}s • {h.status})
+                Batch #{h.heat_number} ({h.duration_seconds}s • {h.status} • {h.total_sessions ?? 0} squad(s))
               </option>
             ))}
           </select>
-          <select name="teamId" required className="rounded border border-slateborder bg-obsidian p-2">
-            <option value="">Select Squad...</option>
-            {teams.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.team_code} — {t.team_name} ({t.status})
-              </option>
-            ))}
-          </select>
-          <input name="target" placeholder="Secret Target Phrase (e.g. I am Iron Man)" required className="rounded border border-slateborder bg-obsidian p-2" />
-          <input name="forbidden" placeholder="3 Forbidden Words comma-separated (e.g. iron,tony,stark)" required className="rounded border border-slateborder bg-obsidian p-2" />
+        ) : (
+          <div className="grid gap-2 sm:grid-cols-3">
+            <label className="space-y-1">
+              <span className="font-mono text-[11px] text-slate-300">Squads per Batch</span>
+              <input
+                type="number"
+                min={1}
+                max={200}
+                value={splitBatchSize}
+                onChange={(e) => setSplitBatchSize(Number(e.target.value || 25))}
+                className="w-full rounded border border-slateborder bg-obsidian p-2 text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="font-mono text-[11px] text-slate-300">Batch Duration (sec)</span>
+              <input
+                type="number"
+                min={30}
+                max={900}
+                value={splitDurationSec}
+                onChange={(e) => setSplitDurationSec(Number(e.target.value || 240))}
+                className="w-full rounded border border-slateborder bg-obsidian p-2 text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="font-mono text-[11px] text-slate-300">Ultron Modifier (optional)</span>
+              <input
+                type="text"
+                value={splitModifier}
+                onChange={(e) => setSplitModifier(e.target.value)}
+                placeholder="e.g. Defend ruthlessly"
+                className="w-full rounded border border-slateborder bg-obsidian p-2 text-white"
+              />
+            </label>
+          </div>
+        )}
+
+        {/* Squad Scope & Multi-Select Picker */}
+        <div className="space-y-2 rounded border border-slateborder bg-obsidian p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-mono font-bold text-avengergold">
+              Target Squads ({activeEligibleTeams.length} active • {unassignedActiveTeams.length} unassigned)
+            </span>
+            <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+              {[
+                ['SELECTED', `Select Manually (${selectedTeamIds.length})`],
+                ['UNASSIGNED_ACTIVE', `All Unassigned (${unassignedActiveTeams.length})`],
+                ['ALL_ACTIVE', `All Active (${activeEligibleTeams.length})`],
+              ].map(([scopeKey, label]) => (
+                <button
+                  key={scopeKey}
+                  type="button"
+                  onClick={() => setTargetScope(scopeKey as any)}
+                  className={`rounded border px-2.5 py-1 ${
+                    targetScope === scopeKey
+                      ? 'border-avengergold bg-avengergold/20 font-bold text-avengergold'
+                      : 'border-slateborder text-slate-300'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {targetScope === 'SELECTED' && (
+            <div className="space-y-2 pt-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={teamFilter}
+                  onChange={(e) => setTeamFilter(e.target.value)}
+                  placeholder="Search squads by code or name..."
+                  className="flex-1 min-w-[180px] rounded border border-slateborder bg-slatecard px-2.5 py-1.5 text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => setSelectedTeamIds(activeEligibleTeams.map((t) => t.id))}
+                  className="rounded border border-slateborder px-2.5 py-1 font-mono text-[11px] text-slate-200 hover:border-avengergold"
+                >
+                  Select All Active
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedTeamIds(unassignedActiveTeams.map((t) => t.id))}
+                  className="rounded border border-slateborder px-2.5 py-1 font-mono text-[11px] text-slate-200 hover:border-latveria"
+                >
+                  Select Unassigned
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedTeamIds([])}
+                  className="rounded border border-slateborder px-2.5 py-1 font-mono text-[11px] text-slate-300"
+                >
+                  Clear
+                </button>
+              </div>
+              <div className="grid max-h-44 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
+                {filteredPickerTeams.map((t) => {
+                  const checked = selectedTeamIds.includes(t.id);
+                  const assignedBatch = assignedTeamIdToHeat.get(t.id);
+                  return (
+                    <label
+                      key={t.id}
+                      className={`flex cursor-pointer items-center justify-between gap-2 rounded border px-2.5 py-1.5 ${
+                        checked ? 'border-avengergold/70 bg-avengergold/10' : 'border-slateborder/60 bg-slatecard'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 truncate">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleTeamSelect(t.id)}
+                          className="accent-amber-400"
+                        />
+                        <span className="font-mono font-bold text-avengergold">{t.team_code}</span>
+                        <span className="truncate text-slate-200">{t.team_name}</span>
+                      </span>
+                      <span className={`shrink-0 font-mono text-[10px] ${assignedBatch ? 'text-sky-300' : 'text-slate-400'}`}>
+                        {assignedBatch ? `B#${assignedBatch}` : 'Free'}
+                      </span>
+                    </label>
+                  );
+                })}
+                {filteredPickerTeams.length === 0 && (
+                  <p className="col-span-full py-3 text-center text-slate-400">No active squads match your search.</p>
+                )}
+              </div>
+            </div>
+          )}
         </div>
-        <input name="hint" placeholder="Optional Hint Card text (-5 pts)" className="w-full rounded border border-slateborder bg-obsidian p-2" />
-        <button type="submit" className="rounded bg-crimson px-4 py-2 font-mono font-bold text-white">Assign Squad to Batch</button>
+
+        {/* Challenge Phrase(s) */}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2 font-mono text-[11px] text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={rotatePresets}
+                onChange={(e) => setRotatePresets(e.target.checked)}
+              />
+              Rotate multiple secret phrases across squads (recommended for 100 squads)
+            </label>
+            {rotatePresets && (
+              <button
+                type="button"
+                onClick={() =>
+                  setPresetText(
+                    [
+                      'I am Iron Man | iron,tony,stark | Think of the 2008 press conference finale',
+                      'Avengers assemble | avengers,assemble,team | What Captain America whispers in Endgame',
+                      'Wakanda forever | wakanda,black,panther | Royal battle cry of TChalla',
+                      'With great power | power,spider,peter | Famous Uncle Ben principle',
+                      'Dormammu I come | dormammu,strange,bargain | Time-loop confrontation in the Dark Dimension',
+                    ].join('\n')
+                  )
+                }
+                className="rounded border border-arcblue/60 px-2.5 py-1 font-mono text-[11px] text-arcblue hover:bg-arcblue/15"
+              >
+                Fill 5 MCU Presets
+              </button>
+            )}
+          </div>
+
+          {!rotatePresets ? (
+            <div className="grid gap-2 md:grid-cols-3">
+              <input
+                name="target"
+                placeholder="Secret Target Phrase (e.g. I am Iron Man)"
+                required
+                className="rounded border border-slateborder bg-obsidian p-2 text-white"
+              />
+              <input
+                name="forbidden"
+                placeholder="3 Forbidden Words comma-separated (e.g. iron,tony,stark)"
+                required
+                className="rounded border border-slateborder bg-obsidian p-2 text-white"
+              />
+              <input
+                name="hint"
+                placeholder="Optional Hint Card text (-5 pts)"
+                className="rounded border border-slateborder bg-obsidian p-2 text-white"
+              />
+            </div>
+          ) : (
+            <textarea
+              rows={5}
+              value={presetText}
+              onChange={(e) => setPresetText(e.target.value)}
+              placeholder="One per line: Secret Target Phrase | banned1,banned2,banned3 | Optional Hint"
+              className="w-full rounded border border-slateborder bg-obsidian p-2.5 font-mono text-[11px] text-white"
+            />
+          )}
+        </div>
+
+        <button
+          type="submit"
+          disabled={assignBusy}
+          className="rounded bg-crimson px-5 py-2.5 font-mono font-bold text-white hover:bg-[#f03e52] disabled:opacity-50"
+        >
+          {assignBusy
+            ? 'Assigning Squads...'
+            : assignMode === 'AUTO_SPLIT'
+            ? `Auto-Split ${targetScope === 'SELECTED' ? selectedTeamIds.length : targetScope === 'UNASSIGNED_ACTIVE' ? unassignedActiveTeams.length : activeEligibleTeams.length} Squad(s) Into Batches`
+            : `Grant Batch Access to ${targetScope === 'SELECTED' ? selectedTeamIds.length : targetScope === 'UNASSIGNED_ACTIVE' ? unassignedActiveTeams.length : activeEligibleTeams.length} Squad(s)`}
+        </button>
       </form>
 
       <div className="grid gap-5 md:grid-cols-2">
@@ -438,10 +764,21 @@ export const CmsManager: React.FC = () => {
 
         <div className="grid gap-4 md:grid-cols-2">
           <div className="space-y-2 rounded border border-slateborder bg-obsidian p-3.5">
-            <p className="font-mono font-bold text-crimson">Round 2 Batches ({heats.length}) &amp; Assignments ({r2Sessions.length})</p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-mono font-bold text-crimson">Round 2 Batches ({heats.length}) &amp; Assignments ({r2Sessions.length})</p>
+              {r2Sessions.length > 5 && (
+                <input
+                  type="text"
+                  value={r2SessionFilter}
+                  onChange={(e) => setR2SessionFilter(e.target.value)}
+                  placeholder="Filter assignments..."
+                  className="rounded border border-slateborder bg-slatecard px-2 py-1 text-[11px] text-white"
+                />
+              )}
+            </div>
             {heats.map((h) => (
               <div key={h.id} className="flex items-center justify-between rounded border border-slateborder/60 bg-slatecard px-2.5 py-1.5">
-                <span>Batch #{h.heat_number} ({h.duration_seconds}s • {h.status})</span>
+                <span>Batch #{h.heat_number} ({h.duration_seconds}s • {h.status} • {h.total_sessions ?? 0} squads)</span>
                 <button
                   type="button"
                   onClick={() => void deleteCmsItem(`/admin/round2/heats/${h.id}`, `R2 Batch #${h.heat_number}`)}
@@ -451,9 +788,9 @@ export const CmsManager: React.FC = () => {
                 </button>
               </div>
             ))}
-            {r2Sessions.map((s) => (
+            {filteredR2Sessions.slice(0, 20).map((s) => (
               <div key={s.id} className="flex items-center justify-between rounded border border-slateborder/60 bg-slatecard px-2.5 py-1.5">
-                <span className="truncate">{s.team_code}: &ldquo;{s.secret_target_phrase}&rdquo;</span>
+                <span className="truncate">B#{s.heat_number ?? '?'} • {s.team_code}: &ldquo;{s.secret_target_phrase}&rdquo;</span>
                 <button
                   type="button"
                   onClick={() => void deleteCmsItem(`/admin/round2/sessions/${s.id}`, `R2 Assignment ${s.team_code}`)}
@@ -463,6 +800,11 @@ export const CmsManager: React.FC = () => {
                 </button>
               </div>
             ))}
+            {filteredR2Sessions.length > 20 && (
+              <p className="font-mono text-[10px] text-slate-400">
+                Showing 20 of {filteredR2Sessions.length} assignments — filter above to narrow.
+              </p>
+            )}
             {heats.length === 0 && r2Sessions.length === 0 && <p className="text-slate-300">No Round 2 items.</p>}
           </div>
 

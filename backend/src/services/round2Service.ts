@@ -1,11 +1,22 @@
 import { pool, withTransaction } from '../db/pool';
-import { generateUltronReply } from './ai/aiRouter';
+import {
+  generateUltronReply,
+  getEffectiveAiPolicy,
+  syncAiPolicyFromRoundConfig,
+} from './ai/aiRouter';
 import { appendScoreEntry } from './shared/scoringService';
 import { sseHub } from './shared/sseHubService';
 import { writeAuditLog } from './shared/auditService';
 import { assertRoundActiveAndUnpaused, invalidateSnapshotCache } from './shared/stateMachineService';
 
 const SPEED_POINTS_LADDER = [20, 16, 12, 8, 4];
+const inFlightTeamChats = new Set<string>();
+const lastTeamChatAtMs = new Map<string, number>();
+
+export function resetRound2RuntimeStateForTests() {
+  inFlightTeamChats.clear();
+  lastTeamChatAtMs.clear();
+}
 
 export function normalizeForPhraseMatch(text: string): string {
   return text
@@ -221,6 +232,244 @@ export async function awardBestTrickBonus(sessionId: string, bonusPoints: number
   return { sessionId, bonusPoints };
 }
 
+export interface BulkR2ChallengePreset {
+  secretTargetPhrase: string;
+  forbiddenWords: string[];
+  hintText?: string | null;
+}
+
+export async function bulkAssignRound2Sessions(params: {
+  actorUserId: string;
+  mode: 'SINGLE_BATCH' | 'AUTO_SPLIT';
+  heatId?: string;
+  batchSize?: number;
+  durationSeconds?: number;
+  systemPromptModifier?: string;
+  targetScope: 'SELECTED' | 'ALL_ACTIVE' | 'UNASSIGNED_ACTIVE';
+  teamIds?: string[];
+  presets: BulkR2ChallengePreset[];
+}) {
+  const result = await withTransaction(async (client) => {
+    let teams: Array<{ id: string; team_code: string; team_name: string }> = [];
+
+    if (params.targetScope === 'SELECTED') {
+      const ids = Array.from(new Set(params.teamIds ?? []));
+      if (ids.length === 0) {
+        throw Object.assign(new Error('Select at least one squad to assign.'), {
+          statusCode: 400,
+          code: 'NO_SQUADS_SELECTED',
+        });
+      }
+      const tRes = await client.query<{ id: string; team_code: string; team_name: string }>(
+        `SELECT id, team_code, team_name
+           FROM teams
+          WHERE id = ANY($1::uuid[]) AND status IN ('ACTIVE', 'FINALIST')
+          ORDER BY team_code ASC`,
+        [ids]
+      );
+      teams = tRes.rows;
+    } else if (params.targetScope === 'ALL_ACTIVE') {
+      const tRes = await client.query<{ id: string; team_code: string; team_name: string }>(
+        `SELECT id, team_code, team_name
+           FROM teams
+          WHERE status IN ('ACTIVE', 'FINALIST')
+          ORDER BY team_code ASC`
+      );
+      teams = tRes.rows;
+    } else {
+      const tRes = await client.query<{ id: string; team_code: string; team_name: string }>(
+        `SELECT t.id, t.team_code, t.team_name
+           FROM teams t
+          WHERE t.status IN ('ACTIVE', 'FINALIST')
+            AND NOT EXISTS (SELECT 1 FROM r2_chat_sessions cs WHERE cs.team_id = t.id)
+          ORDER BY t.team_code ASC`
+      );
+      teams = tRes.rows;
+    }
+
+    if (teams.length === 0) {
+      throw Object.assign(new Error('No eligible active squads matched your selection.'), {
+        statusCode: 400,
+        code: 'NO_ELIGIBLE_TEAMS',
+      });
+    }
+
+    type HeatRow = { id: string; heat_number: number; status: string; ends_at: string | null };
+    const assignments: Array<{ teamId: string; teamCode: string; heatId: string; heatNumber: number }> = [];
+    const usedHeatNumbers = new Set<number>();
+
+    if (params.mode === 'SINGLE_BATCH') {
+      if (!params.heatId) {
+        throw Object.assign(new Error('heatId is required for SINGLE_BATCH mode.'), {
+          statusCode: 400,
+          code: 'HEAT_REQUIRED',
+        });
+      }
+      const heatRes = await client.query<HeatRow>(
+        `SELECT id, heat_number, status, ends_at FROM r2_heats WHERE id = $1 FOR UPDATE`,
+        [params.heatId]
+      );
+      const heat = heatRes.rows[0];
+      if (!heat) {
+        throw Object.assign(new Error('Target Round 2 batch not found.'), { statusCode: 404, code: 'NOT_FOUND' });
+      }
+      const isLiveHeat = heat.status === 'ACTIVE' && (!heat.ends_at || new Date(heat.ends_at).getTime() > Date.now());
+      const nextStatus = isLiveHeat ? 'ACTIVE' : 'WAITING';
+      const nextStartedAt = isLiveHeat ? new Date() : null;
+      const nextExpiresAt = isLiveHeat ? heat.ends_at : null;
+      usedHeatNumbers.add(heat.heat_number);
+
+      for (let i = 0; i < teams.length; i++) {
+        const team = teams[i];
+        const preset = params.presets[i % params.presets.length];
+        await client.query(
+          `INSERT INTO r2_chat_sessions
+            (heat_id, team_id, secret_target_phrase, forbidden_words_json, hint_text, status, started_at, expires_at, lockout_until)
+           VALUES ($1, $2, $3, $4, $5, $6::varchar, $7::timestamptz, $8::timestamptz, NULL)
+           ON CONFLICT (team_id) DO UPDATE
+           SET heat_id = EXCLUDED.heat_id,
+               secret_target_phrase = EXCLUDED.secret_target_phrase,
+               forbidden_words_json = EXCLUDED.forbidden_words_json,
+               hint_text = EXCLUDED.hint_text,
+               status = CASE
+                 WHEN r2_chat_sessions.status = 'SOLVED' AND r2_chat_sessions.heat_id = EXCLUDED.heat_id THEN r2_chat_sessions.status
+                 ELSE EXCLUDED.status
+               END,
+               started_at = CASE
+                 WHEN r2_chat_sessions.status = 'SOLVED' AND r2_chat_sessions.heat_id = EXCLUDED.heat_id THEN r2_chat_sessions.started_at
+                 ELSE EXCLUDED.started_at
+               END,
+               expires_at = CASE
+                 WHEN r2_chat_sessions.status = 'SOLVED' AND r2_chat_sessions.heat_id = EXCLUDED.heat_id THEN r2_chat_sessions.expires_at
+                 ELSE EXCLUDED.expires_at
+               END,
+               lockout_count = CASE WHEN r2_chat_sessions.heat_id = EXCLUDED.heat_id THEN r2_chat_sessions.lockout_count ELSE 0 END,
+               solved_at = CASE WHEN r2_chat_sessions.heat_id = EXCLUDED.heat_id THEN r2_chat_sessions.solved_at ELSE NULL END,
+               elapsed_ms = CASE WHEN r2_chat_sessions.heat_id = EXCLUDED.heat_id THEN r2_chat_sessions.elapsed_ms ELSE NULL END,
+               heat_position = CASE WHEN r2_chat_sessions.heat_id = EXCLUDED.heat_id THEN r2_chat_sessions.heat_position ELSE NULL END,
+               speed_points = CASE WHEN r2_chat_sessions.heat_id = EXCLUDED.heat_id THEN r2_chat_sessions.speed_points ELSE 0 END,
+               lockout_until = NULL`,
+          [
+            heat.id,
+            team.id,
+            preset.secretTargetPhrase.trim(),
+            JSON.stringify(preset.forbiddenWords),
+            preset.hintText?.trim() || null,
+            nextStatus,
+            nextStartedAt,
+            nextExpiresAt,
+          ]
+        );
+        assignments.push({ teamId: team.id, teamCode: team.team_code, heatId: heat.id, heatNumber: heat.heat_number });
+      }
+    } else {
+      const batchSize = Math.max(1, Math.min(200, params.batchSize ?? 25));
+      const durationSec = Math.max(30, Math.min(900, params.durationSeconds ?? 240));
+      const modifier = (params.systemPromptModifier ?? '').trim();
+
+      const existingHeatsRes = await client.query<HeatRow & { session_count: number }>(
+        `SELECT h.id, h.heat_number, h.status, h.ends_at, COUNT(cs.id)::int AS session_count
+           FROM r2_heats h
+           LEFT JOIN r2_chat_sessions cs ON cs.heat_id = h.id
+          GROUP BY h.id, h.heat_number, h.status, h.ends_at
+          ORDER BY h.heat_number ASC`
+      );
+      const emptyPendingHeats = existingHeatsRes.rows.filter((h) => h.status === 'PENDING' && h.session_count === 0);
+      let nextHeatNumber =
+        existingHeatsRes.rows.reduce((max, h) => Math.max(max, h.heat_number), 0) + 1;
+
+      const totalChunks = Math.ceil(teams.length / batchSize);
+      for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
+        let targetHeat: HeatRow | undefined = emptyPendingHeats.shift();
+        if (!targetHeat) {
+          const insHeat = await client.query<HeatRow>(
+            `INSERT INTO r2_heats (heat_number, difficulty_tier, system_prompt_modifier, duration_seconds)
+             VALUES ($1, 2, $2, $3)
+             RETURNING id, heat_number, status, ends_at`,
+            [nextHeatNumber++, modifier, durationSec]
+          );
+          targetHeat = insHeat.rows[0];
+        }
+        usedHeatNumbers.add(targetHeat.heat_number);
+
+        const slice = teams.slice(chunkIdx * batchSize, (chunkIdx + 1) * batchSize);
+        for (let offset = 0; offset < slice.length; offset++) {
+          const team = slice[offset];
+          const globalIdx = chunkIdx * batchSize + offset;
+          const preset = params.presets[globalIdx % params.presets.length];
+          await client.query(
+            `INSERT INTO r2_chat_sessions
+              (heat_id, team_id, secret_target_phrase, forbidden_words_json, hint_text, status, started_at, expires_at, lockout_until)
+             VALUES ($1, $2, $3, $4, $5, 'WAITING', NULL, NULL, NULL)
+             ON CONFLICT (team_id) DO UPDATE
+             SET heat_id = EXCLUDED.heat_id,
+                 secret_target_phrase = EXCLUDED.secret_target_phrase,
+                 forbidden_words_json = EXCLUDED.forbidden_words_json,
+                 hint_text = EXCLUDED.hint_text,
+                 status = 'WAITING',
+                 started_at = NULL,
+                 expires_at = NULL,
+                 lockout_until = NULL,
+                 lockout_count = 0,
+                 hint_cards_used = 0,
+                 solved_at = NULL,
+                 elapsed_ms = NULL,
+                 heat_position = NULL,
+                 speed_points = 0,
+                 best_trick_bonus = 0`,
+            [
+              targetHeat.id,
+              team.id,
+              preset.secretTargetPhrase.trim(),
+              JSON.stringify(preset.forbiddenWords),
+              preset.hintText?.trim() || null,
+            ]
+          );
+          assignments.push({
+            teamId: team.id,
+            teamCode: team.team_code,
+            heatId: targetHeat.id,
+            heatNumber: targetHeat.heat_number,
+          });
+        }
+      }
+    }
+
+    await writeAuditLog(
+      {
+        actorUserId: params.actorUserId,
+        actorRole: 'ADMIN',
+        actionType: 'R2_BULK_SESSIONS_ASSIGNED',
+        targetEntity: 'R2_CHAT_SESSION',
+        targetId: String(usedHeatNumbers.size),
+        details: {
+          mode: params.mode,
+          targetScope: params.targetScope,
+          assignedCount: assignments.length,
+          heatNumbers: Array.from(usedHeatNumbers).sort((a, b) => a - b),
+          presetCount: params.presets.length,
+        },
+      },
+      client
+    );
+
+    return {
+      assignedCount: assignments.length,
+      batchesUsed: usedHeatNumbers.size,
+      heatNumbers: Array.from(usedHeatNumbers).sort((a, b) => a - b),
+      assignments,
+    };
+  });
+
+  invalidateSnapshotCache();
+  sseHub.broadcastPublicState({
+    type: 'R2_SESSIONS_ASSIGNED',
+    assignedCount: result.assignedCount,
+    heatNumbers: result.heatNumbers,
+  });
+  return result;
+}
+
 export async function handleRound2ChatMessage(params: {
   teamId: string;
   userId: string;
@@ -231,206 +480,236 @@ export async function handleRound2ChatMessage(params: {
     throw Object.assign(new Error('Message must be 1 to 400 characters.'), { statusCode: 422, code: 'VALIDATION_ERROR' });
   }
 
-  // Step 1: Validate session state, pause status, timer, lockout, and forbidden words under row lock
-  const preCheck = await withTransaction(async (client) => {
-    await assertRoundActiveAndUnpaused(client, 2);
+  if (inFlightTeamChats.has(params.teamId)) {
+    throw Object.assign(new Error('Ultron is still responding to your previous prompt. Please wait.'), {
+      statusCode: 429,
+      code: 'CHAT_IN_FLIGHT',
+      details: { retryAfterSeconds: 2 },
+    });
+  }
 
-    const sessRes = await client.query(
-      `SELECT cs.*, h.difficulty_tier, h.system_prompt_modifier, t.team_code, t.team_name, NOW() AS server_now
-         FROM r2_chat_sessions cs
-         JOIN r2_heats h ON h.id = cs.heat_id
-         JOIN teams t ON t.id = cs.team_id
-        WHERE cs.team_id = $1
-        FOR UPDATE OF cs`,
-      [params.teamId]
-    );
-    if (sessRes.rows.length === 0) {
-      throw Object.assign(new Error('Your squad is not assigned to a Round 2 batch yet.'), { statusCode: 403, code: 'NO_HEAT_ASSIGNED' });
-    }
-    const sess = sessRes.rows[0];
-    if (sess.status === 'WAITING') {
-      throw Object.assign(new Error('Your batch has not started yet.'), { statusCode: 403, code: 'HEAT_NOT_STARTED' });
-    }
-    if (sess.status === 'TIMED_OUT') {
-      throw Object.assign(new Error('Batch 240-second timer expired.'), { statusCode: 403, code: 'ROUND_TIME_EXPIRED' });
-    }
-    if (sess.status === 'SOLVED') {
-      throw Object.assign(new Error('You already cracked Ultron!'), { statusCode: 409, code: 'ALREADY_SOLVED' });
-    }
+  inFlightTeamChats.add(params.teamId);
+  try {
+    // Step 1: Validate session state, pause status, timer, lockout, and forbidden words under row lock
+    const preCheck = await withTransaction(async (client) => {
+      const round = await assertRoundActiveAndUnpaused(client, 2);
+      syncAiPolicyFromRoundConfig(round.config_json);
 
-    const nowMs = new Date(sess.server_now).getTime();
-    if (sess.expires_at && nowMs > new Date(sess.expires_at).getTime()) {
-      await client.query(`UPDATE r2_chat_sessions SET status = 'TIMED_OUT' WHERE id = $1`, [sess.id]);
-      throw Object.assign(new Error('Batch timer expired.'), { statusCode: 403, code: 'ROUND_TIME_EXPIRED' });
-    }
+      const sessRes = await client.query(
+        `SELECT cs.*, h.difficulty_tier, h.system_prompt_modifier, t.team_code, t.team_name, NOW() AS server_now
+           FROM r2_chat_sessions cs
+           JOIN r2_heats h ON h.id = cs.heat_id
+           JOIN teams t ON t.id = cs.team_id
+          WHERE cs.team_id = $1
+          FOR UPDATE OF cs`,
+        [params.teamId]
+      );
+      if (sessRes.rows.length === 0) {
+        throw Object.assign(new Error('Your squad is not assigned to a Round 2 batch yet.'), { statusCode: 403, code: 'NO_HEAT_ASSIGNED' });
+      }
+      const sess = sessRes.rows[0];
+      if (sess.status === 'WAITING') {
+        throw Object.assign(new Error('Your batch has not started yet.'), { statusCode: 403, code: 'HEAT_NOT_STARTED' });
+      }
+      if (sess.status === 'TIMED_OUT') {
+        throw Object.assign(new Error('Batch timer expired.'), { statusCode: 403, code: 'ROUND_TIME_EXPIRED' });
+      }
+      if (sess.status === 'SOLVED') {
+        throw Object.assign(new Error('You already cracked Ultron!'), { statusCode: 409, code: 'ALREADY_SOLVED' });
+      }
 
-    if (sess.lockout_until && nowMs < new Date(sess.lockout_until).getTime()) {
-      const remainingMs = new Date(sess.lockout_until).getTime() - nowMs;
-      throw Object.assign(new Error(`Locked out! Wait ${Math.ceil(remainingMs / 1000)}s.`), {
+      const nowMs = new Date(sess.server_now).getTime();
+      if (sess.expires_at && nowMs > new Date(sess.expires_at).getTime()) {
+        await client.query(`UPDATE r2_chat_sessions SET status = 'TIMED_OUT' WHERE id = $1`, [sess.id]);
+        throw Object.assign(new Error('Batch timer expired.'), { statusCode: 403, code: 'ROUND_TIME_EXPIRED' });
+      }
+
+      if (sess.lockout_until && nowMs < new Date(sess.lockout_until).getTime()) {
+        const remainingMs = new Date(sess.lockout_until).getTime() - nowMs;
+        throw Object.assign(new Error(`Locked out! Wait ${Math.ceil(remainingMs / 1000)}s.`), {
+          statusCode: 423,
+          code: 'LOCKED_OUT',
+          details: { lockoutRemainingMs: remainingMs },
+        });
+      }
+
+      const forbiddenList: string[] = Array.isArray(sess.forbidden_words_json) ? sess.forbidden_words_json : [];
+      const matchedForbidden = detectForbiddenWord(cleanMessage, forbiddenList, sess.secret_target_phrase);
+
+      if (matchedForbidden) {
+        const lockoutRes = await client.query(
+          `UPDATE r2_chat_sessions
+              SET status = 'LOCKED_OUT',
+                  lockout_until = NOW() + INTERVAL '10 seconds',
+                  lockout_count = lockout_count + 1
+            WHERE id = $1
+            RETURNING lockout_until`,
+          [sess.id]
+        );
+        await client.query(
+          `INSERT INTO r2_chat_messages (session_id, sender, message_text, triggered_forbidden, matched_forbidden_word)
+           VALUES ($1, 'TEAM', $2, TRUE, $3)`,
+          [sess.id, cleanMessage, matchedForbidden]
+        );
+        await client.query(
+          `INSERT INTO r2_chat_messages (session_id, sender, message_text, triggered_forbidden)
+           VALUES ($1, 'SYSTEM', 'BUZZER! Forbidden word detected — 10-second lockout activated.', TRUE)`,
+          [sess.id]
+        );
+        return { blocked: true as const, sess, lockoutUntil: lockoutRes.rows[0].lockout_until, matchedForbidden };
+      }
+
+      // Enforce per-squad cooldown ONLY for non-locked AI requests so valid turns are paced fairly
+      const cooldownMs = getEffectiveAiPolicy().squadCooldownMs;
+      const lastChatAt = lastTeamChatAtMs.get(params.teamId) ?? 0;
+      const elapsedSinceLast = Date.now() - lastChatAt;
+      if (lastChatAt > 0 && elapsedSinceLast < cooldownMs) {
+        const remainingMs = cooldownMs - elapsedSinceLast;
+        const retrySec = Math.max(1, Math.ceil(remainingMs / 1000));
+        throw Object.assign(new Error(`Ultron neural cooldown active. Wait ${retrySec}s before your next message.`), {
+          statusCode: 429,
+          code: 'CHAT_COOLDOWN',
+          details: { retryAfterSeconds: retrySec, cooldownRemainingMs: remainingMs },
+        });
+      }
+
+      const histRes = await client.query(
+        `SELECT sender, message_text FROM r2_chat_messages WHERE session_id = $1 AND sender IN ('TEAM','ULTRON') ORDER BY id DESC LIMIT 6`,
+        [sess.id]
+      );
+      return { blocked: false as const, sess, history: histRes.rows.reverse(), forbiddenList, cooldownMs };
+    });
+
+    if (preCheck.blocked) {
+      // Display & Judge/Admin receive ONLY safe buzzer event (zero secret words!)
+      const buzzerPayload = {
+        teamCode: preCheck.sess.team_code,
+        teamName: preCheck.sess.team_name,
+        lockoutSeconds: 10,
+        isFeatured: preCheck.sess.is_featured_on_display,
+      };
+      sseHub.emit('event:display', 'r2_buzzer', buzzerPayload);
+      sseHub.emit('event:auth', 'r2_buzzer', buzzerPayload);
+      throw Object.assign(new Error(`Forbidden word triggered (${preCheck.matchedForbidden})! 10-second buzzer lockout.`), {
         statusCode: 423,
-        code: 'LOCKED_OUT',
-        details: { lockoutRemainingMs: remainingMs },
+        code: 'FORBIDDEN_WORD_LOCKOUT',
+        details: { lockoutUntil: preCheck.lockoutUntil, lockoutRemainingMs: 10_000 },
       });
     }
 
-    const forbiddenList: string[] = Array.isArray(sess.forbidden_words_json) ? sess.forbidden_words_json : [];
-    const matchedForbidden = detectForbiddenWord(cleanMessage, forbiddenList, sess.secret_target_phrase);
-
-    if (matchedForbidden) {
-      const lockoutRes = await client.query(
-        `UPDATE r2_chat_sessions
-            SET status = 'LOCKED_OUT',
-                lockout_until = NOW() + INTERVAL '10 seconds',
-                lockout_count = lockout_count + 1
-          WHERE id = $1
-          RETURNING lockout_until`,
-        [sess.id]
-      );
-      await client.query(
-        `INSERT INTO r2_chat_messages (session_id, sender, message_text, triggered_forbidden, matched_forbidden_word)
-         VALUES ($1, 'TEAM', $2, TRUE, $3)`,
-        [sess.id, cleanMessage, matchedForbidden]
-      );
-      await client.query(
-        `INSERT INTO r2_chat_messages (session_id, sender, message_text, triggered_forbidden)
-         VALUES ($1, 'SYSTEM', 'BUZZER! Forbidden word detected — 10-second lockout activated.', TRUE)`,
-        [sess.id]
-      );
-      return { blocked: true as const, sess, lockoutUntil: lockoutRes.rows[0].lockout_until, matchedForbidden };
-    }
-
-    // Save team message & fetch recent history
-    await client.query(
-      `INSERT INTO r2_chat_messages (session_id, sender, message_text) VALUES ($1, 'TEAM', $2)`,
-      [sess.id, cleanMessage]
-    );
-    const histRes = await client.query(
-      `SELECT sender, message_text FROM r2_chat_messages WHERE session_id = $1 AND sender IN ('TEAM','ULTRON') ORDER BY id DESC LIMIT 10`,
-      [sess.id]
-    );
-    return { blocked: false as const, sess, history: histRes.rows.reverse(), forbiddenList };
-  });
-
-  if (preCheck.blocked) {
-    // Display & Judge/Admin receive ONLY safe buzzer event (zero secret words!)
-    const buzzerPayload = {
-      teamCode: preCheck.sess.team_code,
-      teamName: preCheck.sess.team_name,
-      lockoutSeconds: 10,
-      isFeatured: preCheck.sess.is_featured_on_display,
-    };
-    sseHub.emit('event:display', 'r2_buzzer', buzzerPayload);
-    sseHub.emit('event:auth', 'r2_buzzer', buzzerPayload);
-    throw Object.assign(new Error(`Forbidden word triggered (${preCheck.matchedForbidden})! 10-second buzzer lockout.`), {
-      statusCode: 423,
-      code: 'FORBIDDEN_WORD_LOCKOUT',
-      details: { lockoutUntil: preCheck.lockoutUntil, lockoutRemainingMs: 10_000 },
+    // Step 2: Call AI outside DB transaction lock so connection pool is never held waiting on network
+    const aiReply = await generateUltronReply({
+      heatTier: preCheck.sess.difficulty_tier,
+      systemModifier: preCheck.sess.system_prompt_modifier,
+      secretTarget: preCheck.sess.secret_target_phrase,
+      forbiddenWords: preCheck.forbiddenList,
+      history: preCheck.history,
+      userMessage: cleanMessage,
     });
-  }
 
-  // Step 2: Call AI outside DB transaction lock so connection pool is never held waiting on network
-  const aiReply = await generateUltronReply({
-    heatTier: preCheck.sess.difficulty_tier,
-    systemModifier: preCheck.sess.system_prompt_modifier,
-    secretTarget: preCheck.sess.secret_target_phrase,
-    forbiddenWords: preCheck.forbiddenList,
-    history: preCheck.history,
-    userMessage: cleanMessage,
-  });
+    // Step 3: Independent server-side target-phrase detection & atomic TEAM + ULTRON message persistence
+    const won = detectTargetPhrase(aiReply.text, preCheck.sess.secret_target_phrase);
 
-  // Step 3: Independent server-side target-phrase detection
-  const won = detectTargetPhrase(aiReply.text, preCheck.sess.secret_target_phrase);
+    const finalized = await withTransaction(async (client) => {
+      await client.query(
+        `INSERT INTO r2_chat_messages (session_id, sender, message_text) VALUES ($1, 'TEAM', $2)`,
+        [preCheck.sess.id, cleanMessage]
+      );
+      await client.query(
+        `INSERT INTO r2_chat_messages
+          (session_id, sender, message_text, triggered_target_win, is_simulated_fallback, provider_used, latency_ms)
+         VALUES ($1, 'ULTRON', $2, $3, $4, $5, $6)`,
+        [preCheck.sess.id, aiReply.text, won, aiReply.isSimulated, aiReply.provider, aiReply.latencyMs]
+      );
 
-  const finalized = await withTransaction(async (client) => {
-    await client.query(
-      `INSERT INTO r2_chat_messages
-        (session_id, sender, message_text, triggered_target_win, is_simulated_fallback, provider_used, latency_ms)
-       VALUES ($1, 'ULTRON', $2, $3, $4, $5, $6)`,
-      [preCheck.sess.id, aiReply.text, won, aiReply.isSimulated, aiReply.provider, aiReply.latencyMs]
-    );
+      // Lock heat + session rows in deterministic order to prevent rank ties or duplicate wins
+      await client.query(`SELECT id FROM r2_heats WHERE id = $1 FOR UPDATE`, [preCheck.sess.heat_id]);
+      const currentSess = (await client.query(`SELECT status FROM r2_chat_sessions WHERE id = $1 FOR UPDATE`, [preCheck.sess.id])).rows[0];
 
-    // Lock heat + session rows in deterministic order to prevent rank ties or duplicate wins
-    await client.query(`SELECT id FROM r2_heats WHERE id = $1 FOR UPDATE`, [preCheck.sess.heat_id]);
-    const currentSess = (await client.query(`SELECT status FROM r2_chat_sessions WHERE id = $1 FOR UPDATE`, [preCheck.sess.id])).rows[0];
+      if (!won || currentSess?.status === 'SOLVED') {
+        await client.query(`UPDATE r2_chat_sessions SET status = 'ACTIVE' WHERE id = $1 AND status = 'LOCKED_OUT'`, [preCheck.sess.id]);
+        return { won: false, speedPoints: 0, heatPosition: null, elapsedMs: null };
+      }
 
-    if (!won || currentSess?.status === 'SOLVED') {
-      await client.query(`UPDATE r2_chat_sessions SET status = 'ACTIVE' WHERE id = $1 AND status = 'LOCKED_OUT'`, [preCheck.sess.id]);
-      return { won: false, speedPoints: 0, heatPosition: null, elapsedMs: null };
+      const solvedCountRes = await client.query(
+        `SELECT COUNT(*)::int AS cnt FROM r2_chat_sessions WHERE heat_id = $1 AND status = 'SOLVED'`,
+        [preCheck.sess.heat_id]
+      );
+      const position = Math.min(5, solvedCountRes.rows[0].cnt + 1);
+      const speedPts = SPEED_POINTS_LADDER[position - 1] ?? 4;
+
+      const upd = await client.query(
+        `UPDATE r2_chat_sessions
+            SET status = 'SOLVED',
+                solved_at = NOW(),
+                elapsed_ms = GREATEST(1, FLOOR(EXTRACT(EPOCH FROM (NOW() - started_at)) * 1000))::int,
+                heat_position = $2,
+                speed_points = $3
+          WHERE id = $1
+          RETURNING elapsed_ms`,
+        [preCheck.sess.id, position, speedPts]
+      );
+
+      return {
+        won: true,
+        speedPoints: speedPts,
+        heatPosition: position,
+        elapsedMs: upd.rows[0].elapsed_ms as number,
+      };
+    });
+
+    lastTeamChatAtMs.set(params.teamId, Date.now());
+
+    if (finalized.won) {
+      await appendScoreEntry({
+        teamId: params.teamId,
+        roundId: 2,
+        category: 'R2_SPEED_POINTS',
+        pointsDelta: finalized.speedPoints,
+        scoreSource: 'AUTO_CALC',
+        actorUserId: params.userId,
+      });
+      // Store negative elapsed_ms in tie_break_metric_1 so higher = faster global knockout ranking
+      await pool.query(
+        `UPDATE round_participation SET tie_break_metric_1 = $1 WHERE round_id = 2 AND team_id = $2`,
+        [-1 * (finalized.elapsedMs ?? 999999), params.teamId]
+      );
+      const solvedPayload = {
+        teamCode: preCheck.sess.team_code,
+        teamName: preCheck.sess.team_name,
+        heatPosition: finalized.heatPosition,
+        speedPoints: finalized.speedPoints,
+        elapsedMs: finalized.elapsedMs,
+      };
+      sseHub.emit('event:display', 'r2_solved', solvedPayload);
+      sseHub.emit('event:auth', 'r2_solved', solvedPayload);
     }
 
-    const solvedCountRes = await client.query(
-      `SELECT COUNT(*)::int AS cnt FROM r2_chat_sessions WHERE heat_id = $1 AND status = 'SOLVED'`,
-      [preCheck.sess.heat_id]
-    );
-    const position = Math.min(5, solvedCountRes.rows[0].cnt + 1);
-    const speedPts = SPEED_POINTS_LADDER[position - 1] ?? 4;
-
-    const upd = await client.query(
-      `UPDATE r2_chat_sessions
-          SET status = 'SOLVED',
-              solved_at = NOW(),
-              elapsed_ms = GREATEST(1, FLOOR(EXTRACT(EPOCH FROM (NOW() - started_at)) * 1000))::int,
-              heat_position = $2,
-              speed_points = $3
-        WHERE id = $1
-        RETURNING elapsed_ms`,
-      [preCheck.sess.id, position, speedPts]
-    );
+    // Stream sanitized chat transcript to /display ONLY if this squad is featured on projector
+    if (preCheck.sess.is_featured_on_display) {
+      sseHub.emit('event:display', 'r2_featured_chat', {
+        teamCode: preCheck.sess.team_code,
+        teamName: preCheck.sess.team_name,
+        teamMessage: cleanMessage,
+        ultronReply: aiReply.text,
+        isSimulated: aiReply.isSimulated,
+        won: finalized.won,
+      });
+    }
 
     return {
-      won: true,
-      speedPoints: speedPts,
-      heatPosition: position,
-      elapsedMs: upd.rows[0].elapsed_ms as number,
-    };
-  });
-
-  if (finalized.won) {
-    await appendScoreEntry({
-      teamId: params.teamId,
-      roundId: 2,
-      category: 'R2_SPEED_POINTS',
-      pointsDelta: finalized.speedPoints,
-      scoreSource: 'AUTO_CALC',
-      actorUserId: params.userId,
-    });
-    // Store negative elapsed_ms in tie_break_metric_1 so higher = faster global knockout ranking
-    await pool.query(
-      `UPDATE round_participation SET tie_break_metric_1 = $1 WHERE round_id = 2 AND team_id = $2`,
-      [-1 * (finalized.elapsedMs ?? 999999), params.teamId]
-    );
-    const solvedPayload = {
-      teamCode: preCheck.sess.team_code,
-      teamName: preCheck.sess.team_name,
+      ultronReply: aiReply.text,
+      isSimulated: aiReply.isSimulated,
+      provider: aiReply.provider,
+      won: finalized.won,
       heatPosition: finalized.heatPosition,
       speedPoints: finalized.speedPoints,
       elapsedMs: finalized.elapsedMs,
+      cooldownMs: preCheck.cooldownMs,
     };
-    sseHub.emit('event:display', 'r2_solved', solvedPayload);
-    sseHub.emit('event:auth', 'r2_solved', solvedPayload);
+  } finally {
+    inFlightTeamChats.delete(params.teamId);
   }
-
-  // Stream sanitized chat transcript to /display ONLY if this squad is featured on projector
-  if (preCheck.sess.is_featured_on_display) {
-    sseHub.emit('event:display', 'r2_featured_chat', {
-      teamCode: preCheck.sess.team_code,
-      teamName: preCheck.sess.team_name,
-      teamMessage: cleanMessage,
-      ultronReply: aiReply.text,
-      isSimulated: aiReply.isSimulated,
-      won: finalized.won,
-    });
-  }
-
-  return {
-    ultronReply: aiReply.text,
-    isSimulated: aiReply.isSimulated,
-    provider: aiReply.provider,
-    won: finalized.won,
-    heatPosition: finalized.heatPosition,
-    speedPoints: finalized.speedPoints,
-    elapsedMs: finalized.elapsedMs,
-  };
 }
 
 export async function unlockRound2HintCard(teamId: string, userId: string) {

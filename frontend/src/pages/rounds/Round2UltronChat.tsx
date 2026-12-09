@@ -17,6 +17,8 @@ export const Round2UltronChat: React.FC<{
   const [hintModalOpen, setHintModalOpen] = useState(false);
   const [hintBusy, setHintBusy] = useState(false);
   const [lockoutLeftSec, setLockoutLeftSec] = useState(0);
+  const [cooldownUntilMs, setCooldownUntilMs] = useState(0);
+  const [cooldownLeftSec, setCooldownLeftSec] = useState(0);
 
   const loadSession = useCallback(async () => {
     try {
@@ -52,24 +54,54 @@ export const Round2UltronChat: React.FC<{
     return () => clearInterval(id);
   }, [session?.lockout_until]);
 
+  useEffect(() => {
+    if (!cooldownUntilMs || cooldownUntilMs <= Date.now()) {
+      setCooldownLeftSec(0);
+      return;
+    }
+    const tick = () => {
+      const diff = Math.ceil((cooldownUntilMs - Date.now()) / 1000);
+      setCooldownLeftSec(Math.max(0, diff));
+    };
+    tick();
+    const id = window.setInterval(tick, 250);
+    return () => clearInterval(id);
+  }, [cooldownUntilMs]);
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!input.trim() || sending || lockoutLeftSec > 0) return;
+    if (!input.trim() || sending || lockoutLeftSec > 0 || cooldownLeftSec > 0) return;
     setError('');
     setSending(true);
     const msg = input.trim();
     try {
-      await apiRequest('/round2/chat', {
+      const res = await apiRequest<{ cooldownMs?: number }>('/round2/chat', {
         method: 'POST',
         body: JSON.stringify({ message: msg }),
       });
       setInput('');
+      const round2CfgMs =
+        res.cooldownMs ??
+        snapshot?.rounds?.find((r) => r.id === 2)?.config_json?.chat_cooldown_ms ??
+        4000;
+      if (round2CfgMs > 0) {
+        setCooldownUntilMs(Date.now() + round2CfgMs);
+      }
       await loadSession();
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
         if (err.details?.lockoutUntil) {
           setSession((prev: any) => (prev ? { ...prev, lockout_until: err.details.lockoutUntil } : prev));
+        }
+        if (err.status === 429) {
+          const waitMs =
+            typeof err.details?.cooldownRemainingMs === 'number'
+              ? err.details.cooldownRemainingMs
+              : typeof err.details?.retryAfterSeconds === 'number'
+              ? err.details.retryAfterSeconds * 1000
+              : 3000;
+          setCooldownUntilMs(Date.now() + waitMs);
         }
         await loadSession();
       } else {
@@ -274,6 +306,7 @@ export const Round2UltronChat: React.FC<{
             disabled={
               sending ||
               lockoutLeftSec > 0 ||
+              cooldownLeftSec > 0 ||
               !input.trim() ||
               session.status === 'SOLVED' ||
               session.status === 'TIMED_OUT' ||
@@ -281,7 +314,8 @@ export const Round2UltronChat: React.FC<{
             }
             className="inline-flex items-center gap-2 rounded-lg bg-crimson px-5 py-2.5 font-display text-sm font-extrabold uppercase tracking-wider text-white shadow-[0_0_20px_rgba(229,36,59,0.28)] transition hover:bg-[#f03e52] disabled:opacity-45"
           >
-            <Send className="h-4 w-4" /> Send
+            <Send className="h-4 w-4" />{' '}
+            {sending ? 'Sending...' : cooldownLeftSec > 0 ? `Wait ${cooldownLeftSec}s` : 'Send'}
           </button>
         </form>
       </div>
