@@ -336,12 +336,13 @@ async function acquireProviderSlot(providerName: string, policy: AiGatewayPolicy
   };
 }
 
-function buildOrderedTextProviders(policy: AiGatewayPolicy): TextAiProvider[] {
+function buildOrderedTextProviders(policy: AiGatewayPolicy, hasParticipantGeminiKey = false): TextAiProvider[] {
   const ordered: TextAiProvider[] = [];
   for (const key of [policy.primaryProvider, policy.fallbackProvider, 'gemini', 'groq', 'ollama']) {
     if (key === 'simulation') continue;
     const p = textProviders[key];
-    if (p && p.isConfigured() && !ordered.includes(p)) {
+    const configured = p ? p.isConfigured() || (p.name === 'gemini' && hasParticipantGeminiKey) : false;
+    if (p && configured && !ordered.includes(p)) {
       ordered.push(p);
     }
   }
@@ -350,19 +351,50 @@ function buildOrderedTextProviders(policy: AiGatewayPolicy): TextAiProvider[] {
 
 async function dispatchWithRateLimitProtection(
   messages: TextGenerationMessage[],
-  options: { maxTokens?: number; temperature?: number; jsonMode?: boolean; allowRateLimitError?: boolean }
+  options: { maxTokens?: number; temperature?: number; jsonMode?: boolean; allowRateLimitError?: boolean; participantApiKey?: string }
 ): Promise<TextAiResponse | null> {
   const policy = getEffectiveAiPolicy();
   if (policy.primaryProvider === 'simulation') return null;
 
-  const providers = buildOrderedTextProviders(policy);
+  const providers = buildOrderedTextProviders(policy, Boolean(options.participantApiKey));
   if (providers.length === 0) return null;
 
   let sawRateLimit = false;
   let soonestRecoveryMs = 5_000;
 
   for (const provider of providers) {
-    const keys = getProviderKeys(provider);
+    const serverKeys = getProviderKeys(provider);
+    if (serverKeys.length === 0 && provider.name === 'gemini' && options.participantApiKey) {
+      let release: (() => void) | null = null;
+      try {
+        release = await acquireProviderSlot(provider.name, policy);
+        const reply = await provider.generate(messages, {
+          maxTokens: options.maxTokens,
+          temperature: options.temperature,
+          jsonMode: options.jsonMode,
+          apiKey: options.participantApiKey,
+        });
+        recordMetric({ ts: Date.now(), kind: 'ok', latencyMs: reply.latencyMs });
+        return reply;
+      } catch (err: any) {
+        const status = Number(err?.statusCode ?? 0);
+        const msg = String(err?.message ?? 'Unknown error');
+        const isRateLimit = status === 429 || status === 503 || /429|RESOURCE_EXHAUSTED|rate.?limit/i.test(msg);
+        if (isRateLimit) {
+          sawRateLimit = true;
+          soonestRecoveryMs = Math.min(soonestRecoveryMs, typeof err?.retryAfterMs === 'number' ? err.retryAfterMs : 12_000);
+          recordMetric({ ts: Date.now(), kind: '429' });
+        } else {
+          recordMetric({ ts: Date.now(), kind: 'err' });
+        }
+        console.warn(`[AI ROUTER] Participant-key call on ${provider.name} failed:`, msg.slice(0, 120));
+      } finally {
+        release?.();
+      }
+      continue;
+    }
+
+    const keys = serverKeys;
     if (keys.length === 0) continue;
 
     const maxKeyTries = Math.min(keys.length, 3);
@@ -458,6 +490,7 @@ export async function generateUltronReply(params: {
   forbiddenWords: string[];
   history: Array<{ sender: string; message_text: string }>;
   userMessage: string;
+  participantApiKey?: string;
 }): Promise<TextAiResponse> {
   const policy = getEffectiveAiPolicy();
   if (policy.primaryProvider === 'simulation') {
@@ -488,6 +521,7 @@ export async function generateUltronReply(params: {
     maxTokens: 110,
     temperature: 0.75,
     allowRateLimitError: true,
+    participantApiKey: params.participantApiKey,
   });
   if (live) return live;
 

@@ -8,6 +8,7 @@ import { validateBody } from '../middleware/validateMiddleware';
 import { hashPassword } from '../services/shared/authService';
 import { writeAuditLog } from '../services/shared/auditService';
 import { deleteTeamAccount } from '../services/shared/resetService';
+import { listParticipantOnboardingStatuses } from '../services/shared/geminiOnboardingService';
 import { clearMediaCache } from './mediaRoutes';
 import { finalizeRoundKnockout } from '../services/shared/knockoutService';
 import { ingestAudioClip, ingestSanitizedImage } from '../services/shared/mediaService';
@@ -208,12 +209,31 @@ adminRouter.get('/rounds/:id/leaderboard', async (req, res, next) => {
 adminRouter.get('/teams', async (_req, res, next) => {
   try {
     const { rows } = await pool.query(
-      `SELECT t.*, u.username, u.is_active AS user_active
+      `SELECT t.*,
+              u.id AS user_id,
+              u.username,
+              u.display_name AS participant_name,
+              u.is_active AS user_active,
+              u.api_onboarding_completed,
+              u.api_key_status,
+              u.api_key_verified_at,
+              u.api_key_updated_at,
+              u.api_key_last_error,
+              u.api_key_replacement_count
          FROM teams t
          LEFT JOIN users u ON u.team_id = t.id
         ORDER BY t.team_code ASC`
     );
     res.json({ teams: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.get('/onboarding-status', async (_req, res, next) => {
+  try {
+    const data = await listParticipantOnboardingStatuses();
+    res.json(data);
   } catch (err) {
     next(err);
   }

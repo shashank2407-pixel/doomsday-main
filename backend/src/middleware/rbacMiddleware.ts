@@ -23,10 +23,31 @@ export function requireRole(allowedRoles: UserRole[]) {
   };
 }
 
+export function requireApiOnboarding() {
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (!req.auth) {
+      return res.status(401).json({ error: 'AUTH_REQUIRED', message: 'Authentication required.' });
+    }
+    if (req.auth.role === 'TEAM' && !req.auth.apiOnboardingCompleted) {
+      return res.status(403).json({
+        error: 'API_ONBOARDING_REQUIRED',
+        message: 'Mandatory Google Gemini 2.5 API key verification required before accessing event features.',
+      });
+    }
+    return next();
+  };
+}
+
 export function requireActiveTeam(options?: { allowMultiverse?: boolean; finalistsOnly?: boolean }) {
   return (req: Request, res: Response, next: NextFunction) => {
     if (!req.auth || req.auth.role !== 'TEAM' || !req.auth.teamId) {
       return res.status(403).json({ error: 'TEAM_ONLY', message: 'Squad account required.' });
+    }
+    if (!req.auth.apiOnboardingCompleted) {
+      return res.status(403).json({
+        error: 'API_ONBOARDING_REQUIRED',
+        message: 'Mandatory Google Gemini 2.5 API key verification required before accessing event features.',
+      });
     }
     let allowedStatuses = ['ACTIVE', 'FINALIST'];
     if (options?.finalistsOnly) {

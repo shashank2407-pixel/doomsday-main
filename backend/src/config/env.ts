@@ -28,6 +28,7 @@ const envSchema = z.object({
   DATABASE_SSL: z.enum(['false', 'true', 'no-verify']).default('false'),
   FRONTEND_ORIGIN: z.string().url().default('http://localhost:5173'),
   SESSION_SECRET: z.string().min(32).default('dev_only_secret_replace_in_production_64_chars_minimum_0123456789'),
+  GEMINI_KEY_ENCRYPTION_SECRET: z.preprocess(emptyToUndefined, z.string().min(32).optional()),
   UPLOAD_ROOT: z.string().default('./uploads'),
   SERVE_FRONTEND: z.enum(['true', 'false']).default('false'),
   AUTO_MIGRATE: z.enum(['true', 'false']).default('false'),

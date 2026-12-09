@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { Router } from 'express';
 import { getPool, pool } from '../db/pool';
 import { authMiddleware } from '../middleware/authMiddleware';
-import { requireRole } from '../middleware/rbacMiddleware';
+import { requireApiOnboarding, requireRole } from '../middleware/rbacMiddleware';
 import { createRateLimiter } from '../middleware/rateLimitMiddleware';
 import { sseHub } from '../services/shared/sseHubService';
 import { getPublicEventSnapshot, onSnapshotInvalidate } from '../services/shared/stateMachineService';
@@ -296,7 +296,7 @@ eventRouter.get('/sse/display', (req, res) => {
   req.on('close', () => sseHub.removeClient(clientId));
 });
 
-eventRouter.get('/sse/event', authMiddleware, (req, res) => {
+eventRouter.get('/sse/event', authMiddleware, requireApiOnboarding(), (req, res) => {
   if (sseHub.getConnectedCount() >= MAX_SSE_CLIENTS) {
     return res.status(503).json({ error: 'SSE_CAPACITY_REACHED' });
   }

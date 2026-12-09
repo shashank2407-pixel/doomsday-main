@@ -11,6 +11,7 @@ import { adminRouter } from './routes/adminRoutes';
 import { authRouter } from './routes/authRoutes';
 import { eventRouter } from './routes/eventRoutes';
 import { mediaRouter } from './routes/mediaRoutes';
+import { onboardingRouter } from './routes/onboardingRoutes';
 import { round1Router } from './routes/round1Routes';
 import { round2Router } from './routes/round2Routes';
 import { round3Router } from './routes/round3Routes';
@@ -56,6 +57,7 @@ export function createApp() {
 
   app.use('/api/v1', eventRouter);
   app.use('/api/v1/auth', authRouter);
+  app.use('/api/v1/onboarding', onboardingRouter);
   app.use('/api/v1/media', mediaRouter);
   app.use('/api/v1/round1', round1Router);
   app.use('/api/v1/round2', round2Router);

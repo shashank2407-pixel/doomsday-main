@@ -10,6 +10,11 @@ export interface AuthUser {
   teamCode: string | null;
   teamName: string | null;
   teamStatus: string | null;
+  apiOnboardingCompleted: boolean;
+  apiKeyStatus: 'NOT_SUBMITTED' | 'FAILED' | 'VERIFIED';
+  apiKeyVerifiedAt: string | null;
+  apiKeyUpdatedAt: string | null;
+  apiKeyReplacementCount: number;
 }
 
 interface AuthContextValue {

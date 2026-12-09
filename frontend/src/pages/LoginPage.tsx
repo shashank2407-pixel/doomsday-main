@@ -22,6 +22,7 @@ export const LoginPage: React.FC = () => {
       if (user.role === 'SUPER_ADMIN') navigate('/super-admin');
       else if (user.role === 'ADMIN') navigate('/admin');
       else if (user.role === 'JUDGE') navigate('/judge');
+      else if (!user.apiOnboardingCompleted) navigate('/onboarding/gemini');
       else navigate('/app');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Login failed.');

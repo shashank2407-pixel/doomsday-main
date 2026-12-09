@@ -5,6 +5,7 @@ import { Router } from 'express';
 import { pool } from '../db/pool';
 import { env } from '../config/env';
 import { authMiddleware } from '../middleware/authMiddleware';
+import { requireApiOnboarding } from '../middleware/rbacMiddleware';
 import { getPublicEventSnapshot } from '../services/shared/stateMachineService';
 
 export const mediaRouter = Router();
@@ -176,7 +177,7 @@ mediaRouter.get('/display/:assetId', async (req, res, next) => {
 /**
  * Serves protected PRIVATE assets to authenticated users after role & phase verification.
  */
-mediaRouter.get('/private/:assetId', authMiddleware, async (req, res, next) => {
+mediaRouter.get('/private/:assetId', authMiddleware, requireApiOnboarding(), async (req, res, next) => {
   try {
     const assetId = String(req.params.assetId);
     const meta = await loadAssetMeta(assetId);

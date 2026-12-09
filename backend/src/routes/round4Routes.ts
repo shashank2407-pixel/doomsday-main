@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { pool } from '../db/pool';
 import { authMiddleware } from '../middleware/authMiddleware';
-import { requireActiveTeam } from '../middleware/rbacMiddleware';
+import { requireActiveTeam, requireApiOnboarding } from '../middleware/rbacMiddleware';
 import { validateBody } from '../middleware/validateMiddleware';
 import { castRound4Vote, submitRound4Pitch } from '../services/round4Service';
 
@@ -26,7 +26,7 @@ round4Router.post('/pitch', authMiddleware, requireActiveTeam(), validateBody(pi
   }
 });
 
-round4Router.get('/arena', authMiddleware, async (req, res, next) => {
+round4Router.get('/arena', authMiddleware, requireApiOnboarding(), async (req, res, next) => {
   try {
     const pitches = await pool.query(
       `SELECT p.id, p.team_id, t.team_code, t.team_name, p.pitch_order, p.problem_title,
@@ -62,7 +62,7 @@ const voteSchema = z.object({
   severityRating: z.enum(['SMALL', 'BIG', 'DOOM_LEVEL']),
 }).strict();
 
-round4Router.post('/vote', authMiddleware, validateBody(voteSchema), async (req, res, next) => {
+round4Router.post('/vote', authMiddleware, requireApiOnboarding(), validateBody(voteSchema), async (req, res, next) => {
   try {
     if (req.auth!.role === 'TEAM' && req.auth!.teamStatus === 'DISQUALIFIED') {
       return res.status(403).json({ error: 'DISQUALIFIED', message: 'Disqualified squads cannot vote.' });

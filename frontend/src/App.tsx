@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-route
 import { AuthProvider, useAuth } from './hooks/useAuth';
 import { useEventStream } from './hooks/useEventStream';
 import { LoginPage } from './pages/LoginPage';
+import { GeminiOnboardingPage } from './pages/onboarding/GeminiOnboardingPage';
 import { ParticipantDashboard } from './pages/ParticipantDashboard';
 import { AdminDashboard } from './pages/admin/AdminDashboard';
 import { SuperAdminPanel } from './pages/admin/SuperAdminPanel';
@@ -11,8 +12,9 @@ import { ProjectorDisplay } from './pages/display/ProjectorDisplay';
 
 const ProtectedRoute: React.FC<{
   allowedRoles: Array<'TEAM' | 'JUDGE' | 'ADMIN' | 'SUPER_ADMIN'>;
+  requireOnboarding?: boolean;
   children: React.ReactElement;
-}> = ({ allowedRoles, children }) => {
+}> = ({ allowedRoles, requireOnboarding = true, children }) => {
   const { user, loading } = useAuth();
   if (loading) {
     return (
@@ -24,6 +26,9 @@ const ProtectedRoute: React.FC<{
   }
   if (!user) return <Navigate to="/login" replace />;
   if (!allowedRoles.includes(user.role)) return <Navigate to="/login" replace />;
+  if (requireOnboarding && user.role === 'TEAM' && !user.apiOnboardingCompleted) {
+    return <Navigate to="/onboarding/gemini" replace />;
+  }
   return children;
 };
 
@@ -31,8 +36,9 @@ const RouteTitleSync: React.FC = () => {
   const { pathname } = useLocation();
   useEffect(() => {
     const titles: Record<string, string> = {
-      '/login': 'AVENGERS: DOOMSDAY | AI CLUB',
-      '/app': 'COMMAND CONSOLE — AVENGERS: DOOMSDAY | AI CLUB',
+        '/login': 'AVENGERS: DOOMSDAY | AI CLUB',
+        '/onboarding/gemini': 'POWER UP ACCESS — AVENGERS: DOOMSDAY | AI CLUB',
+        '/app': 'COMMAND CONSOLE — AVENGERS: DOOMSDAY | AI CLUB',
       '/display': 'LIVE ARENA DISPLAY — AVENGERS: DOOMSDAY | AI CLUB',
       '/judge': 'EVALUATION PORTAL — AVENGERS: DOOMSDAY | AI CLUB',
       '/admin': 'EVENT COMMAND — AVENGERS: DOOMSDAY | AI CLUB',
@@ -50,13 +56,22 @@ const DisplayRoute: React.FC = () => {
 
 const AuthedRoutes: React.FC = () => {
   const { user } = useAuth();
-  const { snapshot, connected, lastSseEvent, refresh } = useEventStream('auth', Boolean(user));
+  const canStreamAuthEvents = Boolean(user && (user.role !== 'TEAM' || user.apiOnboardingCompleted));
+  const { snapshot, connected, lastSseEvent, refresh } = useEventStream('auth', canStreamAuthEvents);
   return (
     <>
       <RouteTitleSync />
       <Routes>
         <Route path="/login" element={<LoginPage />} />
         <Route path="/display" element={<DisplayRoute />} />
+        <Route
+          path="/onboarding/gemini"
+          element={
+            <ProtectedRoute allowedRoles={['TEAM']} requireOnboarding={false}>
+              <GeminiOnboardingPage />
+            </ProtectedRoute>
+          }
+        />
         <Route
           path="/app"
           element={

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Lock, LogOut, Shield, Sparkles, Trophy } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { CheckCircle2, KeyRound, Lock, LogOut, Shield, Sparkles, Trophy } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { EventSnapshot } from '../hooks/useEventStream';
 import { CountdownBadge } from '../components/CountdownBadge';
@@ -95,6 +96,15 @@ export const ParticipantDashboard: React.FC<{
               closed={['ROUND_LOCKED', 'EVALUATION', 'RESULTS', 'ELIMINATION', 'COMPLETED'].includes(snapshot?.event.global_status ?? '')}
               closedLabel={snapshot?.event.global_status === 'COMPLETED' ? 'COMPLETED' : 'LOCKED'}
             />
+
+            <Link
+              to="/onboarding/gemini"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-arcblue/50 bg-arcblue/10 px-3 py-1.5 font-mono text-xs font-semibold text-[#BAE6FD] transition hover:border-arcblue hover:text-white"
+              title="Manage or replace your verified Gemini 2.5 API key"
+            >
+              <KeyRound className="h-3.5 w-3.5 text-latveria" />
+              <span>Gemini Key ✓</span>
+            </Link>
 
             <button
               onClick={() => void logout()}

@@ -21,6 +21,11 @@ export interface AuthContext {
   teamCode: string | null;
   teamName: string | null;
   teamStatus: string | null;
+  apiOnboardingCompleted: boolean;
+  apiKeyStatus: 'NOT_SUBMITTED' | 'FAILED' | 'VERIFIED';
+  apiKeyVerifiedAt: string | null;
+  apiKeyUpdatedAt: string | null;
+  apiKeyReplacementCount: number;
   csrfToken: string;
 }
 
@@ -60,6 +65,8 @@ async function resolveSessionAuth(tokenHash: string): Promise<AuthContext | { er
     const { rows } = await pool.query(
       `SELECT s.user_id, s.csrf_token, s.session_epoch, s.expires_at,
               u.username, u.display_name, u.role_code, u.team_id, u.is_active,
+              u.api_onboarding_completed, u.api_key_status, u.api_key_verified_at,
+              u.api_key_updated_at, u.api_key_replacement_count,
               t.team_code, t.team_name, t.status AS team_status,
               e.session_epoch AS global_epoch
          FROM sessions s
@@ -93,6 +100,11 @@ async function resolveSessionAuth(tokenHash: string): Promise<AuthContext | { er
       teamCode: row.team_code,
       teamName: row.team_name,
       teamStatus: row.team_status,
+      apiOnboardingCompleted: Boolean(row.api_onboarding_completed),
+      apiKeyStatus: row.api_key_status ?? 'NOT_SUBMITTED',
+      apiKeyVerifiedAt: row.api_key_verified_at ?? null,
+      apiKeyUpdatedAt: row.api_key_updated_at ?? null,
+      apiKeyReplacementCount: Number(row.api_key_replacement_count ?? 0),
       csrfToken: row.csrf_token,
     };
 

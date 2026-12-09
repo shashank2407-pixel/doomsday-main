@@ -253,7 +253,7 @@ async function setupStagingSchema(pgAdminPool: Pool) {
       [`LD-${num}`, `Load Squad ${num}`]
     )).rows[0];
     await pgAdminPool.query(
-      `INSERT INTO users (username, password_hash, role_code, team_id, display_name) VALUES ($1, $2, 'TEAM', $3, $4)`,
+      `INSERT INTO users (username, password_hash, role_code, team_id, display_name, api_onboarding_completed, api_key_status) VALUES ($1, $2, 'TEAM', $3, $4, TRUE, 'VERIFIED')`,
       [`load${num}`, hash, t.id, `Load Squad ${num}`]
     );
   }

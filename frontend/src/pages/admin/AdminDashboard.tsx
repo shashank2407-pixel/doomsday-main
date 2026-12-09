@@ -11,6 +11,12 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
   const { user, logout } = useAuth();
   const [tab, setTab] = useState<'ops' | 'teams' | 'cms'>('ops');
   const [teams, setTeams] = useState<any[]>([]);
+  const [onboardingSummary, setOnboardingSummary] = useState<{
+    totalParticipants: number;
+    verifiedCount: number;
+    pendingCount: number;
+    failedCount: number;
+  } | null>(null);
   const [r1Subs, setR1Subs] = useState<any[]>([]);
   const [heats, setHeats] = useState<any[]>([]);
   const [sessions, setSessions] = useState<any[]>([]);
@@ -43,8 +49,9 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
 
   const loadOpsData = useCallback(async () => {
     try {
-      const [tRes, r1Res, r2Res, r4Res, r5Res, hRes] = await Promise.all([
+      const [tRes, onbRes, r1Res, r2Res, r4Res, r5Res, hRes] = await Promise.all([
         apiRequest<{ teams: any[] }>('/admin/teams'),
+        apiRequest<{ summary: any }>('/admin/onboarding-status').catch(() => null),
         apiRequest<{ submissions: any[] }>('/admin/round1/submissions'),
         apiRequest<{ heats: any[]; sessions: any[]; aiStatus?: any }>('/admin/round2/heats'),
         apiRequest<{ pitches: any[] }>('/round4/arena'),
@@ -52,6 +59,7 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
         apiRequest<any>('/health').catch(() => null),
       ]);
       setTeams(tRes.teams);
+      if (onbRes?.summary) setOnboardingSummary(onbRes.summary);
       setR1Subs(r1Res.submissions);
       setHeats(r2Res.heats);
       setSessions(r2Res.sessions);
@@ -707,14 +715,35 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
               <button type="submit" className="w-full rounded bg-avengergold py-2 font-mono font-bold text-obsidian">Create Squad</button>
             </form>
 
-            <div className="rounded-lg border border-slateborder bg-slatecard p-5 md:col-span-2 overflow-x-auto">
+            <div className="rounded-lg border border-slateborder bg-slatecard p-5 md:col-span-2 overflow-x-auto space-y-4">
+              {onboardingSummary && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slateborder pb-3 text-xs font-mono">
+                  <span className="font-bold text-avengergold">Participant Gemini 2.5 Onboarding</span>
+                  <div className="flex flex-wrap gap-2">
+                    <span className="rounded border border-slateborder bg-obsidian px-2 py-0.5 text-slate-200">
+                      Total: {onboardingSummary.totalParticipants}
+                    </span>
+                    <span className="rounded border border-latveria/50 bg-latveria/10 px-2 py-0.5 text-emerald-300">
+                      Verified: {onboardingSummary.verifiedCount}
+                    </span>
+                    <span className="rounded border border-amber-400/50 bg-amber-500/10 px-2 py-0.5 text-amber-200">
+                      Pending: {onboardingSummary.pendingCount}
+                    </span>
+                    <span className="rounded border border-crimson/50 bg-crimson/10 px-2 py-0.5 text-red-200">
+                      Failed Attempts: {onboardingSummary.failedCount}
+                    </span>
+                  </div>
+                </div>
+              )}
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-slateborder font-mono text-slate-300">
                   <tr>
                     <th className="py-2">Code</th>
-                    <th>Name</th>
+                    <th>Team Name</th>
+                    <th>Participant</th>
                     <th>Username</th>
-                    <th>Status</th>
+                    <th>Squad Status</th>
+                    <th>Gemini Onboarding</th>
                     <th className="text-right">Action</th>
                   </tr>
                 </thead>
@@ -723,8 +752,27 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
                     <tr key={t.id} className="border-b border-slateborder/50">
                       <td className="py-2 font-mono font-bold text-avengergold">{t.team_code}</td>
                       <td className="text-white">{t.team_name}</td>
+                      <td className="text-slate-200">{t.participant_name || t.team_name}</td>
                       <td className="font-mono text-slate-300">{t.username}</td>
                       <td className="font-mono text-slate-200">{t.status}</td>
+                      <td className="py-2 font-mono">
+                        {t.api_onboarding_completed && t.api_key_status === 'VERIFIED' ? (
+                          <span
+                            className="inline-flex items-center gap-1 rounded border border-latveria/55 bg-latveria/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300"
+                            title={t.api_key_verified_at ? `Verified at ${new Date(t.api_key_verified_at).toLocaleString()}` : 'Verified'}
+                          >
+                            COMPLETED • VERIFIED
+                          </span>
+                        ) : t.api_key_status === 'FAILED' ? (
+                          <span className="inline-flex items-center gap-1 rounded border border-crimson/60 bg-crimson/15 px-2 py-0.5 text-[10px] font-bold text-[#FFE4E6]">
+                            INCOMPLETE • FAILED ({t.api_key_last_error || 'ERR'})
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded border border-amber-400/50 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-200">
+                            PENDING • NOT_SUBMITTED
+                          </span>
+                        )}
+                      </td>
                       <td className="py-2 text-right">
                         <button
                           type="button"
@@ -738,7 +786,7 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
                   ))}
                   {teams.length === 0 && (
                     <tr>
-                      <td colSpan={5} className="py-6 text-center font-mono text-slate-300">
+                      <td colSpan={7} className="py-6 text-center font-mono text-slate-300">
                         No squads registered yet. Create one on the left.
                       </td>
                     </tr>

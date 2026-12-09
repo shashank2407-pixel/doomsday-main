@@ -39,6 +39,7 @@ describe('Round 2 Scale — Multi-Squad Bulk Access & 100-Squad AI Rate-Limit Ga
       '002_seed_defaults.sql',
       '003_round5_strategy.sql',
       '005_admin_purge_guard.sql',
+      '006_gemini_onboarding.sql',
     ]) {
       const sql = fs.readFileSync(path.resolve(__dirname, '../../database/migrations', mig), 'utf8');
       await pg.exec(sql);
@@ -65,8 +66,8 @@ describe('Round 2 Scale — Multi-Squad Bulk Access & 100-Squad AI Rate-Limit Ga
       );
       teamIds.push(tRes.rows[0].id);
       await pg.query(
-        `INSERT INTO users (username, password_hash, role_code, team_id, display_name)
-         VALUES ($1, $2, 'TEAM', $3, $4)`,
+        `INSERT INTO users (username, password_hash, role_code, team_id, display_name, api_onboarding_completed, api_key_status)
+         VALUES ($1, $2, 'TEAM', $3, $4, TRUE, 'VERIFIED')`,
         [uname, teamHash, tRes.rows[0].id, `Squad ${i}`]
       );
     }

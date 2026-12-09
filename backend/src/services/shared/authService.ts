@@ -147,6 +147,11 @@ export async function loginWithPassword(params: {
         teamCode: user.team_code,
         teamName: user.team_name,
         teamStatus: user.team_status,
+        apiOnboardingCompleted: Boolean(user.api_onboarding_completed),
+        apiKeyStatus: (user.api_key_status ?? 'NOT_SUBMITTED') as 'NOT_SUBMITTED' | 'FAILED' | 'VERIFIED',
+        apiKeyVerifiedAt: user.api_key_verified_at ?? null,
+        apiKeyUpdatedAt: user.api_key_updated_at ?? null,
+        apiKeyReplacementCount: Number(user.api_key_replacement_count ?? 0),
       },
     };
   });

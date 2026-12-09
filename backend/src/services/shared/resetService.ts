@@ -47,6 +47,7 @@ export async function deleteTeamAccount(teamId: string, actorUserId: string, act
     await client.query(`DELETE FROM round_participation WHERE team_id = $1`, [teamId]);
     await client.query(`UPDATE score_entries SET supersedes_entry_id = NULL WHERE team_id = $1 AND supersedes_entry_id IS NOT NULL`, [teamId]);
     await client.query(`DELETE FROM score_entries WHERE team_id = $1`, [teamId]);
+    await client.query(`DELETE FROM participant_gemini_keys WHERE user_id IN (SELECT id FROM users WHERE team_id = $1)`, [teamId]);
     await client.query(`DELETE FROM users WHERE team_id = $1`, [teamId]);
     await client.query(`DELETE FROM teams WHERE id = $1`, [teamId]);
 
@@ -200,6 +201,7 @@ export async function resetEventData(input: ResetEventInput) {
     );
 
     await client.query(`DELETE FROM audit_logs`);
+    await client.query(`DELETE FROM participant_gemini_keys WHERE user_id IN (SELECT id FROM users WHERE role_code = 'TEAM')`);
     await client.query(`DELETE FROM users WHERE role_code = 'TEAM'`);
     await client.query(`DELETE FROM teams`);
     await client.query(`DELETE FROM uploaded_assets`);

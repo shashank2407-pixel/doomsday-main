@@ -67,6 +67,11 @@ authRouter.get('/me', authMiddleware, (req, res) => {
       teamCode: req.auth!.teamCode,
       teamName: req.auth!.teamName,
       teamStatus: req.auth!.teamStatus,
+      apiOnboardingCompleted: req.auth!.apiOnboardingCompleted,
+      apiKeyStatus: req.auth!.apiKeyStatus,
+      apiKeyVerifiedAt: req.auth!.apiKeyVerifiedAt,
+      apiKeyUpdatedAt: req.auth!.apiKeyUpdatedAt,
+      apiKeyReplacementCount: req.auth!.apiKeyReplacementCount,
     },
     csrfToken: req.auth!.csrfToken,
   });

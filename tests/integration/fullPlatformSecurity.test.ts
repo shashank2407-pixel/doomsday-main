@@ -32,8 +32,10 @@ describe('Operation Doomsday — Full Integration & Adversarial Security Suite',
 
     const sql1 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/001_complete_schema.sql'), 'utf8');
     const sql2 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/002_seed_defaults.sql'), 'utf8');
+    const sql6 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/006_gemini_onboarding.sql'), 'utf8');
     await pg.exec(sql1);
     await pg.exec(sql2);
+    await pg.exec(sql6);
 
     const saHash = await hashPassword('SuperSecret#2026!');
     const admHash = await hashPassword('AdminSecret#2026!');
@@ -58,8 +60,8 @@ describe('Operation Doomsday — Full Integration & Adversarial Security Suite',
     teamBId = tB.rows[0].id;
 
     await pg.query(
-      `INSERT INTO users (username, password_hash, role_code, team_id, display_name)
-       VALUES ('doom01', $1, 'TEAM', $2, 'Alpha'), ('doom02', $1, 'TEAM', $3, 'Beta')`,
+      `INSERT INTO users (username, password_hash, role_code, team_id, display_name, api_onboarding_completed, api_key_status)
+       VALUES ('doom01', $1, 'TEAM', $2, 'Alpha', TRUE, 'VERIFIED'), ('doom02', $1, 'TEAM', $3, 'Beta', TRUE, 'VERIFIED')`,
       [teamHash, teamAId, teamBId]
     );
 

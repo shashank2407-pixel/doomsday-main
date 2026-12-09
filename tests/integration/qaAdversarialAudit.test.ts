@@ -33,10 +33,12 @@ describe('QA Director — Adversarial, Concurrency, State Machine & Persistence 
     const sql2 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/002_seed_defaults.sql'), 'utf8');
     const sql3 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/003_round5_strategy.sql'), 'utf8');
     const sql5 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/005_admin_purge_guard.sql'), 'utf8');
+    const sql6 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/006_gemini_onboarding.sql'), 'utf8');
     await pg.exec(sql1);
     await pg.exec(sql2);
     await pg.exec(sql3);
     await pg.exec(sql5);
+    await pg.exec(sql6);
 
     const saHash = await hashPassword('SuperSecret#2026!');
     const admHash = await hashPassword('AdminSecret#2026!');
@@ -61,10 +63,10 @@ describe('QA Director — Adversarial, Concurrency, State Machine & Persistence 
     team3Id = t3.rows[0].id;
 
     await pg.query(
-      `INSERT INTO users (username, password_hash, role_code, team_id, display_name)
-       VALUES ('qa01', $1, 'TEAM', $2, 'Squad One'),
-              ('qa02', $1, 'TEAM', $3, 'Squad Two'),
-              ('qa03', $1, 'TEAM', $4, 'Squad Three')`,
+      `INSERT INTO users (username, password_hash, role_code, team_id, display_name, api_onboarding_completed, api_key_status)
+       VALUES ('qa01', $1, 'TEAM', $2, 'Squad One', TRUE, 'VERIFIED'),
+              ('qa02', $1, 'TEAM', $3, 'Squad Two', TRUE, 'VERIFIED'),
+              ('qa03', $1, 'TEAM', $4, 'Squad Three', TRUE, 'VERIFIED')`,
       [teamHash, team1Id, team2Id, team3Id]
     );
 
