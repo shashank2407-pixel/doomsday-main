@@ -1,0 +1,21 @@
+{
+  "name": "AVENGERS: DOOMSDAY | AI CLUB",
+  "short_name": "DOOMSDAY",
+  "description": "Operation Doomsday — The Multiverse Showdown presented by RUAS AI Club.",
+  "start_url": "/login",
+  "display": "standalone",
+  "background_color": "#05070D",
+  "theme_color": "#05070D",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+.env
+node_modules/
+.local-pgdata/
+backend/dist/
+frontend/dist/
+uploads/private/*
+!uploads/private/.gitkeep
+uploads/public/*
+!uploads/public/.gitkeep
+!uploads/public/villains/.gitkeep
+database/backups/*.dump
+database/backups/*.sql
+*.log
+.DS_Store

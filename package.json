@@ -1,0 +1,27 @@
+{
+  "name": "operation-doomsday",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Operation Doomsday — The Multiverse Showdown (5-Round AI Club Event Platform)",
+  "scripts": {
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build": "npm --prefix backend run build && npm --prefix frontend run build",
+    "start": "node backend/dist/index.js",
+    "start:local": "npx --prefix backend tsx scripts/localServer.ts",
+    "test": "npm --prefix backend run test",
+    "migrate": "npx --prefix backend tsx scripts/migrate.ts",
+    "create-super-admin": "npx --prefix backend tsx scripts/createSuperAdmin.ts",
+    "seed:demo": "npx --prefix backend tsx scripts/seedDemoData.ts",
+    "seed:test": "npx --prefix backend tsx scripts/setupTestArena.ts",
+    "rehearsal:e2e": "npx --prefix backend tsx scripts/rehearsalE2E.ts",
+    "load:baseline": "npx --prefix backend tsx scripts/loadSuite.ts --mode=baseline",
+    "load:150": "npx --prefix backend tsx scripts/loadSuite.ts --mode=150",
+    "load:200": "npx --prefix backend tsx scripts/loadSuite.ts --mode=200",
+    "load:300": "npx --prefix backend tsx scripts/loadSuite.ts --mode=300",
+    "load:spike": "npx --prefix backend tsx scripts/loadSuite.ts --mode=spike",
+    "load:stress": "npx --prefix backend tsx scripts/loadSuite.ts --mode=stress",
+    "load:endurance": "npx --prefix backend tsx scripts/loadSuite.ts --mode=endurance --duration=30",
+    "load:matrix": "npx --prefix backend tsx scripts/loadSuite.ts --mode=matrix"
+  }
+}

@@ -1,0 +1,23 @@
+:8080 {
+    encode zstd gzip
+    header {
+        X-Content-Type-Options nosniff
+        X-Frame-Options DENY
+        Referrer-Policy no-referrer
+    }
+    handle /api/* {
+        reverse_proxy 127.0.0.1:4000 {
+            flush_interval -1
+        }
+    }
+    handle /public-media/* {
+        root * ./uploads/public
+        header Cache-Control "public, max-age=86400"
+        file_server
+    }
+    handle {
+        root * ./frontend/dist
+        try_files {path} /index.html
+        file_server
+    }
+}

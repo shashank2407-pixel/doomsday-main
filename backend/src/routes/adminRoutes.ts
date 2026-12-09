@@ -1,0 +1,779 @@
+import multer from 'multer';
+import { Router } from 'express';
+import { z } from 'zod';
+import { pool } from '../db/pool';
+import { authMiddleware } from '../middleware/authMiddleware';
+import { requireRole } from '../middleware/rbacMiddleware';
+import { validateBody } from '../middleware/validateMiddleware';
+import { hashPassword } from '../services/shared/authService';
+import { writeAuditLog } from '../services/shared/auditService';
+import { deleteTeamAccount } from '../services/shared/resetService';
+import { clearMediaCache } from './mediaRoutes';
+import { finalizeRoundKnockout } from '../services/shared/knockoutService';
+import { ingestAudioClip, ingestSanitizedImage } from '../services/shared/mediaService';
+import { getRoundLeaderboard } from '../services/shared/scoringService';
+import { sseHub } from '../services/shared/sseHubService';
+import { getPublicEventSnapshot, invalidateSnapshotCache, transitionEventState } from '../services/shared/stateMachineService';
+import {
+  aggregateRound1Scores,
+  assignBlindAliasesForRound1,
+  enqueueAndProcessRound1Batch,
+} from '../services/round1Service';
+import { awardBestTrickBonus, resetRound2Heat, startRound2Heat, stopRound2Heat } from '../services/round2Service';
+import { getRound3CinematicRevealPackage, scoreRound3Auto } from '../services/round3Service';
+import { applyDoomPlusOneTwist, forgeVillainForPitch, openPitchVoting } from '../services/round4Service';
+import { activateDoomDecree } from '../services/round5Service';
+
+export const adminRouter = Router();
+adminRouter.use(authMiddleware, requireRole(['ADMIN', 'SUPER_ADMIN']));
+
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+
+// 1. State Machine & Projector Remote
+const transitionSchema = z.object({
+  targetStatus: z.enum([
+    'SETUP', 'READY', 'ROUND_INTRO', 'ROUND_ACTIVE', 'ROUND_LOCKED',
+    'EVALUATION', 'RESULTS', 'ELIMINATION', 'EMERGENCY_PAUSED', 'COMPLETED',
+  ]),
+  roundNumber: z.number().int().min(1).max(5).optional(),
+  expectedVersion: z.number().int().optional(),
+  reason: z.string().max(300).optional(),
+}).strict();
+
+adminRouter.post('/event/transition', validateBody(transitionSchema), async (req, res, next) => {
+  try {
+    const out = await transitionEventState({
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role as 'ADMIN' | 'SUPER_ADMIN',
+      ...req.body,
+    });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/event/skip-intro', async (req, res, next) => {
+  try {
+    await pool.query(`UPDATE event_state SET intro_skip_requested = TRUE, version = version + 1, updated_at = NOW() WHERE id = 1`);
+    invalidateSnapshotCache();
+    const snapshot = await getPublicEventSnapshot();
+    sseHub.broadcastPublicState(snapshot);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.delete('/round2/heats/:id', async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) return res.status(400).json({ error: 'INVALID_HEAT_ID' });
+    await pool.query(`DELETE FROM r2_chat_sessions WHERE heat_id = $1`, [idCheck.data]);
+    const del = await pool.query(`DELETE FROM r2_heats WHERE id = $1 RETURNING id`, [idCheck.data]);
+    if (del.rows.length === 0) return res.status(404).json({ error: 'HEAT_NOT_FOUND' });
+    invalidateSnapshotCache();
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.delete('/round2/sessions/:id', async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) return res.status(400).json({ error: 'INVALID_SESSION_ID' });
+    const del = await pool.query(`DELETE FROM r2_chat_sessions WHERE id = $1 RETURNING id`, [idCheck.data]);
+    if (del.rows.length === 0) return res.status(404).json({ error: 'SESSION_NOT_FOUND' });
+    invalidateSnapshotCache();
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const projectorSchema = z.object({
+  scene: z.string().min(2).max(64),
+  payload: z.record(z.unknown()).optional(),
+  bannerMessage: z.string().max(160).nullable().optional(),
+  bannerSeverity: z.enum(['INFO', 'WARN', 'ALERT']).optional(),
+}).strict();
+
+adminRouter.post('/projector/scene', validateBody(projectorSchema), async (req, res, next) => {
+  try {
+    const nextPayload = req.body.payload ? { ...req.body.payload } : null;
+    const payloadPatch =
+      req.body.scene === 'R1_REFERENCE_15S'
+        ? { ...(nextPayload ?? {}), r1RevealStartedAtMs: Date.now() }
+        : nextPayload;
+
+    await pool.query(
+      `UPDATE event_state
+          SET projector_scene = $1,
+              projector_payload_json = CASE
+                WHEN $2::jsonb IS NOT NULL THEN COALESCE(projector_payload_json, '{}'::jsonb) || $2::jsonb
+                ELSE projector_payload_json
+              END,
+              banner_message = CASE WHEN $3::text IS NOT NULL THEN NULLIF($3, '') ELSE banner_message END,
+              banner_severity = COALESCE($4, banner_severity),
+              version = version + 1,
+              updated_at = NOW()
+        WHERE id = 1`,
+      [
+        req.body.scene,
+        payloadPatch ? JSON.stringify(payloadPatch) : null,
+        req.body.bannerMessage === undefined ? null : (req.body.bannerMessage ?? ''),
+        req.body.bannerSeverity ?? null,
+      ]
+    );
+    invalidateSnapshotCache();
+    const snapshot = await getPublicEventSnapshot();
+    sseHub.broadcastPublicState(snapshot);
+    res.json({ ok: true, scene: req.body.scene });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 2. Round Config & Knockout Finalization
+const roundConfigSchema = z.object({
+  advancementCount: z.number().int().min(1).max(200).optional(),
+  graceBufferSeconds: z.number().int().min(0).max(30).optional(),
+  extendSeconds: z.number().int().min(10).max(3600).optional(),
+  referenceAssetId: z.string().uuid().optional(),
+}).strict();
+
+adminRouter.patch('/rounds/:id/config', validateBody(roundConfigSchema), async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id < 1 || id > 5) {
+      return res.status(400).json({ error: 'INVALID_ROUND_ID', message: 'Round ID must be an integer between 1 and 5.' });
+    }
+    const upd = await pool.query(
+      `UPDATE rounds
+          SET advancement_count = COALESCE($2, advancement_count),
+              grace_buffer_seconds = COALESCE($3, grace_buffer_seconds),
+              reference_asset_id = COALESCE($4, reference_asset_id),
+              closes_at = CASE WHEN $5::int IS NOT NULL AND closes_at IS NOT NULL THEN closes_at + ($5 || ' seconds')::interval ELSE closes_at END,
+              version = version + 1,
+              updated_at = NOW()
+        WHERE id = $1
+        RETURNING *`,
+      [id, req.body.advancementCount ?? null, req.body.graceBufferSeconds ?? null, req.body.referenceAssetId ?? null, req.body.extendSeconds ?? null]
+    );
+    if (upd.rows.length === 0) return res.status(404).json({ error: 'ROUND_NOT_FOUND' });
+    invalidateSnapshotCache();
+    const snapshot = await getPublicEventSnapshot();
+    sseHub.broadcastPublicState(snapshot);
+    res.json({ round: upd.rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/rounds/:id/finalize', async (req, res, next) => {
+  try {
+    const out = await finalizeRoundKnockout({
+      roundId: Number(req.params.id),
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role as 'ADMIN' | 'SUPER_ADMIN',
+    });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.get('/rounds/:id/leaderboard', async (req, res, next) => {
+  try {
+    const board = await getRoundLeaderboard(Number(req.params.id), true);
+    res.json(board);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 3. Team Roster & Credentials
+adminRouter.get('/teams', async (_req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT t.*, u.username, u.is_active AS user_active
+         FROM teams t
+         LEFT JOIN users u ON u.team_id = t.id
+        ORDER BY t.team_code ASC`
+    );
+    res.json({ teams: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const createTeamSchema = z.object({
+  teamCode: z.string().min(2).max(24),
+  teamName: z.string().min(2).max(60),
+  username: z.string().min(3).max(64),
+  password: z.string().min(6).max(64),
+  activateImmediately: z.boolean().default(true),
+}).strict();
+
+adminRouter.post('/teams', validateBody(createTeamSchema), async (req, res, next) => {
+  try {
+    const pwHash = await hashPassword(req.body.password);
+    const teamRes = await pool.query(
+      `INSERT INTO teams (team_code, team_name, status, is_checked_in)
+       VALUES ($1, $2, $3, $4) RETURNING *`,
+      [req.body.teamCode.trim(), req.body.teamName.trim(), req.body.activateImmediately ? 'ACTIVE' : 'REGISTERED', req.body.activateImmediately]
+    );
+    const team = teamRes.rows[0];
+    await pool.query(
+      `INSERT INTO users (username, password_hash, role_code, team_id, display_name, created_by)
+       VALUES ($1, $2, 'TEAM', $3, $4, $5)`,
+      [req.body.username.trim(), pwHash, team.id, team.team_name, req.auth!.userId]
+    );
+    await writeAuditLog({
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role,
+      actionType: 'TEAM_CREATED',
+      targetEntity: 'TEAM',
+      targetId: team.id,
+      details: { teamCode: team.team_code },
+    });
+    res.status(201).json({ team });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.delete('/teams/:teamId', async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.teamId);
+    if (!idCheck.success) return res.status(400).json({ error: 'INVALID_TEAM_ID' });
+    const deleted = await deleteTeamAccount(idCheck.data, req.auth!.userId, req.auth!.role);
+    res.json({ deleted });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 4. Media Upload (Sanitized EXIF-stripped Image & Audio)
+adminRouter.post('/media/upload-image', upload.single('file'), async (req, res, next) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'FILE_REQUIRED' });
+    const visibility = req.body.visibility === 'PUBLIC' ? 'PUBLIC' : 'PRIVATE';
+    const assetType = ['IMAGE', 'OVERLAY', 'PORTRAIT'].includes(req.body.assetType) ? req.body.assetType : 'IMAGE';
+    const subfolder = String(req.body.subfolder || 'cms').replace(/[^a-zA-Z0-9_-]/g, '');
+    const asset = await ingestSanitizedImage({
+      buffer: req.file.buffer,
+      originalMime: req.file.mimetype,
+      assetType,
+      visibility,
+      subfolder,
+      uploadedBy: req.auth!.userId,
+    });
+    res.status(201).json({ asset });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/media/upload-audio', upload.single('file'), async (req, res, next) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'FILE_REQUIRED' });
+    const asset = await ingestAudioClip({
+      buffer: req.file.buffer,
+      originalMime: req.file.mimetype,
+      subfolder: 'r5-audio',
+      uploadedBy: req.auth!.userId,
+    });
+    res.status(201).json({ asset });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 5. Round 1 Operations
+adminRouter.get('/round1/submissions', async (_req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT s.id AS submission_id, t.team_code, t.team_name, s.prompt_text,
+              s.char_count, s.blind_alias, s.submitted_at,
+              j.id AS job_id, j.status AS job_status, j.output_asset_id, j.error_message
+         FROM r1_submissions s
+         JOIN teams t ON t.id = s.team_id
+         LEFT JOIN LATERAL (
+           SELECT * FROM r1_ai_jobs WHERE submission_id = s.id ORDER BY created_at DESC LIMIT 1
+         ) j ON TRUE
+        WHERE s.status = 'LOCKED'
+        ORDER BY s.submitted_at ASC`
+    );
+    res.json({ submissions: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round1/submissions/:submissionId/upload-image', upload.single('file'), async (req, res, next) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'FILE_REQUIRED' });
+    const subCheck = await pool.query(`SELECT id FROM r1_submissions WHERE id = $1`, [req.params.submissionId]);
+    if (subCheck.rows.length === 0) return res.status(404).json({ error: 'SUBMISSION_NOT_FOUND' });
+    const asset = await ingestSanitizedImage({
+      buffer: req.file.buffer,
+      originalMime: req.file.mimetype,
+      assetType: 'IMAGE',
+      visibility: 'PRIVATE',
+      subfolder: 'r1-generated',
+      uploadedBy: req.auth!.userId,
+    });
+    await pool.query(
+      `INSERT INTO r1_ai_jobs (submission_id, provider_name, model_name, params_json, status, attempt_count, output_asset_id, completed_at)
+       VALUES ($1, 'manual', 'admin-upload', '{}'::jsonb, 'SUCCEEDED', 1, $2, NOW())`,
+      [req.params.submissionId, asset.id]
+    );
+    sseHub.emit('event:auth', 'state_update', { type: 'EVALUATION_DATA_UPDATED', roundId: 1 });
+    res.status(201).json({ assetId: asset.id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round1/generate', async (req, res, next) => {
+  try {
+    const out = await enqueueAndProcessRound1Batch(req.auth!.userId);
+    sseHub.emit('event:auth', 'state_update', { type: 'EVALUATION_DATA_UPDATED', roundId: 1 });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round1/assign-aliases', async (_req, res, next) => {
+  try {
+    const out = await assignBlindAliasesForRound1();
+    sseHub.emit('event:auth', 'state_update', { type: 'EVALUATION_DATA_UPDATED', roundId: 1 });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round1/aggregate', async (req, res, next) => {
+  try {
+    const out = await aggregateRound1Scores(req.auth!.userId);
+    sseHub.emit('event:auth', 'state_update', { type: 'EVALUATION_DATA_UPDATED', roundId: 1 });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.delete('/round1/reference', async (_req, res, next) => {
+  try {
+    await pool.query(`UPDATE rounds SET reference_asset_id = NULL, version = version + 1, updated_at = NOW() WHERE id = 1`);
+    invalidateSnapshotCache();
+    clearMediaCache();
+    const snapshot = await getPublicEventSnapshot();
+    sseHub.broadcastPublicState(snapshot);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 6. Round 2 Heats & Sessions CMS
+adminRouter.get('/round2/heats', async (_req, res, next) => {
+  try {
+    const heats = await pool.query(`SELECT * FROM r2_heats ORDER BY heat_number ASC`);
+    const sessions = await pool.query(
+      `SELECT cs.*, t.team_code, t.team_name FROM r2_chat_sessions cs JOIN teams t ON t.id = cs.team_id ORDER BY t.team_code ASC`
+    );
+    res.json({ heats: heats.rows, sessions: sessions.rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r2HeatSchema = z.object({
+  heatNumber: z.number().int().min(1).max(20),
+  difficultyTier: z.number().int().min(1).max(5).default(1),
+  systemPromptModifier: z.string().max(500).default(''),
+  durationSeconds: z.number().int().min(30).max(900).default(240),
+}).strict();
+
+adminRouter.post('/round2/heats', validateBody(r2HeatSchema), async (req, res, next) => {
+  try {
+    const { heatNumber, difficultyTier, systemPromptModifier, durationSeconds } = req.body;
+    const ins = await pool.query(
+      `INSERT INTO r2_heats (heat_number, difficulty_tier, system_prompt_modifier, duration_seconds)
+       VALUES ($1, $2, $3, $4) RETURNING *`,
+      [heatNumber, difficultyTier, systemPromptModifier, durationSeconds]
+    );
+    res.status(201).json({ heat: ins.rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r2SessionSchema = z.object({
+  heatId: z.string().uuid(),
+  teamId: z.string().uuid(),
+  secretTargetPhrase: z.string().min(2).max(160),
+  forbiddenWords: z.array(z.string().min(1).max(40)).min(1).max(10),
+  hintText: z.string().max(300).nullable().optional(),
+}).strict();
+
+adminRouter.post('/round2/sessions', validateBody(r2SessionSchema), async (req, res, next) => {
+  try {
+    const { heatId, teamId, secretTargetPhrase, forbiddenWords, hintText } = req.body;
+    const ins = await pool.query(
+      `INSERT INTO r2_chat_sessions (heat_id, team_id, secret_target_phrase, forbidden_words_json, hint_text)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (team_id) DO UPDATE
+       SET heat_id = EXCLUDED.heat_id, secret_target_phrase = EXCLUDED.secret_target_phrase,
+           forbidden_words_json = EXCLUDED.forbidden_words_json, hint_text = EXCLUDED.hint_text
+       RETURNING *`,
+      [heatId, teamId, secretTargetPhrase, JSON.stringify(forbiddenWords), hintText ?? null]
+    );
+    res.status(201).json({ session: ins.rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round2/heats/:id/start', async (req, res, next) => {
+  try {
+    const out = await startRound2Heat(req.params.id, req.auth!.userId);
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round2/heats/:id/stop', async (req, res, next) => {
+  try {
+    const out = await stopRound2Heat(req.params.id, req.auth!.userId);
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round2/heats/:id/reset', async (req, res, next) => {
+  try {
+    const out = await resetRound2Heat(req.params.id, req.auth!.userId);
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round2/sessions/:id/best-trick', async (req, res, next) => {
+  try {
+    const bonus = Number(req.body?.bonusPoints ?? 5);
+    const out = await awardBestTrickBonus(req.params.id, bonus, req.auth!.userId);
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round2/sessions/:id/feature', async (req, res, next) => {
+  try {
+    const check = await pool.query(`SELECT id FROM r2_chat_sessions WHERE id = $1`, [req.params.id]);
+    if (check.rows.length === 0) return res.status(404).json({ error: 'SESSION_NOT_FOUND' });
+    await pool.query(`UPDATE r2_chat_sessions SET is_featured_on_display = (id = $1)`, [req.params.id]);
+    sseHub.broadcastPublicState({ type: 'R2_FEATURED_CHANGED', sessionId: req.params.id });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.delete('/round2/heats/:id', async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) return res.status(400).json({ error: 'INVALID_HEAT_ID' });
+    await pool.query(`DELETE FROM r2_chat_sessions WHERE heat_id = $1`, [idCheck.data]);
+    const del = await pool.query(`DELETE FROM r2_heats WHERE id = $1 RETURNING id`, [idCheck.data]);
+    if (del.rows.length === 0) return res.status(404).json({ error: 'HEAT_NOT_FOUND' });
+    invalidateSnapshotCache();
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.delete('/round2/sessions/:id', async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) return res.status(400).json({ error: 'INVALID_SESSION_ID' });
+    const del = await pool.query(`DELETE FROM r2_chat_sessions WHERE id = $1 RETURNING id`, [idCheck.data]);
+    if (del.rows.length === 0) return res.status(404).json({ error: 'SESSION_NOT_FOUND' });
+    invalidateSnapshotCache();
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 7. Round 3 CMS, Auto-Score & Reveal
+adminRouter.get('/round3/cms', async (_req, res, next) => {
+  try {
+    const dossiers = await pool.query(`SELECT * FROM r3_dossiers ORDER BY display_order ASC`);
+    const images = await pool.query(
+      `SELECT i.*, k.correct_classification, k.anomaly_category, k.canonical_description,
+              k.accepted_keywords_json, k.max_classification_pts, k.max_anomaly_pts, k.max_explanation_pts
+         FROM r3_images i
+         LEFT JOIN r3_answer_keys k ON k.image_id = i.id
+        ORDER BY i.display_order ASC`
+    );
+    res.json({ dossiers: dossiers.rows, images: images.rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r3DossierSchema = z.object({
+  code: z.string().min(2).max(24),
+  title: z.string().min(2).max(100),
+  difficultyLabel: z.enum(['MODERATE', 'HARD', 'EXPERT']),
+  displayOrder: z.number().int().min(1).max(20),
+  isFinalMission: z.boolean().optional(),
+}).strict();
+
+adminRouter.post('/round3/dossiers', validateBody(r3DossierSchema), async (req, res, next) => {
+  try {
+    const { code, title, difficultyLabel, displayOrder, isFinalMission } = req.body;
+    const ins = await pool.query(
+      `INSERT INTO r3_dossiers (code, title, difficulty_label, display_order, is_final_mission)
+       VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+      [code, title, difficultyLabel, displayOrder, Boolean(isFinalMission)]
+    );
+    invalidateSnapshotCache();
+    res.status(201).json({ dossier: ins.rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r3ImageSchema = z.object({
+  dossierId: z.string().uuid(),
+  displayCode: z.string().min(2).max(24),
+  competitionAssetId: z.string().uuid(),
+  displayOrder: z.number().int().min(1).max(100),
+  requiresExplanation: z.boolean().optional(),
+  correctClassification: z.enum(['AUTHENTIC', 'COMPROMISED']),
+  anomalyCategory: z.string().max(48).nullable().optional(),
+  canonicalDescription: z.string().max(1000).nullable().optional(),
+  acceptedKeywords: z.array(z.array(z.string())).optional(),
+  maxClassificationPts: z.number().min(0).max(100).optional(),
+  maxAnomalyPts: z.number().min(0).max(100).optional(),
+  maxExplanationPts: z.number().min(0).max(100).optional(),
+  originalRefAssetId: z.string().uuid().nullable().optional(),
+  highlightOverlayId: z.string().uuid().nullable().optional(),
+}).strict();
+
+adminRouter.post('/round3/images', validateBody(r3ImageSchema), async (req, res, next) => {
+  try {
+    const {
+      dossierId, displayCode, competitionAssetId, displayOrder, requiresExplanation,
+      correctClassification, anomalyCategory, canonicalDescription, acceptedKeywords,
+      maxClassificationPts, maxAnomalyPts, maxExplanationPts, originalRefAssetId, highlightOverlayId,
+    } = req.body;
+    const imgRes = await pool.query(
+      `INSERT INTO r3_images (dossier_id, display_code, competition_asset_id, display_order, requires_explanation)
+       VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+      [dossierId, displayCode, competitionAssetId, displayOrder, Boolean(requiresExplanation)]
+    );
+    const img = imgRes.rows[0];
+    await pool.query(
+      `INSERT INTO r3_answer_keys
+        (image_id, correct_classification, anomaly_category, canonical_description, accepted_keywords_json,
+         original_ref_asset_id, highlight_overlay_id, max_classification_pts, max_anomaly_pts, max_explanation_pts, updated_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      [
+        img.id, correctClassification, anomalyCategory ?? null, canonicalDescription ?? null,
+        JSON.stringify(acceptedKeywords ?? []), originalRefAssetId ?? null, highlightOverlayId ?? null,
+        maxClassificationPts ?? 4, maxAnomalyPts ?? 0, maxExplanationPts ?? 0, req.auth!.userId,
+      ]
+    );
+    invalidateSnapshotCache();
+    res.status(201).json({ image: img });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round3/score-auto', async (req, res, next) => {
+  try {
+    const out = await scoreRound3Auto(req.auth!.userId);
+    sseHub.emit('event:auth', 'state_update', { type: 'EVALUATION_DATA_UPDATED', roundId: 3 });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.get('/round3/reveal-package', async (_req, res, next) => {
+  try {
+    const items = await getRound3CinematicRevealPackage();
+    res.json({ items });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.delete('/round3/dossiers/:id', async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) return res.status(400).json({ error: 'INVALID_DOSSIER_ID' });
+    await pool.query(`DELETE FROM r3_answers WHERE image_id IN (SELECT id FROM r3_images WHERE dossier_id = $1)`, [idCheck.data]);
+    const del = await pool.query(`DELETE FROM r3_dossiers WHERE id = $1 RETURNING id`, [idCheck.data]);
+    if (del.rows.length === 0) return res.status(404).json({ error: 'DOSSIER_NOT_FOUND' });
+    invalidateSnapshotCache();
+    clearMediaCache();
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.delete('/round3/images/:id', async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) return res.status(400).json({ error: 'INVALID_IMAGE_ID' });
+    await pool.query(`DELETE FROM r3_answers WHERE image_id = $1`, [idCheck.data]);
+    const del = await pool.query(`DELETE FROM r3_images WHERE id = $1 RETURNING id`, [idCheck.data]);
+    if (del.rows.length === 0) return res.status(404).json({ error: 'IMAGE_NOT_FOUND' });
+    invalidateSnapshotCache();
+    clearMediaCache();
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 8. Round 4 Villain Forge Operations
+adminRouter.post('/round4/pitches/:id/open-voting', async (req, res, next) => {
+  try {
+    const pitch = await openPitchVoting(req.params.id, Number(req.body.votingSeconds ?? 45), req.auth!.userId);
+    res.json({ pitch });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round4/pitches/:id/forge', async (req, res, next) => {
+  try {
+    const pitch = await forgeVillainForPitch(req.params.id, req.auth!.userId);
+    res.json({ pitch });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round4/pitches/:id/doom-plus-one', async (req, res, next) => {
+  try {
+    const out = await applyDoomPlusOneTwist(req.params.id, req.auth!.userId);
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round4/pitches/:id/approve', async (req, res, next) => {
+  try {
+    const check = await pool.query(`SELECT villain_name FROM r4_pitches WHERE id = $1`, [req.params.id]);
+    if (check.rows.length === 0) return res.status(404).json({ error: 'PITCH_NOT_FOUND' });
+    if (!check.rows[0].villain_name) {
+      return res.status(409).json({ error: 'VILLAIN_NOT_FORGED', message: 'Click "Forge Villain" before approving reveal.' });
+    }
+    const upd = await pool.query(
+      `UPDATE r4_pitches SET admin_approved = TRUE, pitch_status = 'REVEALED', updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [req.params.id]
+    );
+    invalidateSnapshotCache();
+    const snapshot = await getPublicEventSnapshot();
+    sseHub.broadcastPublicState({ type: 'R4_VILLAIN_APPROVED', pitch: upd.rows[0], snapshot });
+    res.json({ pitch: upd.rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 9. Round 5 CMS & Doom Decrees
+adminRouter.get('/round5/cms', async (_req, res, next) => {
+  try {
+    const gates = await pool.query(`SELECT * FROM r5_gates ORDER BY gate_number ASC`);
+    const questions = await pool.query(`SELECT * FROM r5_questions ORDER BY gate_number ASC, display_order ASC`);
+    const decrees = await pool.query(`SELECT * FROM r5_doom_decrees ORDER BY title ASC`);
+    res.json({ gates: gates.rows, questions: questions.rows, decrees: decrees.rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r5QuestionSchema = z.object({
+  gateNumber: z.number().int().min(1).max(5),
+  displayOrder: z.number().int().min(1).max(50),
+  promptText: z.string().min(3).max(1000),
+  mediaAssetId: z.string().uuid().nullable().optional(),
+  options: z.array(z.object({ id: z.string(), label: z.string() })).nullable().optional(),
+  correctAnswer: z.union([z.string().min(1), z.array(z.string().min(1))]),
+  acceptedAliases: z.array(z.string()).optional(),
+  vaultClueReward: z.string().max(64).nullable().optional(),
+}).strict();
+
+adminRouter.post('/round5/questions', validateBody(r5QuestionSchema), async (req, res, next) => {
+  try {
+    const { gateNumber, displayOrder, promptText, mediaAssetId, options, correctAnswer, acceptedAliases, vaultClueReward } = req.body;
+    const ins = await pool.query(
+      `INSERT INTO r5_questions
+        (gate_number, display_order, prompt_text, media_asset_id, options_json, correct_answer_json, accepted_aliases_json, vault_clue_reward)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [
+        gateNumber, displayOrder, promptText, mediaAssetId ?? null,
+        options ? JSON.stringify(options) : null,
+        JSON.stringify(correctAnswer),
+        JSON.stringify(acceptedAliases ?? []),
+        vaultClueReward ?? null,
+      ]
+    );
+    invalidateSnapshotCache();
+    res.status(201).json({ question: ins.rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round5/decrees/:id/activate', async (req, res, next) => {
+  try {
+    const decree = await activateDoomDecree(req.params.id, req.auth!.userId);
+    res.json({ decree });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.delete('/round5/questions/:id', async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.id);
+    if (!idCheck.success) return res.status(400).json({ error: 'INVALID_QUESTION_ID' });
+    const del = await pool.query(`DELETE FROM r5_questions WHERE id = $1 RETURNING id`, [idCheck.data]);
+    if (del.rows.length === 0) return res.status(404).json({ error: 'QUESTION_NOT_FOUND' });
+    invalidateSnapshotCache();
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 10. Official JSON/CSV Export
+adminRouter.get('/export/round/:roundId', async (req, res, next) => {
+  try {
+    const board = await getRoundLeaderboard(Number(req.params.roundId), true);
+    res.json({ exportedAt: new Date().toISOString(), roundId: Number(req.params.roundId), standings: board.standings });
+  } catch (err) {
+    next(err);
+  }
+});

@@ -1,0 +1,53 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: operation_doomsday
+      POSTGRES_USER: doomsday_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-doomsday_local_postgres_pass}
+    volumes:
+      - doomsday_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U doomsday_app -d operation_doomsday"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    environment:
+      NODE_ENV: production
+      PORT: 8080
+      DATABASE_URL: postgresql://doomsday_app:${POSTGRES_PASSWORD:-doomsday_local_postgres_pass}@postgres:5432/operation_doomsday
+      DATABASE_SSL: "false"
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:8080}
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET (min 32 chars) before starting production container}
+      SERVE_FRONTEND: "true"
+      AUTO_MIGRATE: "true"
+      UPLOAD_ROOT: /app/uploads
+      BOOTSTRAP_SUPER_ADMIN_USERNAME: ${BOOTSTRAP_SUPER_ADMIN_USERNAME:-superadmin}
+      BOOTSTRAP_SUPER_ADMIN_PASSWORD: ${BOOTSTRAP_SUPER_ADMIN_PASSWORD:-}
+      TEXT_AI_PRIMARY: ${TEXT_AI_PRIMARY:-simulation}
+      TEXT_AI_FALLBACK: ${TEXT_AI_FALLBACK:-simulation}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash-lite}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.1-8b-instant}
+      IMAGE_AI_PROVIDER: ${IMAGE_AI_PROVIDER:-manual}
+      CF_ACCOUNT_ID: ${CF_ACCOUNT_ID:-}
+      CF_API_TOKEN: ${CF_API_TOKEN:-}
+    volumes:
+      - doomsday_uploads:/app/uploads
+
+volumes:
+  doomsday_pgdata:
+  doomsday_uploads:

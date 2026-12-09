@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0E1428"/>
+      <stop offset="100%" stop-color="#04060B"/>
+    </linearGradient>
+    <linearGradient id="metal" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="50%" stop-color="#DCE4F0"/>
+      <stop offset="100%" stop-color="#7B8BA6"/>
+    </linearGradient>
+    <linearGradient id="doomRing" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#27E08A"/>
+      <stop offset="50%" stop-color="#FFC21A"/>
+      <stop offset="100%" stop-color="#E5243B"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="108" fill="url(#bg)"/>
+  <circle cx="256" cy="256" r="204" fill="none" stroke="url(#doomRing)" stroke-width="24" stroke-dasharray="940 160" stroke-linecap="round" transform="rotate(-35 256 256)"/>
+  <circle cx="256" cy="256" r="172" fill="none" stroke="#2B3658" stroke-width="5"/>
+  <!-- Crisp Avengers A silhouette -->
+  <path d="M266 78 L118 424 L182 424 L274 196 L316 320 L376 320 L314 78 Z" fill="url(#metal)"/>
+  <path d="M214 294 L326 294 L362 324 L318 362 L318 338 L196 338 Z" fill="#27E08A"/>
+  <path d="M330 342 L392 342 L404 424 L344 424 Z" fill="#E5243B"/>
+</svg>
