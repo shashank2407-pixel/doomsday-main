@@ -796,6 +796,36 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
                             </span>
                           </div>
                         )}
+                        {Array.isArray(t.members) && t.members.length > 0 && (
+                          <div className="pt-1 flex items-center gap-1.5 text-[10px]">
+                            <span className="text-slate-400">Submitter:</span>
+                            <select
+                              value={t.designated_submitter_user_id || ''}
+                              onChange={(e) => {
+                                const nextId = e.target.value;
+                                if (!nextId || nextId === t.designated_submitter_user_id) return;
+                                const reason = window.prompt('Audit reason for reassigning Designated Submitter (min 5 chars):');
+                                if (reason && reason.trim().length >= 5) {
+                                  void runAction(
+                                    () =>
+                                      apiRequest(`/admin/teams/${t.id}/submitter`, {
+                                        method: 'PATCH',
+                                        body: JSON.stringify({ newSubmitterUserId: nextId, reason }),
+                                      }),
+                                    `Updated Designated Submitter for ${t.team_code}.`
+                                  );
+                                }
+                              }}
+                              className="rounded border border-slateborder bg-obsidian px-1.5 py-0.5 text-slate-200"
+                            >
+                              {t.members.map((m: any) => (
+                                <option key={m.userId} value={m.userId}>
+                                  {m.username}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
                       </td>
                       <td className="py-2 text-right">
                         <button

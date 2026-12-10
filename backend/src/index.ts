@@ -7,6 +7,7 @@ import { createApp } from './app';
 import { env } from './config/env';
 import { bootstrapInitialSuperAdmin, runMigrations } from './db/migrate';
 import { getPool } from './db/pool';
+import { startRound3DeadlineSweeper } from './services/round3BureauService';
 
 async function start() {
   if (env.AUTO_MIGRATE === 'true') {
@@ -15,6 +16,7 @@ async function start() {
   }
 
   const app = createApp();
+  startRound3DeadlineSweeper();
 
   const server = app.listen(env.PORT, '0.0.0.0', 2048, () => {
     console.log(`Operation Doomsday backend listening on http://0.0.0.0:${env.PORT} (${env.NODE_ENV})`);

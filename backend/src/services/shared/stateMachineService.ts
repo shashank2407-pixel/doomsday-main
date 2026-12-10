@@ -212,11 +212,14 @@ export async function transitionEventState(params: {
         );
       } else {
         const cfg = roundRow.config_json ?? {};
+        const r3Duration = cfg.test_mode?.enabled
+          ? Number(cfg.test_mode.accelerated_duration_seconds ?? 30)
+          : Number(cfg.duration_seconds ?? 1800);
         const durationSec =
           roundId === 1
             ? (cfg.submission_seconds ?? 300)
             : roundId === 3
-            ? (cfg.duration_seconds ?? 1500)
+            ? r3Duration
             : roundId === 2
             ? (cfg.duration_seconds ?? 1800)
             : 3600;
@@ -410,6 +413,11 @@ export async function transitionEventState(params: {
   if (params.targetStatus === 'RESULTS') {
     const { notifyLeaderboardUpdate } = await import('./scoringService');
     await notifyLeaderboardUpdate(result.roundId).catch(() => {});
+  }
+
+  if (params.targetStatus === 'ROUND_LOCKED' && result.roundId === 3) {
+    const { autoSubmitExpiredRound3Workspaces } = await import('../round3BureauService');
+    await autoSubmitExpiredRound3Workspaces('ADMIN_LOCK').catch(() => {});
   }
 
   if (params.targetStatus === 'EVALUATION') {

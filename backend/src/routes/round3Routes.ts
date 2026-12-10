@@ -3,7 +3,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { pool } from '../db/pool';
 import { authMiddleware } from '../middleware/authMiddleware';
-import { requireActiveTeam, requireRole } from '../middleware/rbacMiddleware';
+import { requireActiveTeam, requireApiOnboarding, requireRole } from '../middleware/rbacMiddleware';
 import { validateBody } from '../middleware/validateMiddleware';
 import {
   getRound3ParticipantDossiers,
@@ -11,6 +11,17 @@ import {
   recomputeRound3Totals,
   saveRound3DraftAnswer,
 } from '../services/round3Service';
+import {
+  SharedSectionKey,
+  askParticipantPrivateAssistant,
+  getForensicVisualAsset,
+  getRound3BureauJudgeDetail,
+  getRound3BureauJudgeSubmissions,
+  getRound3BureauWorkspace,
+  saveRound3BureauJudgeScore,
+  saveRound3WorkspaceSection,
+  submitRound3BureauFinal,
+} from '../services/round3BureauService';
 
 export const round3Router = Router();
 
@@ -133,6 +144,164 @@ round3Router.post('/judge/review/:answerId', authMiddleware, requireRole(['JUDGE
     );
     await recomputeRound3Totals(req.auth!.userId);
     res.json({ answer: upd.rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ==========================================
+// ROUND 3 OVERHAUL: THE AVENGERS INTELLIGENCE BUREAU
+// ==========================================
+round3Router.get('/bureau/workspace', authMiddleware, requireActiveTeam(), async (req, res, next) => {
+  try {
+    const out = await getRound3BureauWorkspace({
+      teamId: req.auth!.teamId!,
+      userId: req.auth!.userId,
+    });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+round3Router.get(
+  '/bureau/assets/:evidenceCode',
+  authMiddleware,
+  requireApiOnboarding(),
+  async (req, res, next) => {
+    try {
+      const code = String(req.params.evidenceCode || '').trim();
+      const asset = await getForensicVisualAsset(code);
+      res.setHeader('Content-Type', asset.mimeType);
+      res.setHeader('Cache-Control', 'private, max-age=120');
+      res.setHeader('X-Evidence-SHA256', asset.sha256);
+      res.setHeader('X-Evidence-Dimensions', `${asset.width}x${asset.height}`);
+      res.send(asset.buffer);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+const bureauSaveSchema = z.object({
+  expectedVersion: z.number().int().min(1),
+  data: z.any(),
+}).strict();
+
+round3Router.put(
+  '/bureau/workspace/:section',
+  authMiddleware,
+  requireActiveTeam(),
+  validateBody(bureauSaveSchema),
+  async (req, res, next) => {
+    try {
+      const section = String(req.params.section || '') as SharedSectionKey;
+      const out = await saveRound3WorkspaceSection({
+        teamId: req.auth!.teamId!,
+        userId: req.auth!.userId,
+        section,
+        expectedVersion: req.body.expectedVersion,
+        data: req.body.data,
+        serverReceivedAt: new Date(),
+      });
+      res.json(out);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+const bureauSubmitSchema = z.object({
+  confirmSubmission: z.boolean(),
+}).strict();
+
+round3Router.post(
+  '/bureau/submit',
+  authMiddleware,
+  requireActiveTeam(),
+  validateBody(bureauSubmitSchema),
+  async (req, res, next) => {
+    try {
+      const idempotencyKey = (req.headers['idempotency-key'] as string | undefined) || undefined;
+      const out = await submitRound3BureauFinal({
+        teamId: req.auth!.teamId!,
+        userId: req.auth!.userId,
+        confirmSubmission: req.body.confirmSubmission,
+        idempotencyKey,
+        serverReceivedAt: new Date(),
+      });
+      res.status(out.replayed ? 200 : 201).json(out);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+const bureauAskSchema = z.object({
+  caseNumber: z.number().int().min(1).max(5),
+  question: z.string().min(2).max(1200),
+}).strict();
+
+round3Router.post(
+  '/bureau/assistant/ask',
+  authMiddleware,
+  requireActiveTeam(),
+  validateBody(bureauAskSchema),
+  async (req, res, next) => {
+    try {
+      const out = await askParticipantPrivateAssistant({
+        teamId: req.auth!.teamId!,
+        userId: req.auth!.userId,
+        caseNumber: req.body.caseNumber,
+        question: req.body.question,
+      });
+      res.status(201).json(out);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+round3Router.get('/judge/bureau/submissions', authMiddleware, requireRole(['JUDGE']), async (_req, res, next) => {
+  try {
+    const out = await getRound3BureauJudgeSubmissions();
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+round3Router.get('/judge/bureau/submissions/:submissionId', authMiddleware, requireRole(['JUDGE']), async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.submissionId);
+    if (!idCheck.success) return res.status(400).json({ error: 'INVALID_SUBMISSION_ID' });
+    const out = await getRound3BureauJudgeDetail(idCheck.data);
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const judgeBureauScoreSchema = z.object({
+  expectedJudgeVersion: z.number().int().min(1),
+  freeTextScores: z.record(z.string(), z.number().min(0).max(10)),
+  judgeComments: z.string().max(2500).default(''),
+  overrideReason: z.string().max(1000).optional(),
+}).strict();
+
+round3Router.post('/judge/bureau/submissions/:submissionId/score', authMiddleware, requireRole(['JUDGE']), validateBody(judgeBureauScoreSchema), async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.submissionId);
+    if (!idCheck.success) return res.status(400).json({ error: 'INVALID_SUBMISSION_ID' });
+    const saved = await saveRound3BureauJudgeScore({
+      submissionId: idCheck.data,
+      judgeUserId: req.auth!.userId,
+      expectedJudgeVersion: req.body.expectedJudgeVersion,
+      freeTextScores: req.body.freeTextScores,
+      judgeComments: req.body.judgeComments,
+      overrideReason: req.body.overrideReason,
+    });
+    res.json({ submission: saved });
   } catch (err) {
     next(err);
   }

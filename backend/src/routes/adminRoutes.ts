@@ -47,6 +47,12 @@ import {
   updateAiGatewayPolicy,
 } from '../services/ai/aiRouter';
 import { getRound3CinematicRevealPackage, scoreRound3Auto } from '../services/round3Service';
+import {
+  autoSubmitExpiredRound3Workspaces,
+  configureAcceleratedTestMode,
+  getRound3BureauCmsState,
+  updateRound3BureauCmsConfig,
+} from '../services/round3BureauService';
 import { applyDoomPlusOneTwist, forgeVillainForPitch, openPitchVoting } from '../services/round4Service';
 import { activateDoomDecree } from '../services/round5Service';
 
@@ -314,29 +320,74 @@ adminRouter.get('/rounds/:id/leaderboard', async (req, res, next) => {
   }
 });
 
+async function hasDesignatedSubmitterColumn(): Promise<boolean> {
+  const colRes = await pool.query(
+    `SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public'
+        AND table_name = 'teams'
+        AND column_name = 'designated_submitter_user_id'
+      LIMIT 1`
+  );
+  return (colRes.rowCount ?? 0) > 0;
+}
+
 // 3. Team Roster & Credentials
 adminRouter.get('/teams', async (_req, res, next) => {
   try {
+    const hasSubmitterCol = await hasDesignatedSubmitterColumn();
     const { rows } = await pool.query(
-      `SELECT t.*,
-              u.id AS user_id,
-              u.username,
-              u.display_name AS participant_name,
-              u.is_active AS user_active,
-              u.api_onboarding_completed,
-              u.api_key_status,
-              u.api_key_verified_at,
-              u.api_key_updated_at,
-              u.api_key_last_error,
-              u.api_key_replacement_count,
-              u.gemini_image_verified,
-              u.gemini_image_model,
-              u.gemini_image_error_code
-         FROM teams t
-         LEFT JOIN users u ON u.team_id = t.id
-        ORDER BY t.team_code ASC`
+      hasSubmitterCol
+        ? `SELECT DISTINCT ON (t.id)
+                  t.*,
+                  u.id AS user_id,
+                  u.username,
+                  u.display_name AS participant_name,
+                  u.is_active AS user_active,
+                  u.api_onboarding_completed,
+                  u.api_key_status,
+                  u.api_key_verified_at,
+                  u.api_key_updated_at,
+                  u.api_key_last_error,
+                  u.api_key_replacement_count,
+                  u.gemini_image_verified,
+                  u.gemini_image_model,
+                  u.gemini_image_error_code,
+                  COALESCE(
+                    (SELECT json_agg(json_build_object(
+                       'userId', mu.id,
+                       'username', mu.username,
+                       'displayName', mu.display_name,
+                       'isDesignatedSubmitter', (mu.id = t.designated_submitter_user_id),
+                       'apiOnboardingCompleted', mu.api_onboarding_completed
+                     ) ORDER BY mu.created_at ASC)
+                     FROM users mu WHERE mu.team_id = t.id AND mu.role_code = 'TEAM'),
+                    '[]'::json
+                  ) AS members
+             FROM teams t
+             LEFT JOIN users u ON u.team_id = t.id
+            ORDER BY t.id, (u.id = t.designated_submitter_user_id) DESC NULLS LAST, u.created_at ASC`
+        : `SELECT DISTINCT ON (t.id)
+                  t.*,
+                  u.id AS user_id,
+                  u.username,
+                  u.display_name AS participant_name,
+                  u.is_active AS user_active,
+                  u.api_onboarding_completed,
+                  u.api_key_status,
+                  u.api_key_verified_at,
+                  u.api_key_updated_at,
+                  u.api_key_last_error,
+                  u.api_key_replacement_count,
+                  u.gemini_image_verified,
+                  u.gemini_image_model,
+                  u.gemini_image_error_code,
+                  '[]'::json AS members
+             FROM teams t
+             LEFT JOIN users u ON u.team_id = t.id
+            ORDER BY t.id, u.created_at ASC`
     );
-    res.json({ teams: rows });
+    const sorted = rows.sort((a, b) => String(a.team_code).localeCompare(String(b.team_code)));
+    res.json({ teams: sorted });
   } catch (err) {
     next(err);
   }
@@ -368,20 +419,112 @@ adminRouter.post('/teams', validateBody(createTeamSchema), async (req, res, next
       [req.body.teamCode.trim(), req.body.teamName.trim(), req.body.activateImmediately ? 'ACTIVE' : 'REGISTERED', req.body.activateImmediately]
     );
     const team = teamRes.rows[0];
-    await pool.query(
+    const userIns = await pool.query(
       `INSERT INTO users (username, password_hash, role_code, team_id, display_name, created_by)
-       VALUES ($1, $2, 'TEAM', $3, $4, $5)`,
+       VALUES ($1, $2, 'TEAM', $3, $4, $5)
+       RETURNING id`,
       [req.body.username.trim(), pwHash, team.id, team.team_name, req.auth!.userId]
     );
+    const submitterId = userIns.rows[0].id;
+    const hasSubmitterCol = await hasDesignatedSubmitterColumn();
+    if (hasSubmitterCol) {
+      await pool.query(`UPDATE teams SET designated_submitter_user_id = $1 WHERE id = $2`, [submitterId, team.id]);
+    }
     await writeAuditLog({
       actorUserId: req.auth!.userId,
       actorRole: req.auth!.role,
       actionType: 'TEAM_CREATED',
       targetEntity: 'TEAM',
       targetId: team.id,
-      details: { teamCode: team.team_code },
+      details: { teamCode: team.team_code, designatedSubmitterUserId: submitterId },
     });
-    res.status(201).json({ team });
+    res.status(201).json({ team: hasSubmitterCol ? { ...team, designated_submitter_user_id: submitterId } : team });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const addTeamMemberSchema = z.object({
+  username: z.string().min(3).max(64),
+  displayName: z.string().min(2).max(100),
+  password: z.string().min(6).max(64),
+  makeDesignatedSubmitter: z.boolean().optional(),
+}).strict();
+
+adminRouter.post('/teams/:teamId/members', validateBody(addTeamMemberSchema), async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.teamId);
+    if (!idCheck.success) return res.status(400).json({ error: 'INVALID_TEAM_ID' });
+    const teamRow = (await pool.query(`SELECT * FROM teams WHERE id = $1`, [idCheck.data])).rows[0];
+    if (!teamRow) return res.status(404).json({ error: 'TEAM_NOT_FOUND' });
+
+    const pwHash = await hashPassword(req.body.password);
+    const ins = await pool.query(
+      `INSERT INTO users (username, password_hash, role_code, team_id, display_name, created_by)
+       VALUES ($1, $2, 'TEAM', $3, $4, $5)
+       RETURNING id, username, display_name, team_id, created_at`,
+      [req.body.username.trim(), pwHash, idCheck.data, req.body.displayName.trim(), req.auth!.userId]
+    );
+    const newMember = ins.rows[0];
+    if (req.body.makeDesignatedSubmitter || !teamRow.designated_submitter_user_id) {
+      await pool.query(`UPDATE teams SET designated_submitter_user_id = $1, updated_at = NOW() WHERE id = $2`, [
+        newMember.id,
+        idCheck.data,
+      ]);
+      await pool.query(
+        `INSERT INTO team_submitter_audits (team_id, previous_submitter_user_id, new_submitter_user_id, actor_user_id, reason)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [idCheck.data, teamRow.designated_submitter_user_id ?? null, newMember.id, req.auth!.userId, 'Assigned during teammate registration']
+      );
+    }
+    res.status(201).json({ member: newMember });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const reassignSubmitterSchema = z.object({
+  newSubmitterUserId: z.string().uuid(),
+  reason: z.string().min(5).max(300),
+}).strict();
+
+adminRouter.patch('/teams/:teamId/submitter', validateBody(reassignSubmitterSchema), async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.teamId);
+    if (!idCheck.success) return res.status(400).json({ error: 'INVALID_TEAM_ID' });
+    const teamRow = (await pool.query(`SELECT * FROM teams WHERE id = $1`, [idCheck.data])).rows[0];
+    if (!teamRow) return res.status(404).json({ error: 'TEAM_NOT_FOUND' });
+
+    const targetUser = (
+      await pool.query(`SELECT id, username, display_name FROM users WHERE id = $1 AND team_id = $2 AND role_code = 'TEAM'`, [
+        req.body.newSubmitterUserId,
+        idCheck.data,
+      ])
+    ).rows[0];
+    if (!targetUser) {
+      return res.status(404).json({ error: 'MEMBER_NOT_IN_TEAM', message: 'Selected user does not belong to this squad.' });
+    }
+
+    const prevId = teamRow.designated_submitter_user_id ?? null;
+    await pool.query(`UPDATE teams SET designated_submitter_user_id = $1, updated_at = NOW() WHERE id = $2`, [
+      targetUser.id,
+      idCheck.data,
+    ]);
+    await pool.query(
+      `INSERT INTO team_submitter_audits (team_id, previous_submitter_user_id, new_submitter_user_id, actor_user_id, reason)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [idCheck.data, prevId, targetUser.id, req.auth!.userId, req.body.reason.trim()]
+    );
+    await writeAuditLog({
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role,
+      actionType: 'TEAM_SUBMITTER_REASSIGNED',
+      targetEntity: 'TEAM',
+      targetId: idCheck.data,
+      reason: req.body.reason.trim(),
+      details: { previousSubmitterUserId: prevId, newSubmitterUserId: targetUser.id },
+    });
+    res.json({ ok: true, designatedSubmitterUserId: targetUser.id });
   } catch (err) {
     next(err);
   }
@@ -920,6 +1063,67 @@ adminRouter.get('/round2/cms/preview', async (_req, res, next) => {
 });
 
 // 7. Round 3 CMS, Auto-Score & Reveal
+adminRouter.get('/round3/bureau/cms', async (_req, res, next) => {
+  try {
+    const out = await getRound3BureauCmsState();
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r3BureauCmsUpdateSchema = z.object({
+  title: z.string().min(3).max(120),
+  tagline: z.string().min(3).max(200),
+  durationSeconds: z.number().int().min(30).max(7200),
+  aiEnabled: z.boolean(),
+  aiAssistanceLevel: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+  userRateLimitPerMin: z.number().int().min(1).max(60),
+  teamRateLimitPerMin: z.number().int().min(1).max(200),
+  published: z.boolean(),
+}).strict();
+
+adminRouter.put('/round3/bureau/cms', validateBody(r3BureauCmsUpdateSchema), async (req, res, next) => {
+  try {
+    const out = await updateRound3BureauCmsConfig({
+      ...req.body,
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role,
+    });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r3TestModeSchema = z.object({
+  enabled: z.boolean(),
+  acceleratedDurationSeconds: z.number().int().min(5).max(600),
+  resetExistingWorkspaces: z.boolean().optional(),
+}).strict();
+
+adminRouter.post('/round3/bureau/test-mode', validateBody(r3TestModeSchema), async (req, res, next) => {
+  try {
+    const out = await configureAcceleratedTestMode({
+      ...req.body,
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role,
+    });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round3/bureau/auto-close', async (_req, res, next) => {
+  try {
+    const count = await autoSubmitExpiredRound3Workspaces('DEADLINE_EXPIRED');
+    res.json({ ok: true, autoSubmittedCount: count });
+  } catch (err) {
+    next(err);
+  }
+});
+
 adminRouter.get('/round3/cms', async (_req, res, next) => {
   try {
     const dossiers = await pool.query(`SELECT * FROM r3_dossiers ORDER BY display_order ASC`);

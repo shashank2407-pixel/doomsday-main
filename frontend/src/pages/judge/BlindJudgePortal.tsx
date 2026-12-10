@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Round1JudgeConsole } from './Round1JudgeConsole';
 import { Round2JudgeConsole } from './Round2JudgeConsole';
+import { Round3JudgeConsole } from './Round3JudgeConsole';
 import {
   Activity,
   AlertTriangle,
@@ -759,123 +760,52 @@ export const BlindJudgePortal: React.FC<{
 
         {/* ROUND 3 */}
         {tab === 'r3' && (
-          <div className="space-y-4">
-            <div className="command-surface rounded-2xl border border-purple-400/45 p-5 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="font-display text-base font-bold uppercase text-purple-200">
-                  Round 3 Judge Marking Scheme (Blind Forensic Review)
-                </p>
-                <div className="flex flex-wrap gap-2 font-mono text-xs">
-                  <span className="rounded border border-slateborder bg-[#070A14] px-2.5 py-1 text-slate-200">
-                    Queue: <strong className="text-white">{r3Queue.length}</strong>
-                  </span>
-                  <span className="rounded border border-slateborder bg-[#070A14] px-2.5 py-1 text-slate-200">
-                    Judge Verified: <strong className="text-latveria">{r3ReviewedCount} / {r3Queue.length}</strong>
-                  </span>
-                </div>
-              </div>
-              <p className="text-xs text-slate-200">
-                <strong>Classification:</strong> Auto-graded (`AUTHENTIC` / `COMPROMISED`).{' '}
-                <strong>Anomaly Identification &amp; Contradiction Explanation:</strong> Graded directly by you so valid human wording receives full or partial credit regardless of exact phrasing.
-              </p>
-            </div>
+          <div className="space-y-5">
+            <Round3JudgeConsole
+              onNotice={(m) => {
+                setError('');
+                setMsg(m);
+              }}
+              onError={(e) => {
+                setMsg('');
+                setError(e);
+              }}
+            />
 
-            {r3Queue.length === 0 ? (
-              <div className="command-surface rounded-2xl border border-slateborder p-8 text-center space-y-2">
-                <Activity className="mx-auto h-9 w-9 text-purple-300" />
-                <h2 className="font-display text-xl font-bold uppercase text-white">
-                  No Locked Round 3 Forensic Reviews Yet
-                </h2>
-                <p className="text-sm text-slate-300">
-                  Once squads lock their Round 3 forensic submissions (or submissions close), anomaly &amp; explanation answers appear here automatically.
-                </p>
-              </div>
-            ) : (
-              r3Queue.map((item, idx) => (
-                <form
-                  key={item.answer_id}
-                  onSubmit={(e) => void saveR3Review(item, e)}
-                  className="command-surface rounded-2xl border border-slateborder p-5 space-y-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs text-purple-200">
-                    <span>
-                      #{idx + 1} • RECORD {item.display_code} • Status: {item.auto_match_status} • Squad Pick:{' '}
-                      <strong>{item.selected_classification}</strong> (Key: {item.correct_classification})
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <span>
-                        Auto Class: {item.classification_pts}/{item.max_classification_pts} | Max Anom: {item.max_anomaly_pts} | Max Exp:{' '}
-                        {item.max_explanation_pts}
-                      </span>
-                      {item.reviewed_by_judge_id && (
-                        <span className="inline-flex items-center gap-1 rounded bg-latveria/20 px-2 py-0.5 font-bold text-[#ECFDF5]">
-                          <CheckCircle2 className="h-3 w-3" /> VERIFIED
+            {r3Queue.length > 0 && (
+              <details className="command-surface rounded-2xl border border-slateborder p-4 space-y-3">
+                <summary className="cursor-pointer font-mono text-xs font-bold text-slate-200">
+                  Legacy Dossier Records Queue ({r3Queue.length} • Verified {r3ReviewedCount}/{r3Queue.length})
+                </summary>
+                <div className="pt-2 space-y-3">
+                  {r3Queue.map((item, idx) => (
+                    <form
+                      key={item.answer_id}
+                      onSubmit={(e) => void saveR3Review(item, e)}
+                      className="command-surface rounded-2xl border border-slateborder p-5 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs text-purple-200">
+                        <span>
+                          #{idx + 1} • RECORD {item.display_code} • Status: {item.auto_match_status} • Pick:{' '}
+                          <strong>{item.selected_classification}</strong> (Key: {item.correct_classification})
                         </span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="grid gap-3 md:grid-cols-3 text-xs">
-                    <div className="rounded-xl bg-black p-2 flex items-center justify-center border border-slateborder">
-                      <img src={`/api/v1/media/private/${item.competition_asset_id}`} alt={item.display_code} className="max-h-40 object-contain rounded" />
-                    </div>
-                    <div className="command-inset rounded-xl p-3">
-                      <p className="text-slate-300 font-semibold">Squad Anomaly Identification:</p>
-                      <p className="mt-1 text-sm text-[#EEF2F7]">{item.anomaly_description || '(blank)'}</p>
-                      <p className="mt-2 text-slate-300 font-semibold">Squad Contradiction Explanation:</p>
-                      <p className="mt-1 text-sm text-[#EEF2F7]">{item.contradiction_explanation || '(blank)'}</p>
-                    </div>
-                    <div className="command-inset rounded-xl p-3">
-                      <p className="text-slate-300 font-semibold">Canonical Answer Key:</p>
-                      <p className="mt-1 text-sm text-emerald-300">{item.canonical_description || '(none)'}</p>
-                      <p className="mt-2 text-slate-300 font-semibold">Explanation Rubric:</p>
-                      <p className="mt-1 text-sm text-slate-100">
-                        {item.explanation_rubric || 'Award full marks for accurate reasoning, half for partial.'}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="grid gap-3 sm:grid-cols-3 text-xs">
-                    <label className="text-slate-200">
-                      Anomaly Pts (0–{item.max_anomaly_pts})
-                      <input
-                        name="anomalyPts"
-                        type="number"
-                        step="0.5"
-                        min="0"
-                        max={item.max_anomaly_pts}
-                        defaultValue={item.anomaly_pts}
-                        className="command-inset mt-1 w-full rounded-lg p-2 text-sm text-white"
-                      />
-                    </label>
-                    <label className="text-slate-200">
-                      Explanation Pts (0–{item.max_explanation_pts})
-                      <input
-                        name="explanationPts"
-                        type="number"
-                        step="0.5"
-                        min="0"
-                        max={item.max_explanation_pts}
-                        defaultValue={item.explanation_pts}
-                        className="command-inset mt-1 w-full rounded-lg p-2 text-sm text-white"
-                      />
-                    </label>
-                    <label className="text-slate-200">
-                      Judge Note (optional)
-                      <input
-                        name="comment"
-                        defaultValue={item.judge_comment ?? ''}
-                        placeholder="e.g. Valid phrasing / Partial credit"
-                        className="command-inset mt-1 w-full rounded-lg p-2 text-sm text-white"
-                      />
-                    </label>
-                  </div>
-                  <button
-                    type="submit"
-                    className="rounded-lg bg-purple-500 px-4 py-2 font-mono text-xs font-bold text-white hover:bg-purple-400"
-                  >
-                    Verify &amp; Save Score
-                  </button>
-                </form>
-              ))
+                        <span>
+                          Auto: {item.classification_pts}/{item.max_classification_pts} | Max Anom: {item.max_anomaly_pts} | Max Exp:{' '}
+                          {item.max_explanation_pts}
+                        </span>
+                      </div>
+                      <div className="grid gap-3 sm:grid-cols-3 text-xs">
+                        <input name="anomalyPts" type="number" step="0.5" min="0" max={item.max_anomaly_pts} defaultValue={item.anomaly_pts} className="command-inset rounded-lg p-2 text-white" />
+                        <input name="explanationPts" type="number" step="0.5" min="0" max={item.max_explanation_pts} defaultValue={item.explanation_pts} className="command-inset rounded-lg p-2 text-white" />
+                        <input name="comment" defaultValue={item.judge_comment ?? ''} placeholder="Judge Note" className="command-inset rounded-lg p-2 text-white" />
+                      </div>
+                      <button type="submit" className="rounded-lg bg-purple-500 px-4 py-2 font-mono text-xs font-bold text-white hover:bg-purple-400">
+                        Verify &amp; Save Score
+                      </button>
+                    </form>
+                  ))}
+                </div>
+              </details>
             )}
 
             {renderStandingsCard(3, 'Official Round 3 Standings (Published)')}

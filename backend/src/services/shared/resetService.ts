@@ -75,6 +75,15 @@ export async function deleteTeamAccount(teamId: string, actorUserId: string, act
     await client.query(`DELETE FROM r2_chat_messages WHERE session_id IN (SELECT id FROM r2_chat_sessions WHERE team_id = $1)`, [teamId]);
     await client.query(`DELETE FROM r2_chat_sessions WHERE team_id = $1`, [teamId]);
 
+    // Clear designated submitter & audit references cleanly before deleting users
+    await execIfTable(client, 'team_submitter_audits', `DELETE FROM team_submitter_audits WHERE team_id = $1`, [teamId]);
+    await execIfColumn(client, 'teams', 'designated_submitter_user_id', `UPDATE teams SET designated_submitter_user_id = NULL WHERE id = $1`, [teamId]);
+    await execIfTable(client, 'r3_bureau_judge_audits', `DELETE FROM r3_bureau_judge_audits WHERE submission_id IN (SELECT id FROM r3_bureau_submissions WHERE team_id = $1)`, [teamId]);
+    await execIfTable(client, 'r3_bureau_ai_grading_jobs', `DELETE FROM r3_bureau_ai_grading_jobs WHERE submission_id IN (SELECT id FROM r3_bureau_submissions WHERE team_id = $1)`, [teamId]);
+    await execIfTable(client, 'r3_bureau_ai_conversations', `DELETE FROM r3_bureau_ai_conversations WHERE team_id = $1`, [teamId]);
+    await execIfTable(client, 'r3_bureau_submissions', `DELETE FROM r3_bureau_submissions WHERE team_id = $1`, [teamId]);
+    await execIfTable(client, 'r3_bureau_team_workspaces', `DELETE FROM r3_bureau_team_workspaces WHERE team_id = $1`, [teamId]);
+
     // Round 3, 4, 5 complete cleanup
     await client.query(`DELETE FROM r3_answers WHERE submission_id IN (SELECT id FROM r3_submissions WHERE team_id = $1)`, [teamId]);
     await client.query(`DELETE FROM r3_submissions WHERE team_id = $1`, [teamId]);
@@ -158,7 +167,9 @@ export async function deleteStaffAccount(targetUserId: string, actorUserId: stri
     }
 
     await client.query(`SET LOCAL app.allow_admin_purge = 'on'`);
-    await execIfColumn(client, 'r1_bonus_point_awards', 'judge_user_id', `DELETE FROM r1_bonus_point_awards WHERE judge_user_id = $1`, [targetUserId]);
+    await execIfTable(client, 'r3_bureau_judge_audits', `DELETE FROM r3_bureau_judge_audits WHERE actor_user_id = $1`, [targetUserId]);
+    await execIfTable(client, 'team_submitter_audits', `DELETE FROM team_submitter_audits WHERE actor_user_id = $1`, [targetUserId]);
+    await execIfTable(client, 'r1_bonus_point_awards', `DELETE FROM r1_bonus_point_awards WHERE judge_user_id = $1`, [targetUserId]);
     await client.query(`DELETE FROM r1_judge_scores WHERE judge_user_id = $1`, [targetUserId]);
     await execIfTable(client, 'r2_judge_score_audits', `DELETE FROM r2_judge_score_audits WHERE actor_user_id = $1`, [targetUserId]);
     await execIfTable(client, 'r2_judge_evaluations', `DELETE FROM r2_judge_evaluations WHERE judge_user_id = $1`, [targetUserId]);
@@ -230,6 +241,14 @@ export async function resetEventData(input: ResetEventInput) {
     await client.query(`DELETE FROM r2_chat_messages`);
     await client.query(`DELETE FROM r2_chat_sessions`);
     await client.query(`DELETE FROM r2_heats`);
+
+    await client.query(`DO $$ BEGIN DELETE FROM r3_bureau_judge_audits; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN DELETE FROM r3_bureau_ai_grading_jobs; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN DELETE FROM r3_bureau_ai_conversations; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN DELETE FROM r3_bureau_submissions; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN DELETE FROM r3_bureau_team_workspaces; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN DELETE FROM team_submitter_audits; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN UPDATE teams SET designated_submitter_user_id = NULL; EXCEPTION WHEN undefined_column THEN NULL; END $$`);
 
     await client.query(`DELETE FROM r3_answers`);
     await client.query(`DELETE FROM r3_submissions`);
