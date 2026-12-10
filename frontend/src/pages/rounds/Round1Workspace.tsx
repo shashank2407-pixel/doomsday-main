@@ -428,10 +428,12 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
 
   const { session, config, generations, selectedGeneration, finalSubmission } = workspace;
   const isLocked = session.workflowStatus === 'LOCKED' || Boolean(finalSubmission);
+  const needsCloudflareSetup = config.imageProvider === 'cloudflare' && config.cloudflareConfigured === false;
   const canGenerate =
     workspace.round.status === 'ACTIVE' &&
     !isLocked &&
     !config.submissionLocked &&
+    !needsCloudflareSetup &&
     config.maxGenerations !== null &&
     (session.remainingGenerations ?? 0) > 0;
 

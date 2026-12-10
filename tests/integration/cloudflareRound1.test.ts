@@ -229,6 +229,8 @@ describe('Round 1 Cloudflare Workers AI Integration & Vault Security', () => {
       .send({ promptText: 'Obsidian fortress illuminated by golden quantum spires' });
     expect(missingCfGen.status).toBe(503);
     expect(missingCfGen.body.error).toBe('CLOUDFLARE_NOT_CONFIGURED');
+    expect(missingCfGen.body.message).toContain('Cloudflare Workers AI');
+    expect(missingCfGen.body.message).not.toBe('An internal server error occurred.');
 
     // 5. Bad Cloudflare token is rejected live BEFORE saving
     const badCfSave = await admin.agent

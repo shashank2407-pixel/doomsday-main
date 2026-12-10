@@ -35,7 +35,11 @@ export function errorMiddleware(err: AppError, req: Request, res: Response, _nex
 
   if (statusCode >= 500) {
     console.error(`[ERROR][${req.requestId ?? 'no-id'}] ${req.method} ${req.originalUrl}:`, err);
-    message = 'An internal server error occurred.';
+    // Preserve deliberate sanitized operational 502/503 messages (e.g., CLOUDFLARE_NOT_CONFIGURED, upstream errors),
+    // while masking unexpected 500 internal crashes so stack/SQL details never leak.
+    if (statusCode === 500 || !err.code) {
+      message = 'An internal server error occurred.';
+    }
   }
 
   const retryAfter = (err.details as any)?.retryAfterSeconds;
