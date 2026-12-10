@@ -1,14 +1,18 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Award,
   CheckCircle2,
+  Cloud,
   Crown,
+  Eye,
+  EyeOff,
   Lock,
   Save,
   Settings,
   ShieldAlert,
   Sparkles,
+  Trash2,
   Unlock,
 } from 'lucide-react';
 import { apiRequest, ApiError } from '../../api/httpClient';
@@ -43,6 +47,12 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
   const [maxGenerations, setMaxGenerations] = useState<string>(
     typeof cfg.max_generations === 'number' ? String(cfg.max_generations) : ''
   );
+  const [imageProvider, setImageProvider] = useState<'cloudflare' | 'gemini' | 'auto'>(
+    cfg.image_provider === 'gemini' || cfg.image_provider === 'auto' ? cfg.image_provider : 'cloudflare'
+  );
+  const [cloudflareImageModel, setCloudflareImageModel] = useState<string>(
+    cfg.cloudflare_image_model || '@cf/black-forest-labs/flux-1-schnell'
+  );
   const [requiredTextModel, setRequiredTextModel] = useState<string>(
     cfg.required_text_model || 'gemini-2.5-flash-lite'
   );
@@ -62,6 +72,32 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
   const [maxPromptChars, setMaxPromptChars] = useState<number>(Number(cfg.max_prompt_chars ?? 8000));
   const [challengeBrief, setChallengeBrief] = useState<string>(cfg.challenge_brief || '');
 
+  // Cloudflare Organizer Vault state
+  const [cfStatus, setCfStatus] = useState<{
+    configured: boolean;
+    source: 'VAULT' | 'ENV' | 'NONE';
+    accountIdMasked: string | null;
+    verifiedModel: string | null;
+    verifiedAt: string | null;
+  } | null>(null);
+  const [cfAccountId, setCfAccountId] = useState('');
+  const [cfApiToken, setCfApiToken] = useState('');
+  const [showCfToken, setShowCfToken] = useState(false);
+  const [savingCf, setSavingCf] = useState(false);
+
+  const loadCfStatus = useCallback(async () => {
+    try {
+      const data = await apiRequest<any>('/admin/round1/cloudflare-status');
+      setCfStatus(data);
+    } catch {
+      // ignore cleanly
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCfStatus();
+  }, [loadCfStatus]);
+
   // Super Admin scoring policy controls
   const [bonusPointsEnabled, setBonusPointsEnabled] = useState<boolean>(cfg.bonus_points_enabled ?? false);
   const [maxBonusPoints, setMaxBonusPoints] = useState<number>(Number(cfg.max_bonus_points ?? 10));
@@ -77,6 +113,8 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
   useEffect(() => {
     const c = round1?.config_json ?? {};
     setMaxGenerations(typeof c.max_generations === 'number' ? String(c.max_generations) : '');
+    setImageProvider(c.image_provider === 'gemini' || c.image_provider === 'auto' ? c.image_provider : 'cloudflare');
+    setCloudflareImageModel(c.cloudflare_image_model || '@cf/black-forest-labs/flux-1-schnell');
     setRequiredTextModel(c.required_text_model || 'gemini-2.5-flash-lite');
     setTextModelMode(c.text_model_mode === 'STRICT' ? 'STRICT' : 'COMPATIBLE');
     setRequiredImageModel(c.required_image_model || 'gemini-2.5-flash-image');
@@ -112,6 +150,8 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
     try {
       const payload: Record<string, any> = {
         maxGenerations: parsedMax,
+        imageProvider,
+        cloudflareImageModel: cloudflareImageModel.trim() || '@cf/black-forest-labs/flux-1-schnell',
         requiredTextModel: requiredTextModel.trim() || 'gemini-2.5-flash-lite',
         textModelMode,
         requiredImageModel: requiredImageModel.trim() || 'gemini-2.5-flash-image',
@@ -138,6 +178,48 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
       onNotice(err instanceof ApiError ? `Save failed: ${err.message}` : 'Failed to save Round 1 settings.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveCloudflare = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cfAccountId.trim() || !cfApiToken.trim()) {
+      onNotice('Error: Enter both your Cloudflare Account ID and Workers AI API Token.');
+      return;
+    }
+    setSavingCf(true);
+    try {
+      const res = await apiRequest<any>('/admin/round1/cloudflare-credentials', {
+        method: 'POST',
+        body: JSON.stringify({
+          accountId: cfAccountId.trim(),
+          apiToken: cfApiToken.trim(),
+          model: cloudflareImageModel,
+        }),
+      });
+      setCfStatus(res);
+      setCfAccountId('');
+      setCfApiToken('');
+      setShowCfToken(false);
+      await onUpdated();
+      onNotice(`Cloudflare Workers AI verified (${res.verifiedModel}) and encrypted in vault cleanly! Round 1 image generation is ready.`);
+    } catch (err) {
+      onNotice(err instanceof ApiError ? `Cloudflare setup failed: ${err.message}` : 'Unable to verify Cloudflare credentials.');
+    } finally {
+      setSavingCf(false);
+    }
+  };
+
+  const handleClearCloudflare = async () => {
+    setSavingCf(true);
+    try {
+      const res = await apiRequest<any>('/admin/round1/cloudflare-credentials', { method: 'DELETE' });
+      setCfStatus(res);
+      onNotice('Cleared Cloudflare vault override. Falling back to Railway environment variables if configured.');
+    } catch (err) {
+      onNotice(err instanceof ApiError ? err.message : 'Unable to clear Cloudflare credentials.');
+    } finally {
+      setSavingCf(false);
     }
   };
 
@@ -245,28 +327,54 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
 
           <div>
             <label htmlFor="cms-r1-model" className="block font-mono text-[11px] font-bold text-slate-200 mb-1">
-              Round 1 Image Gemini Model
+              Round 1 Image Generation Engine
             </label>
             <select
-              id="cms-r1-model"
-              value={requiredImageModel}
-              onChange={(e) => setRequiredImageModel(e.target.value)}
-              className="command-inset w-full rounded-lg px-2.5 py-2 font-mono text-xs text-arcblue mb-1.5"
+              id="cms-r1-provider"
+              value={imageProvider}
+              onChange={(e) => setImageProvider(e.target.value as 'cloudflare' | 'gemini' | 'auto')}
+              className="command-inset w-full rounded-lg px-2.5 py-2 font-mono text-xs text-latveria mb-1.5"
             >
-              <option value="gemini-2.5-flash-image">gemini-2.5-flash-image (Nano Banana)</option>
-              <option value="gemini-3.1-flash-lite-image">gemini-3.1-flash-lite-image (Nano Banana 2 Lite)</option>
-              <option value="gemini-nano-banana-2.1">gemini-nano-banana-2.1 (Nano Banana 2.1)</option>
-              <option value="gemini-3.1-flash-image">gemini-3.1-flash-image (Nano Banana 2)</option>
+              <option value="cloudflare">Cloudflare Workers AI (Free 10k Neurons/day • Recommended)</option>
+              <option value="gemini">Google Gemini Nano Banana (Participant Paid Key)</option>
+              <option value="auto">Auto: Participant Gemini Key -&gt; Cloudflare Fallback</option>
             </select>
-            <select
-              aria-label="Image model policy mode"
-              value={imageModelMode}
-              onChange={(e) => setImageModelMode(e.target.value as 'COMPATIBLE' | 'STRICT')}
-              className="command-inset w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px] text-slate-200"
-            >
-              <option value="COMPATIBLE">Compatible: Allow 2.5 + 3.1/2.1 Nano Banana (Recommended)</option>
-              <option value="STRICT">Strict: Selected Image Model Only</option>
-            </select>
+            {imageProvider !== 'gemini' ? (
+              <select
+                id="cms-r1-model"
+                value={cloudflareImageModel}
+                onChange={(e) => setCloudflareImageModel(e.target.value)}
+                className="command-inset w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px] text-arcblue"
+              >
+                <option value="@cf/black-forest-labs/flux-1-schnell">@cf/black-forest-labs/flux-1-schnell (Fast Free Tier)</option>
+                <option value="@cf/bytedance/stable-diffusion-xl-lightning">@cf/bytedance/stable-diffusion-xl-lightning (4-Step 1024px)</option>
+                <option value="@cf/leonardo/lucid-origin">@cf/leonardo/lucid-origin (Artistic Composition)</option>
+                <option value="@cf/stabilityai/stable-diffusion-xl-base-1.0">@cf/stabilityai/stable-diffusion-xl-base-1.0 (SDXL Base)</option>
+              </select>
+            ) : (
+              <>
+                <select
+                  id="cms-r1-model"
+                  value={requiredImageModel}
+                  onChange={(e) => setRequiredImageModel(e.target.value)}
+                  className="command-inset w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px] text-arcblue mb-1"
+                >
+                  <option value="gemini-2.5-flash-image">gemini-2.5-flash-image (Nano Banana)</option>
+                  <option value="gemini-3.1-flash-lite-image">gemini-3.1-flash-lite-image (Nano Banana 2 Lite)</option>
+                  <option value="gemini-nano-banana-2.1">gemini-nano-banana-2.1 (Nano Banana 2.1)</option>
+                  <option value="gemini-3.1-flash-image">gemini-3.1-flash-image (Nano Banana 2)</option>
+                </select>
+                <select
+                  aria-label="Image model policy mode"
+                  value={imageModelMode}
+                  onChange={(e) => setImageModelMode(e.target.value as 'COMPATIBLE' | 'STRICT')}
+                  className="command-inset w-full rounded-lg px-2.5 py-1 font-mono text-[11px] text-slate-200"
+                >
+                  <option value="COMPATIBLE">Compatible: Allow 2.5 + 3.1/2.1 Nano Banana</option>
+                  <option value="STRICT">Strict: Selected Image Model Only</option>
+                </select>
+              </>
+            )}
           </div>
 
           <div>
@@ -397,6 +505,103 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
             <Save className="h-4 w-4" />
             {saving ? 'Saving Round 1 Config...' : 'Save Round 1 Configuration'}
           </button>
+        </div>
+      </form>
+
+      {/* Cloudflare Workers AI Organizer Credential Vault */}
+      <form onSubmit={(e) => void handleSaveCloudflare(e)} className="command-surface rounded-2xl border border-arcblue/40 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slateborder pb-3">
+          <div>
+            <p className="font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-arcblue">
+              CLOUDFLARE WORKERS AI IMAGE VAULT • AES-256-GCM ENCRYPTED
+            </p>
+            <h4 className="font-display text-base font-extrabold uppercase text-white flex items-center gap-2">
+              <Cloud className="h-4 w-4 text-arcblue" /> Connect Cloudflare Image Generation (Free 10,000 Neurons/day)
+            </h4>
+          </div>
+          {cfStatus?.configured ? (
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-latveria/60 bg-latveria/15 px-3 py-1 font-mono text-xs font-bold text-[#ECFDF5]">
+              <CheckCircle2 className="h-3.5 w-3.5" /> CONNECTED ({cfStatus.source} • {cfStatus.accountIdMasked})
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400 bg-amber-500/20 px-3 py-1 font-mono text-xs font-bold text-amber-200">
+              <AlertTriangle className="h-3.5 w-3.5" /> SETUP NEEDED TO GENERATE ROUND 1 IMAGES
+            </span>
+          )}
+        </div>
+
+        <p className="text-xs text-slate-300 leading-relaxed">
+          Using Cloudflare Workers AI lets all student squads generate Round 1 images seamlessly without attaching a credit card or Google Cloud Billing to their free Gemini AI Studio keys.
+          In Cloudflare Dashboard (<strong>dash.cloudflare.com -&gt; AI -&gt; Workers AI -&gt; Use REST API</strong>), copy your <strong>Account ID</strong> and create a <strong>Workers AI API Token</strong>.
+        </p>
+
+        <div className="grid gap-3 sm:grid-cols-2 text-xs">
+          <div>
+            <label htmlFor="cf-account-id" className="block font-mono text-[11px] font-bold text-slate-200 mb-1">
+              Cloudflare Account ID
+            </label>
+            <input
+              id="cf-account-id"
+              type="text"
+              autoComplete="off"
+              value={cfAccountId}
+              onChange={(e) => setCfAccountId(e.target.value)}
+              placeholder="e.g. a1b2c3d4e5f60718293a4b5c6d7e8f90"
+              className="command-inset w-full rounded-lg px-3 py-2 font-mono text-xs text-white"
+            />
+          </div>
+          <div>
+            <label htmlFor="cf-api-token" className="block font-mono text-[11px] font-bold text-slate-200 mb-1">
+              Workers AI API Token
+            </label>
+            <div className="relative">
+              <input
+                id="cf-api-token"
+                type={showCfToken ? 'text' : 'password'}
+                autoComplete="off"
+                value={cfApiToken}
+                onChange={(e) => setCfApiToken(e.target.value)}
+                placeholder="Paste Cloudflare Workers AI Bearer token"
+                className="command-inset w-full rounded-lg py-2 pl-3 pr-9 font-mono text-xs text-white"
+              />
+              <button
+                type="button"
+                onClick={() => setShowCfToken((v) => !v)}
+                aria-label={showCfToken ? 'Hide token' : 'Show token'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+              >
+                {showCfToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-[11px] font-mono text-slate-400">
+            {cfStatus?.verifiedModel
+              ? `Last verified probe: ${cfStatus.verifiedModel}${cfStatus.verifiedAt ? ` • ${new Date(cfStatus.verifiedAt).toLocaleString()}` : ''}`
+              : 'Token is encrypted before storage and never returned to browsers, judges, or participants.'}
+          </div>
+          <div className="flex items-center gap-2">
+            {cfStatus?.source === 'VAULT' && (
+              <button
+                type="button"
+                disabled={savingCf}
+                onClick={() => void handleClearCloudflare()}
+                className="inline-flex items-center gap-1 rounded-lg border border-crimson/50 bg-crimson/15 px-3 py-2 font-mono text-xs font-bold text-red-200 hover:bg-crimson hover:text-white disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> Remove Vault Key
+              </button>
+            )}
+            <button
+              type="submit"
+              disabled={savingCf || !cfAccountId.trim() || !cfApiToken.trim()}
+              className="inline-flex items-center gap-2 rounded-xl bg-arcblue px-4 py-2 font-display text-xs font-extrabold uppercase tracking-wider text-[#04060B] hover:bg-sky-300 disabled:opacity-50"
+            >
+              <Cloud className="h-4 w-4" />
+              {savingCf ? 'Probing & Encrypting...' : 'Verify & Save Cloudflare Credentials'}
+            </button>
+          </div>
         </div>
       </form>
 

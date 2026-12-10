@@ -8,6 +8,11 @@ import { validateBody } from '../middleware/validateMiddleware';
 import { hashPassword } from '../services/shared/authService';
 import { writeAuditLog } from '../services/shared/auditService';
 import { deleteTeamAccount } from '../services/shared/resetService';
+import {
+  clearCloudflareCredentials,
+  getCloudflarePublicStatus,
+  saveAndVerifyCloudflareCredentials,
+} from '../services/shared/cloudflareImageService';
 import { listParticipantOnboardingStatuses } from '../services/shared/geminiOnboardingService';
 import { clearMediaCache } from './mediaRoutes';
 import { finalizeRoundKnockout } from '../services/shared/knockoutService';
@@ -159,6 +164,8 @@ const roundConfigSchema = z.object({
   referenceAssetId: z.string().uuid().optional(),
   // Round 1 CMS Controls (Part 8)
   maxGenerations: z.number().int().min(1).max(50).nullable().optional(),
+  imageProvider: z.enum(['cloudflare', 'gemini', 'auto']).optional(),
+  cloudflareImageModel: z.string().min(3).max(120).optional(),
   requiredTextModel: z.string().min(3).max(96).optional(),
   textModelMode: z.enum(['COMPATIBLE', 'STRICT']).optional(),
   requiredImageModel: z.string().min(3).max(96).optional(),
@@ -215,6 +222,8 @@ adminRouter.patch('/rounds/:id/config', validateBody(roundConfigSchema), async (
 
     const configPatch: Record<string, any> = {};
     if (body.maxGenerations !== undefined) configPatch.max_generations = body.maxGenerations;
+    if (body.imageProvider !== undefined) configPatch.image_provider = body.imageProvider;
+    if (body.cloudflareImageModel !== undefined) configPatch.cloudflare_image_model = body.cloudflareImageModel;
     if (body.requiredTextModel !== undefined) configPatch.required_text_model = body.requiredTextModel;
     if (body.textModelMode !== undefined) configPatch.text_model_mode = body.textModelMode;
     if (body.requiredImageModel !== undefined) configPatch.required_image_model = body.requiredImageModel;
@@ -543,6 +552,56 @@ adminRouter.delete('/round1/reference', async (_req, res, next) => {
     const snapshot = await getPublicEventSnapshot();
     sseHub.broadcastPublicState(snapshot);
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.get('/round1/cloudflare-status', async (_req, res, next) => {
+  try {
+    const status = await getCloudflarePublicStatus();
+    res.json(status);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const cloudflareCredsSchema = z.object({
+  accountId: z.string().min(16).max(64),
+  apiToken: z.string().min(16).max(256),
+  model: z.string().min(3).max(120).optional(),
+}).strict();
+
+adminRouter.post('/round1/cloudflare-credentials', validateBody(cloudflareCredsSchema), async (req, res, next) => {
+  try {
+    const status = await saveAndVerifyCloudflareCredentials({
+      accountId: req.body.accountId,
+      apiToken: req.body.apiToken,
+      model: req.body.model,
+      adminUserId: req.auth!.userId,
+      adminRole: req.auth!.role,
+      ipAddress: req.ip,
+    });
+    invalidateSnapshotCache();
+    const snapshot = await getPublicEventSnapshot();
+    sseHub.broadcastPublicState(snapshot);
+    res.json(status);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.delete('/round1/cloudflare-credentials', async (req, res, next) => {
+  try {
+    const status = await clearCloudflareCredentials({
+      adminUserId: req.auth!.userId,
+      adminRole: req.auth!.role,
+      ipAddress: req.ip,
+    });
+    invalidateSnapshotCache();
+    const snapshot = await getPublicEventSnapshot();
+    sseHub.broadcastPublicState(snapshot);
+    res.json(status);
   } catch (err) {
     next(err);
   }

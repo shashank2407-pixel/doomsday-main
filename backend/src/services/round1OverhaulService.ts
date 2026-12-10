@@ -4,10 +4,16 @@ import { DbQueryable, pool, withTransaction } from '../db/pool';
 import { clearSessionCache } from '../middleware/authMiddleware';
 import { writeAuditLog } from './shared/auditService';
 import {
+  DEFAULT_CLOUDFLARE_IMAGE_MODEL,
+  generateImageWithCloudflareWorkersAi,
+  resolveCloudflareCredentials,
+} from './shared/cloudflareImageService';
+import {
   DEFAULT_COMPATIBLE_IMAGE_MODELS,
   DEFAULT_COMPATIBLE_TEXT_MODELS,
   getDecryptedParticipantGeminiContext,
   ModelPolicyMode,
+  Round1ImageProviderMode,
 } from './shared/geminiOnboardingService';
 import { notifyLeaderboardUpdate } from './shared/scoringService';
 import { sseHub } from './shared/sseHubService';
@@ -38,6 +44,8 @@ export const DEFAULT_R1_RUBRIC_DIMENSIONS: RubricDimensionConfig[] = [
 
 export interface ParsedRound1Config {
   maxGenerations: number | null; // Strictly null unless Admin configured in CMS
+  imageProvider: Round1ImageProviderMode;
+  cloudflareImageModel: string;
   requiredTextModel: string;
   textModelMode: ModelPolicyMode;
   allowedTextModels: string[];
@@ -60,6 +68,18 @@ export function parseRound1Config(rawConfig: any): ParsedRound1Config {
   const rawMaxGen = cfg.max_generations ?? cfg.maxGenerations;
   const maxGenerations =
     typeof rawMaxGen === 'number' && Number.isInteger(rawMaxGen) && rawMaxGen > 0 ? rawMaxGen : null;
+
+  const rawProvider = String(cfg.image_provider ?? cfg.imageProvider ?? '').trim().toLowerCase();
+  const imageProvider: Round1ImageProviderMode =
+    rawProvider === 'cloudflare' || rawProvider === 'gemini' || rawProvider === 'auto'
+      ? (rawProvider as Round1ImageProviderMode)
+      : env.IMAGE_AI_PROVIDER === 'cloudflare'
+      ? 'cloudflare'
+      : 'gemini';
+
+  const rawCfModel = cfg.cloudflare_image_model ?? cfg.cloudflareImageModel;
+  const cloudflareImageModel =
+    typeof rawCfModel === 'string' && rawCfModel.trim().length > 0 ? rawCfModel.trim() : DEFAULT_CLOUDFLARE_IMAGE_MODEL;
 
   const rawTextModel = cfg.required_text_model ?? cfg.requiredTextModel;
   const requiredTextModel =
@@ -124,6 +144,8 @@ export function parseRound1Config(rawConfig: any): ParsedRound1Config {
 
   return {
     maxGenerations,
+    imageProvider,
+    cloudflareImageModel,
     requiredTextModel,
     textModelMode,
     allowedTextModels,
@@ -199,7 +221,7 @@ export async function getRound1Workspace(params: {
     getOrCreateSession(client, params.teamId, params.userId, cfg.maxGenerations)
   );
 
-  const [genCountRes, genRowsRes, subRes, chatRes, userModelRes] = await Promise.all([
+  const [genCountRes, genRowsRes, subRes, chatRes, userModelRes, cfCreds] = await Promise.all([
     pool.query<{ total: number }>(
       `SELECT COUNT(*)::int AS total FROM r1_generations WHERE session_id = $1 AND status <> 'RESERVED'`,
       [session.id]
@@ -231,12 +253,19 @@ export async function getRound1Workspace(params: {
         LIMIT 80`,
       [session.id]
     ),
-    pool.query<{ gemini_image_model: string | null }>(
-      `SELECT gemini_image_model FROM users WHERE id = $1`,
+    pool.query<{ gemini_image_model: string | null; gemini_image_verified: boolean }>(
+      `SELECT gemini_image_model, gemini_image_verified FROM users WHERE id = $1`,
       [params.userId]
     ),
+    resolveCloudflareCredentials(),
   ]);
   const userVerifiedImageModel = userModelRes.rows[0]?.gemini_image_model ?? null;
+  const userHasVerifiedGeminiImg = Boolean(userModelRes.rows[0]?.gemini_image_verified) && Boolean(userVerifiedImageModel);
+  const cloudflareConfigured = Boolean(cfCreds);
+  const activeEngineLabel =
+    cfg.imageProvider === 'cloudflare' || (cfg.imageProvider === 'auto' && !userHasVerifiedGeminiImg && cloudflareConfigured)
+      ? cfg.cloudflareImageModel
+      : userVerifiedImageModel || cfg.requiredImageModel;
 
   let selectedGeneration = null;
   if (session.selected_generation_id) {
@@ -270,7 +299,10 @@ export async function getRound1Workspace(params: {
     },
     config: {
       maxGenerations: totalAllowance,
-      requiredImageModel: userVerifiedImageModel || cfg.requiredImageModel,
+      imageProvider: cfg.imageProvider,
+      cloudflareImageModel: cfg.cloudflareImageModel,
+      cloudflareConfigured,
+      requiredImageModel: activeEngineLabel,
       configuredImageModel: cfg.requiredImageModel,
       imageModelMode: cfg.imageModelMode,
       aiAssistantEnabled: cfg.aiAssistantEnabled,
@@ -329,16 +361,19 @@ export async function generateRound1ImageForTeam(params: {
   }
 
   // Verify user's encrypted API key & image capability
-  const userCheck = await pool.query<{
-    gemini_image_verified: boolean;
-    gemini_image_model: string | null;
-    gemini_image_error_code: string | null;
-  }>(
-    `SELECT gemini_image_verified, gemini_image_model, gemini_image_error_code
-       FROM users
-      WHERE id = $1`,
-    [params.userId]
-  );
+  const [userCheck, preCheckedCloudflare] = await Promise.all([
+    pool.query<{
+      gemini_image_verified: boolean;
+      gemini_image_model: string | null;
+      gemini_image_error_code: string | null;
+    }>(
+      `SELECT gemini_image_verified, gemini_image_model, gemini_image_error_code
+         FROM users
+        WHERE id = $1`,
+      [params.userId]
+    ),
+    resolveCloudflareCredentials(),
+  ]);
 
   // Phase 1: Atomic DB Reservation (zero HTTP calls inside transaction!)
   const reservation = await withTransaction(async (client) => {
@@ -354,14 +389,32 @@ export async function generateRound1ImageForTeam(params: {
 
     const uRow = userCheck.rows[0];
     const verifiedImgModel = uRow?.gemini_image_model ?? null;
-    const isModelPermitted =
+    const isGeminiPermitted =
       Boolean(uRow?.gemini_image_verified) &&
       Boolean(verifiedImgModel) &&
       (cfg.imageModelMode === 'STRICT'
         ? verifiedImgModel === cfg.requiredImageModel
         : cfg.allowedImageModels.includes(verifiedImgModel!));
 
-    if (!isModelPermitted || !verifiedImgModel) {
+    let useCloudflare = false;
+    if (cfg.imageProvider === 'cloudflare') {
+      useCloudflare = true;
+    } else if (cfg.imageProvider === 'auto') {
+      useCloudflare = !isGeminiPermitted;
+    } else {
+      useCloudflare = false;
+    }
+
+    if (useCloudflare) {
+      if (!preCheckedCloudflare) {
+        throw Object.assign(
+          new Error(
+            'Cloudflare Workers AI is active for Round 1 image generation, but credentials (CF_ACCOUNT_ID / CF_API_TOKEN) are not configured yet. Please notify an administrator to add them in Round 1 CMS.'
+          ),
+          { statusCode: 503, code: 'CLOUDFLARE_NOT_CONFIGURED' }
+        );
+      }
+    } else if (!isGeminiPermitted || !verifiedImgModel) {
       throw Object.assign(
         new Error(
           `Your API key is not verified for Round 1 image model (${cfg.imageModelMode === 'STRICT' ? cfg.requiredImageModel : cfg.allowedImageModels.join(' / ')}). Re-verify or replace your key first.`
@@ -377,6 +430,8 @@ export async function generateRound1ImageForTeam(params: {
         }
       );
     }
+
+    const targetImageModel = useCloudflare ? cfg.cloudflareImageModel : verifiedImgModel!;
 
     if (cfg.maxGenerations === null) {
       throw Object.assign(
@@ -473,14 +528,15 @@ export async function generateRound1ImageForTeam(params: {
          (session_id, round_id, team_id, user_id, generation_number, prompt_text, prompt_sha256, idempotency_key, model_name, status)
        VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8, 'RESERVED')
        RETURNING *`,
-      [session.id, params.teamId, params.userId, nextNum, cleanPrompt, promptSha, cleanIdem, verifiedImgModel]
+      [session.id, params.teamId, params.userId, nextNum, cleanPrompt, promptSha, cleanIdem, targetImageModel]
     );
 
     return {
       kind: 'RESERVED' as const,
       sessionId: session.id as string,
       generation: insRes.rows[0],
-      targetImageModel: verifiedImgModel,
+      targetImageModel,
+      useCloudflare,
       cfg,
     };
   });
@@ -492,21 +548,29 @@ export async function generateRound1ImageForTeam(params: {
     };
   }
 
-  // Phase 2: External Gemini API Call + Image Processing & Storage (zero DB locks held)
+  // Phase 2: External Image API Call (Cloudflare Workers AI or Gemini) + Storage (zero DB locks held)
   try {
-    const ctx = await getDecryptedParticipantGeminiContext(params.userId);
-    if (!ctx?.apiKey) {
-      throw Object.assign(new Error('Participant Gemini API key is missing or unverified.'), {
-        statusCode: 403,
-        code: 'API_ONBOARDING_REQUIRED',
+    let genOut: { buffer: Buffer; mimeType: string; model: string; latencyMs: number };
+
+    if (reservation.useCloudflare) {
+      genOut = await generateImageWithCloudflareWorkersAi({
+        prompt: cleanPrompt,
+        model: reservation.targetImageModel,
+      });
+    } else {
+      const ctx = await getDecryptedParticipantGeminiContext(params.userId);
+      if (!ctx?.apiKey) {
+        throw Object.assign(new Error('Participant Gemini API key is missing or unverified.'), {
+          statusCode: 403,
+          code: 'API_ONBOARDING_REQUIRED',
+        });
+      }
+      genOut = await generateRound1ImageWithGemini({
+        apiKey: ctx.apiKey,
+        model: reservation.targetImageModel,
+        prompt: cleanPrompt,
       });
     }
-
-    const genOut = await generateRound1ImageWithGemini({
-      apiKey: ctx.apiKey,
-      model: reservation.targetImageModel,
-      prompt: cleanPrompt,
-    });
 
     const stored = await ingestRound1GeneratedImage({
       rawBuffer: genOut.buffer,
@@ -589,8 +653,8 @@ export async function generateRound1ImageForTeam(params: {
         [reservation.sessionId]
       );
 
-      // Keep user's image verification state accurate if their key lost permissions/validity mid-round
-      if (['INVALID_API_KEY', 'IMAGE_MODEL_ACCESS_DENIED', 'MODEL_UNAVAILABLE'].includes(errCode)) {
+      // Keep user's Gemini image verification state accurate only when Gemini itself failed on participant key
+      if (!reservation.useCloudflare && ['INVALID_API_KEY', 'IMAGE_MODEL_ACCESS_DENIED', 'MODEL_UNAVAILABLE'].includes(errCode)) {
         await client.query(
           `UPDATE users
               SET gemini_image_verified = FALSE,
@@ -946,6 +1010,7 @@ export async function sendRound1AssistantChat(params: {
   const aiReply = await chatRound1AssistantWithGemini({
     apiKey: ctx.apiKey,
     model: ctx.verifiedTextModel || cfg.requiredTextModel,
+    allowCloudflareFallback: cfg.imageProvider === 'cloudflare' || cfg.imageProvider === 'auto',
     challengeTitle: round.title,
     challengeTagline: round.tagline,
     challengeBrief: typeof round.config_json?.challenge_brief === 'string' ? round.config_json.challenge_brief : undefined,

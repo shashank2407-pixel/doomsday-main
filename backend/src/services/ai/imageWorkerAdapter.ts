@@ -1,40 +1,23 @@
 import { env } from '../../config/env';
+import { DEFAULT_CLOUDFLARE_IMAGE_MODEL, generateImageWithCloudflareWorkersAi } from '../shared/cloudflareImageService';
 import { ImageAiProvider, ImageAiResponse } from './aiProvider.interface';
 
 export class CloudflareImageAdapter implements ImageAiProvider {
   readonly name = 'cloudflare';
 
   isConfigured(): boolean {
-    return Boolean(env.CF_ACCOUNT_ID && env.CF_API_TOKEN);
+    return Boolean((process.env.CF_ACCOUNT_ID || env.CF_ACCOUNT_ID) && (process.env.CF_API_TOKEN || env.CF_API_TOKEN));
   }
 
-  async generate(prompt: string, params: { width: number; height: number; steps: number }): Promise<ImageAiResponse> {
-    if (!this.isConfigured()) throw new Error('Cloudflare credentials missing');
-    const model = '@cf/black-forest-labs/flux-1-schnell';
-    const url = `https://api.cloudflare.com/client/v4/accounts/${env.CF_ACCOUNT_ID}/ai/run/${model}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${env.CF_API_TOKEN}`,
-        'Content-Type': 'application/json',
-      },
-      signal: AbortSignal.timeout(30_000),
-      body: JSON.stringify({ prompt, steps: params.steps, width: params.width, height: params.height }),
+  async generate(prompt: string, _params: { width: number; height: number; steps: number }): Promise<ImageAiResponse> {
+    const out = await generateImageWithCloudflareWorkersAi({
+      prompt,
+      model: DEFAULT_CLOUDFLARE_IMAGE_MODEL,
     });
-    if (!res.ok) {
-      const txt = await res.text().catch(() => '');
-      throw Object.assign(new Error(`Cloudflare AI HTTP ${res.status}: ${txt.slice(0, 120)}`), {
-        statusCode: res.status,
-        policyError: res.status === 400,
-      });
-    }
-    const data = (await res.json()) as any;
-    const b64 = data.result?.image;
-    if (!b64) throw new Error('No image payload returned from Cloudflare Workers AI');
     return {
-      buffer: Buffer.from(b64, 'base64'),
+      buffer: out.buffer,
       provider: this.name,
-      model,
+      model: out.model,
     };
   }
 }

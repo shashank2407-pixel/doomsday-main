@@ -1,6 +1,7 @@
 import { env } from '../config/env';
 import { parseApiKeyPool } from './ai/aiProvider.interface';
 import { readAssetForAiInspection } from './round1MediaService';
+import { chatWithCloudflareWorkersAi, resolveCloudflareCredentials } from './shared/cloudflareImageService';
 
 export interface GeminiImageGenerationResult {
   buffer: Buffer;
@@ -214,13 +215,26 @@ export async function generateRound1ImageWithGemini(params: {
   };
 }
 
+function parseSuggestedPromptReply(rawText: string): { reply: string; suggestedPrompt: string | null } {
+  let suggestedPrompt: string | null = null;
+  let cleanedReply = rawText;
+  const match = rawText.match(/\[SUGGESTED_PROMPT\]([\s\S]*?)\[\/SUGGESTED_PROMPT\]/i);
+  if (match && match[1]) {
+    suggestedPrompt = match[1].trim();
+    cleanedReply = rawText.replace(match[0], `\n\nSuggested Prompt:\n"${suggestedPrompt}"`).trim();
+  }
+  return { reply: cleanedReply, suggestedPrompt };
+}
+
 /**
- * Interactive Round 1 Creative Copilot powered by participant's verified Gemini 2.5 text/multimodal model.
+ * Interactive Round 1 Creative Copilot powered by participant's verified Gemini text/multimodal model,
+ * with optional Cloudflare Workers AI fallback if configured.
  * Never consumes image-generation credits and never generates images directly.
  */
 export async function chatRound1AssistantWithGemini(params: {
   apiKey: string;
   model?: string | null;
+  allowCloudflareFallback?: boolean;
   challengeTitle: string;
   challengeTagline: string;
   challengeBrief?: string;
@@ -275,6 +289,24 @@ export async function chatRound1AssistantWithGemini(params: {
     });
   }
 
+  const tryCloudflareFallback = async (origErr: any): Promise<GeminiAssistantChatResult> => {
+    if (!params.allowCloudflareFallback || !(await resolveCloudflareCredentials())) {
+      throw origErr;
+    }
+    const cfOut = await chatWithCloudflareWorkersAi({
+      systemInstruction: systemInstructionText,
+      history: params.history,
+      userPrompt: params.userMessage,
+    });
+    const parsed = parseSuggestedPromptReply(cfOut.text);
+    return {
+      reply: parsed.reply,
+      suggestedPrompt: parsed.suggestedPrompt,
+      model: cfOut.model,
+      tokenUsage: null,
+    };
+  };
+
   let res: Response;
   try {
     res = await fetch(endpoint, {
@@ -294,19 +326,23 @@ export async function chatRound1AssistantWithGemini(params: {
       }),
     });
   } catch {
-    throw Object.assign(
-      new Error('Unable to reach Gemini Creative Assistant right now. Image credits were not affected — please retry.'),
-      { statusCode: 502, code: 'CHATBOT_NETWORK_ERROR' }
+    return tryCloudflareFallback(
+      Object.assign(
+        new Error('Unable to reach Gemini Creative Assistant right now. Image credits were not affected — please retry.'),
+        { statusCode: 502, code: 'CHATBOT_NETWORK_ERROR' }
+      )
     );
   }
 
   if (!res.ok) {
     const raw = await res.text().catch(() => '');
     const classified = classifyGeminiImageError(res.status, raw, model);
-    throw Object.assign(new Error(classified.message), {
-      statusCode: classified.statusCode,
-      code: classified.code === 'API_QUOTA_EXHAUSTED' ? 'CHATBOT_QUOTA_EXHAUSTED' : classified.code,
-    });
+    return tryCloudflareFallback(
+      Object.assign(new Error(classified.message), {
+        statusCode: classified.statusCode,
+        code: classified.code === 'API_QUOTA_EXHAUSTED' ? 'CHATBOT_QUOTA_EXHAUSTED' : classified.code,
+      })
+    );
   }
 
   const data = (await res.json().catch(() => null)) as any;
@@ -323,14 +359,7 @@ export async function chatRound1AssistantWithGemini(params: {
     });
   }
 
-  let suggestedPrompt: string | null = null;
-  let cleanedReply = rawText;
-  const match = rawText.match(/\[SUGGESTED_PROMPT\]([\s\S]*?)\[\/SUGGESTED_PROMPT\]/i);
-  if (match && match[1]) {
-    suggestedPrompt = match[1].trim();
-    cleanedReply = rawText.replace(match[0], `\n\nSuggested Prompt:\n"${suggestedPrompt}"`).trim();
-  }
-
+  const parsed = parseSuggestedPromptReply(rawText);
   const usage = data?.usageMetadata
     ? {
         promptTokenCount: Number(data.usageMetadata.promptTokenCount ?? 0),
@@ -340,8 +369,8 @@ export async function chatRound1AssistantWithGemini(params: {
     : null;
 
   return {
-    reply: cleanedReply,
-    suggestedPrompt,
+    reply: parsed.reply,
+    suggestedPrompt: parsed.suggestedPrompt,
     model,
     tokenUsage: usage,
   };

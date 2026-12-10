@@ -1,11 +1,12 @@
-import crypto from 'crypto';
 import { env } from '../../config/env';
 import { pool, withTransaction } from '../../db/pool';
 import { clearSessionCache } from '../../middleware/authMiddleware';
 import { writeAuditLog } from './auditService';
+import { decryptVaultSecret, encryptVaultSecret, scrubProviderSecrets } from './cryptoVault';
 
 export const REQUIRED_GEMINI_MODEL = env.GEMINI_MODEL;
 export const REQUIRED_GEMINI_IMAGE_MODEL = env.GEMINI_IMAGE_MODEL;
+export const DEFAULT_CF_R1_IMAGE_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 
 export const DEFAULT_COMPATIBLE_TEXT_MODELS = [
   'gemini-2.5-flash-lite',
@@ -24,6 +25,7 @@ export const DEFAULT_COMPATIBLE_IMAGE_MODELS = [
 ] as const;
 
 export type ModelPolicyMode = 'COMPATIBLE' | 'STRICT';
+export type Round1ImageProviderMode = 'cloudflare' | 'gemini' | 'auto';
 
 export interface Round1ModelPolicy {
   requiredTextModel: string;
@@ -32,10 +34,12 @@ export interface Round1ModelPolicy {
   requiredImageModel: string;
   imageModelMode: ModelPolicyMode;
   allowedImageModels: string[];
+  imageProvider: Round1ImageProviderMode;
+  cloudflareImageModel: string;
 }
 
 function scrubSecrets(text: string): string {
-  return text.replace(/AIza[0-9A-Za-z\-_]{10,}/g, '[REDACTED_KEY]');
+  return scrubProviderSecrets(text);
 }
 
 export async function resolveRound1ModelPolicy(): Promise<Round1ModelPolicy> {
@@ -59,6 +63,18 @@ export async function resolveRound1ModelPolicy(): Promise<Round1ModelPolicy> {
   const imageModelMode: ModelPolicyMode =
     String(cfg.image_model_mode ?? cfg.imageModelMode ?? 'COMPATIBLE').toUpperCase() === 'STRICT' ? 'STRICT' : 'COMPATIBLE';
 
+  const rawProvider = String(cfg.image_provider ?? cfg.imageProvider ?? '').trim().toLowerCase();
+  const imageProvider: Round1ImageProviderMode =
+    rawProvider === 'cloudflare' || rawProvider === 'gemini' || rawProvider === 'auto'
+      ? (rawProvider as Round1ImageProviderMode)
+      : env.IMAGE_AI_PROVIDER === 'cloudflare'
+      ? 'cloudflare'
+      : 'gemini';
+
+  const rawCfModel = cfg.cloudflare_image_model ?? cfg.cloudflareImageModel;
+  const cloudflareImageModel =
+    typeof rawCfModel === 'string' && rawCfModel.trim().length > 0 ? rawCfModel.trim() : DEFAULT_CF_R1_IMAGE_MODEL;
+
   const allowedTextModels =
     textModelMode === 'STRICT'
       ? [requiredTextModel]
@@ -76,20 +92,9 @@ export async function resolveRound1ModelPolicy(): Promise<Round1ModelPolicy> {
     requiredImageModel,
     imageModelMode,
     allowedImageModels,
+    imageProvider,
+    cloudflareImageModel,
   };
-}
-
-function getDerivedAesKey(): Buffer {
-  const masterSecret = env.GEMINI_KEY_ENCRYPTION_SECRET || env.SESSION_SECRET;
-  return Buffer.from(
-    crypto.hkdfSync(
-      'sha256',
-      Buffer.from(masterSecret, 'utf8'),
-      Buffer.from('operation-doomsday-gemini-key-v1', 'utf8'),
-      Buffer.from('aes-256-gcm', 'utf8'),
-      32
-    )
-  );
 }
 
 export function encryptGeminiApiKey(rawKey: string): {
@@ -98,18 +103,12 @@ export function encryptGeminiApiKey(rawKey: string): {
   authTagHex: string;
   fingerprintHex: string;
 } {
-  const key = getDerivedAesKey();
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const encrypted = Buffer.concat([cipher.update(rawKey, 'utf8'), cipher.final()]);
-  const authTag = cipher.getAuthTag();
-  const fingerprintHex = crypto.createHmac('sha256', key).update(rawKey, 'utf8').digest('hex');
-
+  const encrypted = encryptVaultSecret(rawKey);
   return {
-    encryptedKey: encrypted.toString('base64'),
-    ivHex: iv.toString('hex'),
-    authTagHex: authTag.toString('hex'),
-    fingerprintHex,
+    encryptedKey: encrypted.encryptedSecret,
+    ivHex: encrypted.ivHex,
+    authTagHex: encrypted.authTagHex,
+    fingerprintHex: encrypted.fingerprintHex,
   };
 }
 
@@ -118,18 +117,11 @@ export function decryptGeminiApiKey(payload: {
   ivHex: string;
   authTagHex: string;
 }): string {
-  const key = getDerivedAesKey();
-  const decipher = crypto.createDecipheriv(
-    'aes-256-gcm',
-    key,
-    Buffer.from(payload.ivHex, 'hex')
-  );
-  decipher.setAuthTag(Buffer.from(payload.authTagHex, 'hex'));
-  const decrypted = Buffer.concat([
-    decipher.update(Buffer.from(payload.encryptedKey, 'base64')),
-    decipher.final(),
-  ]);
-  return decrypted.toString('utf8');
+  return decryptVaultSecret({
+    encryptedSecret: payload.encryptedKey,
+    ivHex: payload.ivHex,
+    authTagHex: payload.authTagHex,
+  });
 }
 
 function classifyGoogleVerificationFailure(status: number, rawBodyText: string, model: string): {
@@ -534,6 +526,8 @@ export async function getParticipantOnboardingStatus(userId: string) {
     verifiedModel: row.verified_model ?? null,
     keyVersion: row.key_version ? Number(row.key_version) : 0,
     imageGenerationVerified: imageVerified,
+    imageProvider: policy.imageProvider,
+    cloudflareImageModel: policy.cloudflareImageModel,
     requiredImageModel: policy.requiredImageModel,
     imageModelMode: policy.imageModelMode,
     allowedImageModels: policy.allowedImageModels,
@@ -582,22 +576,24 @@ export async function submitAndVerifyParticipantGeminiKey(params: {
     let imageErrorCode: string | null = null;
     let imageVerificationMessage: string | null = null;
 
-    try {
-      const imgCheck = await verifyImageModelWithPolicy(cleanKey, policy);
-      imageVerified = true;
-      verifiedImageModel = imgCheck.model;
-    } catch (imgErr: any) {
-      imageVerified = false;
-      verifiedImageModel = null;
-      imageErrorCode = String(imgErr?.code || 'IMAGE_VERIFICATION_FAILED').slice(0, 64);
-      imageVerificationMessage = String(
-        imgErr?.message || `Unable to generate images with ${requiredImageModel} using this API key.`
-      );
-      if (params.requireImageCapability) {
-        throw Object.assign(new Error(imageVerificationMessage), {
-          statusCode: Number(imgErr?.statusCode || 422),
-          code: imageErrorCode,
-        });
+    if (policy.imageProvider !== 'cloudflare' || params.requireImageCapability) {
+      try {
+        const imgCheck = await verifyImageModelWithPolicy(cleanKey, policy);
+        imageVerified = true;
+        verifiedImageModel = imgCheck.model;
+      } catch (imgErr: any) {
+        imageVerified = false;
+        verifiedImageModel = null;
+        imageErrorCode = String(imgErr?.code || 'IMAGE_VERIFICATION_FAILED').slice(0, 64);
+        imageVerificationMessage = String(
+          imgErr?.message || `Unable to generate images with ${requiredImageModel} using this API key.`
+        );
+        if (params.requireImageCapability) {
+          throw Object.assign(new Error(imageVerificationMessage), {
+            statusCode: Number(imgErr?.statusCode || 422),
+            code: imageErrorCode,
+          });
+        }
       }
     }
 
@@ -721,6 +717,8 @@ export async function submitAndVerifyParticipantGeminiKey(params: {
         keyVersion: Number(keyUpsert.rows[0].key_version),
         replaced: isReplacement,
         imageGenerationVerified: Boolean(userUpd.rows[0].gemini_image_verified),
+        imageProvider: policy.imageProvider,
+        cloudflareImageModel: policy.cloudflareImageModel,
         requiredImageModel,
         imageModelMode: policy.imageModelMode,
         allowedImageModels: policy.allowedImageModels,
@@ -940,6 +938,8 @@ export async function listParticipantOnboardingStatuses() {
   return {
     requiredModel: policy.requiredTextModel,
     textModelMode: policy.textModelMode,
+    imageProvider: policy.imageProvider,
+    cloudflareImageModel: policy.cloudflareImageModel,
     requiredImageModel,
     imageModelMode: policy.imageModelMode,
     summary: {

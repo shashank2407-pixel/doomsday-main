@@ -31,6 +31,8 @@ interface OnboardingStatus {
   verifiedModel: string | null;
   keyVersion: number;
   imageGenerationVerified?: boolean;
+  imageProvider?: 'cloudflare' | 'gemini' | 'auto';
+  cloudflareImageModel?: string;
   requiredImageModel?: string;
   imageModelMode?: 'COMPATIBLE' | 'STRICT';
   allowedImageModels?: string[];
@@ -124,15 +126,21 @@ export const GeminiOnboardingPage: React.FC = () => {
       setStatus(res);
       await refreshMe();
 
+      const useCloudflareImages = res.imageProvider === 'cloudflare' || (res.imageProvider === 'auto' && !res.imageGenerationVerified);
+
       if (res.replaced) {
         setSuccessMsg(
-          res.imageGenerationVerified
+          useCloudflareImages
+            ? `Replacement Gemini key verified for AI Copilot (${res.verifiedModel}, Key v${res.keyVersion}). Round 1 images run on Cloudflare Workers AI.`
+            : res.imageGenerationVerified
             ? `Replacement Gemini key verified for text (${res.verifiedModel}) and Round 1 image (${res.verifiedImageModel}) (Key v${res.keyVersion}).`
             : `Text model verified (${res.verifiedModel}, Key v${res.keyVersion}), but Round 1 image check (${res.requiredImageModel}) needs attention: ${res.imageVerificationMessage || res.lastImageErrorCode}`
         );
-      } else if (res.imageGenerationVerified) {
+      } else if (useCloudflareImages || res.imageGenerationVerified) {
         setSuccessMsg(
-          `Gemini text & Round 1 image access verified (${res.verifiedModel} + ${res.verifiedImageModel})! Entering Command Console...`
+          useCloudflareImages
+            ? `Gemini clearance verified (${res.verifiedModel})! Round 1 images run on Cloudflare Workers AI. Entering Command Console...`
+            : `Gemini text & Round 1 image access verified (${res.verifiedModel} + ${res.verifiedImageModel})! Entering Command Console...`
         );
         window.setTimeout(() => {
           navigate('/app', { replace: true });
@@ -294,21 +302,30 @@ export const GeminiOnboardingPage: React.FC = () => {
                 )}
                 {status.onboardingCompleted && (
                   <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-[#070A14]/70 px-3 py-2">
-                    <span className="font-mono text-[11px]">
-                      ROUND 1 IMAGE MODEL ({status.requiredImageModel || 'gemini-2.5-flash-image'}):{' '}
-                      <strong className={status.imageGenerationVerified ? 'text-latveria' : 'text-amber-300'}>
-                        {status.imageGenerationVerified ? 'VERIFIED' : status.lastImageErrorCode || 'UNVERIFIED'}
-                      </strong>
-                    </span>
-                    {!status.imageGenerationVerified && (
-                      <button
-                        type="button"
-                        disabled={reverifyBusy}
-                        onClick={() => void handleReverifyImage()}
-                        className="rounded border border-avengergold/60 bg-avengergold/15 px-2.5 py-1 font-mono text-[11px] font-bold text-avengergold hover:bg-avengergold hover:text-[#04060B] disabled:opacity-60"
-                      >
-                        {reverifyBusy ? 'Testing Image Output...' : 'Re-Verify Image Access'}
-                      </button>
+                    {status.imageProvider === 'cloudflare' ? (
+                      <span className="font-mono text-[11px]">
+                        ROUND 1 IMAGE ENGINE ({status.cloudflareImageModel || '@cf/black-forest-labs/flux-1-schnell'}):{' '}
+                        <strong className="text-latveria">CLOUDFLARE WORKERS AI (READY)</strong>
+                      </span>
+                    ) : (
+                      <>
+                        <span className="font-mono text-[11px]">
+                          ROUND 1 IMAGE MODEL ({status.requiredImageModel || 'gemini-2.5-flash-image'}):{' '}
+                          <strong className={status.imageGenerationVerified ? 'text-latveria' : 'text-amber-300'}>
+                            {status.imageGenerationVerified ? 'VERIFIED' : status.lastImageErrorCode || 'UNVERIFIED'}
+                          </strong>
+                        </span>
+                        {!status.imageGenerationVerified && (
+                          <button
+                            type="button"
+                            disabled={reverifyBusy}
+                            onClick={() => void handleReverifyImage()}
+                            className="rounded border border-avengergold/60 bg-avengergold/15 px-2.5 py-1 font-mono text-[11px] font-bold text-avengergold hover:bg-avengergold hover:text-[#04060B] disabled:opacity-60"
+                          >
+                            {reverifyBusy ? 'Testing Image Output...' : 'Re-Verify Image Access'}
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                 )}

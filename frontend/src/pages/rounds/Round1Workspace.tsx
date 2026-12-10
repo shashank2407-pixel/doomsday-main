@@ -65,6 +65,9 @@ interface WorkspaceResponse {
   };
   config: {
     maxGenerations: number | null;
+    imageProvider?: 'cloudflare' | 'gemini' | 'auto';
+    cloudflareImageModel?: string;
+    cloudflareConfigured?: boolean;
     requiredImageModel: string;
     aiAssistantEnabled: boolean;
     firstFinisherEnabled: boolean;
@@ -443,7 +446,12 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-avengergold">
-              ROUND 1 STUDIO • {config.requiredImageModel}
+              ROUND 1 STUDIO •{' '}
+              {config.imageProvider === 'cloudflare'
+                ? `CLOUDFLARE • ${config.cloudflareImageModel || config.requiredImageModel}`
+                : config.imageProvider === 'auto'
+                ? `AUTO • ${config.requiredImageModel}`
+                : config.requiredImageModel}
             </span>
             <span className={`rounded border px-2 py-0.5 font-mono text-[11px] font-bold uppercase ${workflowMeta.style}`}>
               {workflowMeta.label}
@@ -517,6 +525,12 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
         <div className="rounded-xl border border-amber-400/50 bg-amber-500/15 px-4 py-3 text-xs text-amber-100">
           <strong>Admin Resubmission Unlocked (Override #{session.resubmissionCount}):</strong> {session.lastResubmitReason}.
           You may refine prompts or submit a new final selection.
+        </div>
+      )}
+
+      {config.imageProvider === 'cloudflare' && config.cloudflareConfigured === false && (
+        <div role="alert" className="rounded-xl border border-amber-400/60 bg-amber-500/15 px-4 py-3 text-xs text-amber-100">
+          <strong>Cloudflare Image Engine Setup Pending:</strong> Round 1 uses Cloudflare Workers AI, and organizer credentials have not been configured yet. An Admin can add them inside the Round 1 CMS Panel.
         </div>
       )}
 
