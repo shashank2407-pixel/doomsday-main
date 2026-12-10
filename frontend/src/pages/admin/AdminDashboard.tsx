@@ -247,6 +247,31 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
                 >
                   Finalize Knockout
                 </button>
+                <button
+                  onClick={() => {
+                    if (user?.role === 'SUPER_ADMIN') {
+                      if (window.confirm('End the entire live event session now (forces status to COMPLETED and closes active rounds)?')) {
+                        void runAction(
+                          () =>
+                            apiRequest('/super-admin/emergency-state', {
+                              method: 'POST',
+                              body: JSON.stringify({
+                                targetStatus: 'COMPLETED',
+                                roundNumber: activeRoundNum,
+                                reason: 'Admin ended event session',
+                              }),
+                            }),
+                          'Whole event session ended (COMPLETED).'
+                        );
+                      }
+                    } else {
+                      void transition('COMPLETED', activeRoundNum);
+                    }
+                  }}
+                  className="rounded border border-crimson bg-crimson/20 px-3 py-2 font-mono text-xs font-bold text-red-200 hover:bg-crimson hover:text-white"
+                >
+                  End Whole Session
+                </button>
               </div>
             </section>
 

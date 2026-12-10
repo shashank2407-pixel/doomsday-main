@@ -348,6 +348,16 @@ export async function transitionEventState(params: {
         [roundId]
       );
       nextProjectorScene = 'EVENT_OPENING';
+    } else if (params.targetStatus === 'COMPLETED') {
+      await client.query(
+        `UPDATE rounds
+            SET status = 'FINALIZED',
+                paused_at = NULL,
+                version = version + 1,
+                updated_at = NOW()
+          WHERE status IN ('INTRO', 'ACTIVE', 'SUBMISSION_CLOSED', 'EVALUATION', 'REVEAL')`
+      );
+      nextProjectorScene = 'LEADERBOARD';
     }
 
     await client.query(

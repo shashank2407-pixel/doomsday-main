@@ -24,6 +24,23 @@ function removeUploadedFiles(relPaths: string[]) {
   }
 }
 
+async function execIfTable(client: any, tableName: string, sql: string, params: unknown[] = []) {
+  const chk = await client.query(`SELECT to_regclass($1) IS NOT NULL AS ok`, [`public.${tableName}`]);
+  if (chk.rows[0]?.ok) {
+    await client.query(sql, params);
+  }
+}
+
+async function execIfColumn(client: any, tableName: string, columnName: string, sql: string, params: unknown[] = []) {
+  const chk = await client.query(
+    `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2 LIMIT 1`,
+    [tableName, columnName]
+  );
+  if (chk.rows.length > 0) {
+    await client.query(sql, params);
+  }
+}
+
 export async function deleteTeamAccount(teamId: string, actorUserId: string, actorRole: string) {
   const deleted = await withTransaction(async (client) => {
     const chk = await client.query(`SELECT id, team_code, team_name FROM teams WHERE id = $1`, [teamId]);
@@ -36,18 +53,55 @@ export async function deleteTeamAccount(teamId: string, actorUserId: string, act
     const team = chk.rows[0];
 
     await client.query(`SET LOCAL app.allow_admin_purge = 'on'`);
+    const teamUserRes = await client.query<{ id: string }>(`SELECT id FROM users WHERE team_id = $1`, [teamId]);
+    const teamUserIds = teamUserRes.rows.map((u) => u.id);
+
+    // Round 1 complete cleanup
+    await execIfTable(client, 'r1_bonus_point_awards', `DELETE FROM r1_bonus_point_awards WHERE team_id = $1`, [teamId]);
+    await execIfTable(client, 'r1_ai_chat_messages', `DELETE FROM r1_ai_chat_messages WHERE team_id = $1`, [teamId]);
+    await execIfTable(client, 'r1_generations', `DELETE FROM r1_generations WHERE team_id = $1`, [teamId]);
+    await execIfTable(client, 'r1_generation_sessions', `DELETE FROM r1_generation_sessions WHERE team_id = $1`, [teamId]);
     await client.query(`DELETE FROM r1_judge_scores WHERE submission_id IN (SELECT id FROM r1_submissions WHERE team_id = $1)`, [teamId]);
     await client.query(`DELETE FROM r1_ai_jobs WHERE submission_id IN (SELECT id FROM r1_submissions WHERE team_id = $1)`, [teamId]);
     await client.query(`DELETE FROM r1_submissions WHERE team_id = $1`, [teamId]);
+
+    // Round 2 complete cleanup (both legacy batch chat & multi-stage gauntlet + score references)
+    await execIfTable(client, 'r2_judge_score_audits', `DELETE FROM r2_judge_score_audits WHERE run_id IN (SELECT id FROM r2_team_runs WHERE team_id = $1)`, [teamId]);
+    await execIfTable(client, 'r2_judge_evaluations', `DELETE FROM r2_judge_evaluations WHERE run_id IN (SELECT id FROM r2_team_runs WHERE team_id = $1)`, [teamId]);
+    await execIfTable(client, 'r2_ai_evaluations', `DELETE FROM r2_ai_evaluations WHERE run_id IN (SELECT id FROM r2_team_runs WHERE team_id = $1)`, [teamId]);
+    await execIfTable(client, 'r2_challenge_ai_turns', `DELETE FROM r2_challenge_ai_turns WHERE team_id = $1`, [teamId]);
+    await execIfTable(client, 'r2_challenge_responses', `DELETE FROM r2_challenge_responses WHERE team_id = $1`, [teamId]);
+    await execIfTable(client, 'r2_team_runs', `DELETE FROM r2_team_runs WHERE team_id = $1`, [teamId]);
+    await client.query(`DELETE FROM r2_chat_messages WHERE session_id IN (SELECT id FROM r2_chat_sessions WHERE team_id = $1)`, [teamId]);
     await client.query(`DELETE FROM r2_chat_sessions WHERE team_id = $1`, [teamId]);
+
+    // Round 3, 4, 5 complete cleanup
+    await client.query(`DELETE FROM r3_answers WHERE submission_id IN (SELECT id FROM r3_submissions WHERE team_id = $1)`, [teamId]);
     await client.query(`DELETE FROM r3_submissions WHERE team_id = $1`, [teamId]);
+    if (teamUserIds.length > 0) {
+      await client.query(`DELETE FROM r4_votes WHERE voter_user_id = ANY($1::uuid[])`, [teamUserIds]);
+    }
+    await client.query(`DELETE FROM r4_votes WHERE pitch_id IN (SELECT id FROM r4_pitches WHERE team_id = $1)`, [teamId]);
     await client.query(`DELETE FROM r4_pitches WHERE team_id = $1`, [teamId]);
     await client.query(`DELETE FROM r5_team_progress WHERE team_id = $1`, [teamId]);
     await client.query(`DELETE FROM r5_tactical_state WHERE team_id = $1`, [teamId]);
+
+    // Ledger & participation cleanup
     await client.query(`DELETE FROM round_participation WHERE team_id = $1`, [teamId]);
     await client.query(`UPDATE score_entries SET supersedes_entry_id = NULL WHERE team_id = $1 AND supersedes_entry_id IS NOT NULL`, [teamId]);
     await client.query(`DELETE FROM score_entries WHERE team_id = $1`, [teamId]);
-    await client.query(`DELETE FROM participant_gemini_keys WHERE user_id IN (SELECT id FROM users WHERE team_id = $1)`, [teamId]);
+
+    // Nullify remaining user audit/reference FKs cleanly before deleting team users & team
+    if (teamUserIds.length > 0) {
+      await execIfTable(client, 'participant_gemini_keys', `DELETE FROM participant_gemini_keys WHERE user_id = ANY($1::uuid[])`, [teamUserIds]);
+      await client.query(`UPDATE audit_logs SET actor_user_id = NULL WHERE actor_user_id = ANY($1::uuid[])`, [teamUserIds]);
+      await client.query(`UPDATE score_entries SET actor_user_id = NULL WHERE actor_user_id = ANY($1::uuid[])`, [teamUserIds]);
+      await client.query(`UPDATE uploaded_assets SET uploaded_by = NULL WHERE uploaded_by = ANY($1::uuid[])`, [teamUserIds]);
+      await client.query(`UPDATE users SET created_by = NULL WHERE created_by = ANY($1::uuid[])`, [teamUserIds]);
+      await execIfTable(client, 'cloudflare_provider_settings', `UPDATE cloudflare_provider_settings SET updated_by = NULL WHERE updated_by = ANY($1::uuid[])`, [teamUserIds]);
+      await execIfColumn(client, 'r1_submissions', 'submitted_by_user_id', `UPDATE r1_submissions SET submitted_by_user_id = NULL WHERE submitted_by_user_id = ANY($1::uuid[])`, [teamUserIds]);
+      await execIfColumn(client, 'r1_submissions', 'last_resubmit_unlocked_by', `UPDATE r1_submissions SET last_resubmit_unlocked_by = NULL WHERE last_resubmit_unlocked_by = ANY($1::uuid[])`, [teamUserIds]);
+    }
     await client.query(`DELETE FROM users WHERE team_id = $1`, [teamId]);
     await client.query(`DELETE FROM teams WHERE id = $1`, [teamId]);
 
@@ -104,7 +158,10 @@ export async function deleteStaffAccount(targetUserId: string, actorUserId: stri
     }
 
     await client.query(`SET LOCAL app.allow_admin_purge = 'on'`);
+    await execIfColumn(client, 'r1_bonus_point_awards', 'judge_user_id', `DELETE FROM r1_bonus_point_awards WHERE judge_user_id = $1`, [targetUserId]);
     await client.query(`DELETE FROM r1_judge_scores WHERE judge_user_id = $1`, [targetUserId]);
+    await execIfTable(client, 'r2_judge_score_audits', `DELETE FROM r2_judge_score_audits WHERE actor_user_id = $1`, [targetUserId]);
+    await execIfTable(client, 'r2_judge_evaluations', `DELETE FROM r2_judge_evaluations WHERE judge_user_id = $1`, [targetUserId]);
     await client.query(`DELETE FROM r4_votes WHERE voter_user_id = $1`, [targetUserId]);
     await client.query(`UPDATE r3_answers SET reviewed_by_judge_id = NULL WHERE reviewed_by_judge_id = $1`, [targetUserId]);
     await client.query(`UPDATE r3_answer_keys SET updated_by = NULL WHERE updated_by = $1`, [targetUserId]);
@@ -112,6 +169,7 @@ export async function deleteStaffAccount(targetUserId: string, actorUserId: stri
     await client.query(`UPDATE users SET created_by = NULL WHERE created_by = $1`, [targetUserId]);
     await client.query(`UPDATE score_entries SET actor_user_id = NULL WHERE actor_user_id = $1`, [targetUserId]);
     await client.query(`UPDATE audit_logs SET actor_user_id = NULL WHERE actor_user_id = $1`, [targetUserId]);
+    await execIfTable(client, 'cloudflare_provider_settings', `UPDATE cloudflare_provider_settings SET updated_by = NULL WHERE updated_by = $1`, [targetUserId]);
     await client.query(`DELETE FROM users WHERE id = $1`, [targetUserId]);
 
     await writeAuditLog(
