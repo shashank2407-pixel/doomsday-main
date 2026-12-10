@@ -32,7 +32,8 @@ export class GeminiAdapter implements TextAiProvider {
         parts: [{ text: m.content }],
       }));
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent`;
+    const targetModel = options?.model || env.GEMINI_MODEL;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(targetModel)}:generateContent`;
     const res = await fetch(url, {
       method: 'POST',
       headers: {
@@ -66,7 +67,7 @@ export class GeminiAdapter implements TextAiProvider {
     return {
       text: text.trim(),
       provider: this.name,
-      model: env.GEMINI_MODEL,
+      model: targetModel,
       latencyMs: Date.now() - t0,
       isSimulated: false,
     };

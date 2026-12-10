@@ -7,7 +7,7 @@ import {
 import { appendScoreEntry } from './shared/scoringService';
 import { sseHub } from './shared/sseHubService';
 import { writeAuditLog } from './shared/auditService';
-import { getDecryptedParticipantGeminiKey } from './shared/geminiOnboardingService';
+import { getDecryptedParticipantGeminiContext } from './shared/geminiOnboardingService';
 import { assertRoundActiveAndUnpaused, invalidateSnapshotCache } from './shared/stateMachineService';
 
 const SPEED_POINTS_LADDER = [20, 16, 12, 8, 4];
@@ -600,9 +600,9 @@ export async function handleRound2ChatMessage(params: {
 
     // Step 2: Call AI outside DB transaction lock so connection pool is never held waiting on network
     const policyNow = getEffectiveAiPolicy();
-    const participantApiKey =
+    const geminiCtx =
       policyNow.primaryProvider === 'gemini'
-        ? await getDecryptedParticipantGeminiKey(params.userId).catch(() => null)
+        ? await getDecryptedParticipantGeminiContext(params.userId).catch(() => null)
         : null;
 
     const aiReply = await generateUltronReply({
@@ -612,7 +612,8 @@ export async function handleRound2ChatMessage(params: {
       forbiddenWords: preCheck.forbiddenList,
       history: preCheck.history,
       userMessage: cleanMessage,
-      participantApiKey: participantApiKey ?? undefined,
+      participantApiKey: geminiCtx?.apiKey,
+      participantModel: geminiCtx?.verifiedTextModel ?? undefined,
     });
 
     // Step 3: Independent server-side target-phrase detection & atomic TEAM + ULTRON message persistence

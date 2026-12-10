@@ -37,6 +37,11 @@ import {
   stopRound2Heat,
 } from '../services/round2Service';
 import {
+  getRound2CmsConfig,
+  previewRound2CmsFlow,
+  updateRound2CmsConfig,
+} from '../services/round2OverhaulService';
+import {
   getAiGatewayStatus,
   syncAiPolicyFromRoundConfig,
   updateAiGatewayPolicy,
@@ -840,6 +845,75 @@ adminRouter.delete('/round2/sessions/:id', async (req, res, next) => {
     if (del.rows.length === 0) return res.status(404).json({ error: 'SESSION_NOT_FOUND' });
     invalidateSnapshotCache();
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r2ChallengeConfigSchema = z.object({
+  challengeOrder: z.number().int().min(1).max(5),
+  title: z.string().min(1).max(160),
+  stageLabel: z.string().min(1).max(120),
+  difficultyLevel: z.number().int().min(1).max(5),
+  timeAllocationSeconds: z.number().int().min(120).max(1200),
+  maxPoints: z.number().min(1).max(100),
+  initialBrief: z.string().max(5000),
+  evidenceMaterial: z.array(
+    z.object({ id: z.string().min(1).max(32), title: z.string().min(1).max(120), body: z.string().min(1).max(2000) })
+  ).max(8),
+  strategyOptions: z.array(
+    z.object({ id: z.string().min(1).max(80), label: z.string().min(1).max(180), summary: z.string().min(1).max(800), riskTag: z.string().max(40).optional() })
+  ).max(6),
+  revealTriggerMode: z.enum(['ON_DECISION', 'AFTER_INTERROGATION', 'IMMEDIATE']),
+  progressiveRevealTitle: z.string().max(200),
+  progressiveRevealContent: z.string().max(4000),
+  revealConstraintNote: z.string().max(1000),
+  aiPersonaPrompt: z.string().max(2000),
+  secretAnswerKey: z.object({
+    preferredStrategyId: z.string().max(100).optional(),
+    forbiddenLeakPhrases: z.array(z.string().max(120)).optional(),
+    keyConcepts: z.array(z.string().max(120)).optional(),
+    idealReasoning: z.string().max(3000).optional(),
+  }),
+  rubricCriteria: z.array(
+    z.object({ key: z.string().min(1).max(64), label: z.string().min(1).max(120), maxPoints: z.number().min(1).max(100) })
+  ).max(8),
+});
+
+const r2CmsUpdateSchema = z.object({
+  challengeCount: z.union([z.literal(3), z.literal(4), z.literal(5)]),
+  maxTotalScore: z.number().min(10).max(200),
+  assistanceLevel: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+  progressiveReveal: z.boolean(),
+  allowAiInterrogation: z.boolean(),
+  durationSeconds: z.number().int().min(180).max(7200),
+  reviewSeconds: z.number().int().min(0).max(1200),
+  published: z.boolean(),
+  challenges: z.array(r2ChallengeConfigSchema).min(3).max(5),
+}).strict();
+
+adminRouter.get('/round2/cms', async (_req, res, next) => {
+  try {
+    const out = await getRound2CmsConfig();
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.put('/round2/cms', validateBody(r2CmsUpdateSchema), async (req, res, next) => {
+  try {
+    const out = await updateRound2CmsConfig(req.body, req.auth!.userId, req.auth!.role);
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.get('/round2/cms/preview', async (_req, res, next) => {
+  try {
+    const preview = await previewRound2CmsFlow();
+    res.json({ preview });
   } catch (err) {
     next(err);
   }

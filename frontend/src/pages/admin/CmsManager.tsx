@@ -1,4 +1,5 @@
 import { Round1CmsPanel } from './Round1CmsPanel';
+import { Round2CmsPanel } from './Round2CmsPanel';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { apiRequest, ApiError } from '../../api/httpClient';
@@ -376,6 +377,17 @@ export const CmsManager: React.FC = () => {
         onNotice={(text) => {
           setError('');
           setMsg(text);
+        }}
+      />
+
+      <Round2CmsPanel
+        onNotice={(text) => {
+          setError('');
+          setMsg(text);
+        }}
+        onError={(errText) => {
+          setMsg('');
+          setError(errText);
         }}
       />
 

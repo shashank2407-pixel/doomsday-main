@@ -351,7 +351,14 @@ function buildOrderedTextProviders(policy: AiGatewayPolicy, hasParticipantGemini
 
 async function dispatchWithRateLimitProtection(
   messages: TextGenerationMessage[],
-  options: { maxTokens?: number; temperature?: number; jsonMode?: boolean; allowRateLimitError?: boolean; participantApiKey?: string }
+  options: {
+    maxTokens?: number;
+    temperature?: number;
+    jsonMode?: boolean;
+    allowRateLimitError?: boolean;
+    participantApiKey?: string;
+    participantModel?: string;
+  }
 ): Promise<TextAiResponse | null> {
   const policy = getEffectiveAiPolicy();
   if (policy.primaryProvider === 'simulation') return null;
@@ -364,7 +371,7 @@ async function dispatchWithRateLimitProtection(
 
   for (const provider of providers) {
     const serverKeys = getProviderKeys(provider);
-    if (serverKeys.length === 0 && provider.name === 'gemini' && options.participantApiKey) {
+    if (provider.name === 'gemini' && options.participantApiKey) {
       let release: (() => void) | null = null;
       try {
         release = await acquireProviderSlot(provider.name, policy);
@@ -373,6 +380,7 @@ async function dispatchWithRateLimitProtection(
           temperature: options.temperature,
           jsonMode: options.jsonMode,
           apiKey: options.participantApiKey,
+          model: options.participantModel,
         });
         recordMetric({ ts: Date.now(), kind: 'ok', latencyMs: reply.latencyMs });
         return reply;
@@ -491,6 +499,7 @@ export async function generateUltronReply(params: {
   history: Array<{ sender: string; message_text: string }>;
   userMessage: string;
   participantApiKey?: string;
+  participantModel?: string;
 }): Promise<TextAiResponse> {
   const policy = getEffectiveAiPolicy();
   if (policy.primaryProvider === 'simulation') {
@@ -522,6 +531,7 @@ export async function generateUltronReply(params: {
     temperature: 0.75,
     allowRateLimitError: true,
     participantApiKey: params.participantApiKey,
+    participantModel: params.participantModel,
   });
   if (live) return live;
 
@@ -638,6 +648,20 @@ export function getAiGatewayStatus() {
     },
     providers,
   };
+}
+
+export async function dispatchTextAiGeneration(
+  messages: TextGenerationMessage[],
+  options: {
+    maxTokens?: number;
+    temperature?: number;
+    jsonMode?: boolean;
+    allowRateLimitError?: boolean;
+    participantApiKey?: string;
+    participantModel?: string;
+  }
+): Promise<TextAiResponse | null> {
+  return dispatchWithRateLimitProtection(messages, options);
 }
 
 export function getActiveImageProvider(): ImageAiProvider | null {

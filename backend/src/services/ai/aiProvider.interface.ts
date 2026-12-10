@@ -16,6 +16,7 @@ export interface TextGenerationOptions {
   temperature?: number;
   jsonMode?: boolean;
   apiKey?: string;
+  model?: string;
 }
 
 export interface TextAiProvider {

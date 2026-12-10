@@ -192,6 +192,13 @@ export async function transitionEventState(params: {
       await client.query(`UPDATE rounds SET status = 'INTRO', version = version + 1, updated_at = NOW() WHERE id = $1`, [roundId]);
     } else if (params.targetStatus === 'ROUND_ACTIVE') {
       const roundRow = (await client.query('SELECT * FROM rounds WHERE id = $1 FOR UPDATE', [roundId])).rows[0];
+      const cfgCheck = roundRow?.config_json ?? {};
+      if (roundId === 2 && cfgCheck.published === false && !params.forceSuperAdmin) {
+        throw Object.assign(new Error('Round 2 configuration is marked unpublished/draft in CMS. Validate and publish before activating.'), {
+          statusCode: 400,
+          code: 'ROUND2_NOT_PUBLISHED',
+        });
+      }
       if (fromStatus === 'EMERGENCY_PAUSED' && roundRow.paused_at && roundRow.closes_at) {
         await client.query(
           `UPDATE rounds
@@ -211,7 +218,7 @@ export async function transitionEventState(params: {
             : roundId === 3
             ? (cfg.duration_seconds ?? 1500)
             : roundId === 2
-            ? 1800
+            ? (cfg.duration_seconds ?? 1800)
             : 3600;
         await client.query(
           `UPDATE rounds

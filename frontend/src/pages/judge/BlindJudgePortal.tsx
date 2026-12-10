@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Round1JudgeConsole } from './Round1JudgeConsole';
+import { Round2JudgeConsole } from './Round2JudgeConsole';
 import {
   Activity,
   AlertTriangle,
@@ -705,41 +706,23 @@ export const BlindJudgePortal: React.FC<{
         {/* ROUND 2 */}
         {tab === 'r2' && (
           <div className="space-y-5">
-            <div className="command-surface rounded-2xl border border-crimson/45 p-5 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="flex items-center gap-2 font-display text-lg font-bold uppercase text-crimson">
-                  <Zap className="h-5 w-5" /> Round 2 — Ultron Prompt-Breach Interrogation
-                </h2>
-                <span className="rounded-full border border-arcblue/60 bg-arcblue/15 px-3 py-1 font-mono text-xs font-bold text-[#E0F2FE]">
-                  AUTO-SCORED ROUND • READ-ONLY JUDGE VIEW
-                </span>
-              </div>
-              <p className="text-sm text-slate-200">
-                Scored automatically by breach completion rank (20 / 16 / 12 / 8 / 4 Speed Pts), minus Hint Card penalties (-5 pts) and plus any Admin Best-Trick bonuses (+5 pts). Secret target phrases &amp; forbidden words remain isolated on the server.
-              </p>
-              {pulse?.round2?.activeHeat && (
-                <div className="inline-flex flex-wrap gap-3 rounded-lg border border-slateborder bg-[#070A14] px-3.5 py-2 font-mono text-xs">
-                  <span>
-                    Active Batch: <strong className="text-avengergold">#{pulse.round2.activeHeat.heat_number}</strong>
-                  </span>
-                  <span>
-                    Status: <strong className="text-latveria">{pulse.round2.activeHeat.status}</strong>
-                  </span>
-                  <span>
-                    Duration: <strong className="text-white">{pulse.round2.activeHeat.duration_seconds}s</strong>
-                  </span>
-                </div>
-              )}
-            </div>
+            <Round2JudgeConsole
+              onNotice={(m) => {
+                setError('');
+                setMsg(m);
+              }}
+              onError={(e) => {
+                setMsg('');
+                setError(e);
+              }}
+            />
 
-            <section className="command-surface rounded-2xl p-5 space-y-3">
-              <h3 className="font-display text-base font-bold uppercase text-white">
-                Squad Interrogation Telemetry ({r2Sessions.length} Sessions)
-              </h3>
-              {r2Sessions.length === 0 ? (
-                <p className="text-sm text-slate-300">No Round 2 batches/sessions assigned yet.</p>
-              ) : (
-                <div className="overflow-x-auto">
+            {pulse?.round2?.activeHeat && (
+              <details className="command-surface rounded-2xl border border-slateborder p-4 space-y-3">
+                <summary className="cursor-pointer font-mono text-xs font-bold text-slate-200">
+                  Legacy Batch Telemetry ({r2Sessions.length} Heat Sessions • Batch #{pulse.round2.activeHeat.heat_number})
+                </summary>
+                <div className="pt-2 overflow-x-auto">
                   <table className="w-full text-left text-xs font-mono">
                     <thead className="border-b border-slateborder text-slate-300">
                       <tr>
@@ -757,19 +740,7 @@ export const BlindJudgePortal: React.FC<{
                           <td className="py-2.5 pr-3 font-bold text-white">
                             {s.team_code} — {s.team_name}
                           </td>
-                          <td className="pr-3">
-                            <span
-                              className={`rounded px-2 py-0.5 font-bold ${
-                                s.status === 'SOLVED'
-                                  ? 'bg-latveria/20 text-[#ECFDF5]'
-                                  : s.status === 'LOCKED_OUT'
-                                  ? 'bg-crimson/25 text-[#FFE4E6]'
-                                  : 'bg-arcblue/20 text-[#E0F2FE]'
-                              }`}
-                            >
-                              {s.status}
-                            </span>
-                          </td>
+                          <td className="pr-3 text-slate-200">{s.status}</td>
                           <td className="pr-3 text-avengergold">{s.heat_position ? `#${s.heat_position}` : '—'}</td>
                           <td className="pr-3 font-bold text-latveria">+{Number(s.speed_points ?? 0)}</td>
                           <td className="pr-3 text-slate-200">{s.elapsed_ms ? `${(s.elapsed_ms / 1000).toFixed(2)}s` : '—'}</td>
@@ -779,8 +750,8 @@ export const BlindJudgePortal: React.FC<{
                     </tbody>
                   </table>
                 </div>
-              )}
-            </section>
+              </details>
+            )}
 
             {renderStandingsCard(2, 'Round 2 Live & Official Standings')}
           </div>

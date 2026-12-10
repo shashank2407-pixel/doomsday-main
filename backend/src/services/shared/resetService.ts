@@ -163,6 +163,12 @@ export async function resetEventData(input: ResetEventInput) {
     await client.query(`DO $$ BEGIN DELETE FROM r1_generations; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
     await client.query(`DO $$ BEGIN DELETE FROM r1_generation_sessions; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
 
+    await client.query(`DO $$ BEGIN DELETE FROM r2_judge_score_audits; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN DELETE FROM r2_judge_evaluations; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN DELETE FROM r2_ai_evaluations; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN DELETE FROM r2_challenge_ai_turns; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN DELETE FROM r2_challenge_responses; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN DELETE FROM r2_team_runs; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
     await client.query(`DELETE FROM r2_chat_messages`);
     await client.query(`DELETE FROM r2_chat_sessions`);
     await client.query(`DELETE FROM r2_heats`);
