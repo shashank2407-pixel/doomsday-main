@@ -10,12 +10,14 @@ import { getPool } from './db/pool';
 import { startRound3DeadlineSweeper } from './services/round3BureauService';
 import { autoFinalizeExpiredRound5Runs } from './services/round5OverhaulService';
 import { ensureDefaultRound1CuratedScene } from './routes/adminRoutes';
+import { ensureDefaultRound3DossierArchive } from './services/round3Service';
 
 async function start() {
   if (env.AUTO_MIGRATE === 'true') {
     await runMigrations();
     await bootstrapInitialSuperAdmin();
     await ensureDefaultRound1CuratedScene().catch(() => {});
+    await ensureDefaultRound3DossierArchive().catch(() => {});
   }
 
   const app = createApp();

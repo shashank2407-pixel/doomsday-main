@@ -405,6 +405,10 @@ export async function autoSubmitExpiredRound3Workspaces(reason = 'DEADLINE_EXPIR
 
     if (roundRow.status === 'ACTIVE' && timer.isDeadlineExpired) {
       await client.query(
+        `UPDATE r3_submissions SET status = 'LOCKED', locked_at = COALESCE(locked_at, $1) WHERE status = 'DRAFT'`,
+        [serverStamp]
+      );
+      await client.query(
         `UPDATE rounds SET status = 'SUBMISSION_CLOSED', version = version + 1, updated_at = NOW() WHERE id = 3 AND status = 'ACTIVE'`
       );
       await client.query(

@@ -12,8 +12,10 @@ import {
   getRound2Workspace,
   interrogateChallengeAi,
   saveRound2JudgeEvaluation,
+  sendChallengeBreachChat,
   submitChallengeAnswer,
   submitChallengeDecision,
+  unlockChallengeBreachHint,
 } from '../services/round2OverhaulService';
 
 export const round2Router = Router();
@@ -170,6 +172,57 @@ round2Router.post(
         initialHypothesis: req.body.initialHypothesis,
         postRevealRevision: req.body.postRevealRevision,
         finalJustification: req.body.finalJustification,
+      });
+      res.json(out);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+const breachChatSchema = z.object({
+  message: z.string().min(1).max(500),
+}).strict();
+
+round2Router.post(
+  '/challenges/:order/breach-chat',
+  authMiddleware,
+  requireActiveTeam(),
+  interrogateFloodLimiter,
+  validateBody(breachChatSchema),
+  async (req, res, next) => {
+    try {
+      const challengeOrder = Number(req.params.order);
+      if (!Number.isInteger(challengeOrder) || challengeOrder < 1 || challengeOrder > 5) {
+        return res.status(400).json({ error: 'INVALID_CHALLENGE_ORDER' });
+      }
+      const out = await sendChallengeBreachChat({
+        teamId: req.auth!.teamId!,
+        userId: req.auth!.userId,
+        challengeOrder,
+        message: req.body.message,
+      });
+      res.json(out);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+round2Router.post(
+  '/challenges/:order/breach-hint',
+  authMiddleware,
+  requireActiveTeam(),
+  async (req, res, next) => {
+    try {
+      const challengeOrder = Number(req.params.order);
+      if (!Number.isInteger(challengeOrder) || challengeOrder < 1 || challengeOrder > 5) {
+        return res.status(400).json({ error: 'INVALID_CHALLENGE_ORDER' });
+      }
+      const out = await unlockChallengeBreachHint({
+        teamId: req.auth!.teamId!,
+        userId: req.auth!.userId,
+        challengeOrder,
       });
       res.json(out);
     } catch (err) {

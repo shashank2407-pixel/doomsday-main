@@ -21,6 +21,7 @@ import {
   Save,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Users,
   ZoomIn,
   ZoomOut,
@@ -30,7 +31,7 @@ import { ConfirmModal } from '../../components/ConfirmModal';
 import { CountdownBadge } from '../../components/CountdownBadge';
 import { EventSnapshot } from '../../hooks/useEventStream';
 
-type WorkspaceTab = 'briefing' | 'case1' | 'case2' | 'case3' | 'case4' | 'case5' | 'review';
+type WorkspaceTab = 'briefing' | 'triage' | 'case1' | 'case2' | 'case3' | 'case4' | 'case5' | 'review';
 
 interface BureauWorkspacePayload {
   round: { id: number; title: string; tagline: string; status: string };
@@ -156,6 +157,16 @@ export const Round3ForensicsLab: React.FC<{
   const [error, setError] = useState<string>('');
   const [notice, setNotice] = useState<string>('');
 
+  // Restored Original 10-Image AUTHENTIC vs COMPROMISED Triage State (/round3/dossiers)
+  const [triageDossiers, setTriageDossiers] = useState<any[]>([]);
+  const [triageImages, setTriageImages] = useState<any[]>([]);
+  const [triageAnswers, setTriageAnswers] = useState<Record<string, any>>({});
+  const [triageSubmission, setTriageSubmission] = useState<any>(null);
+  const [selectedTriageId, setSelectedTriageId] = useState<string>('');
+  const [triageLockConfirm, setTriageLockConfirm] = useState<boolean>(false);
+  const [triageLocking, setTriageLocking] = useState<boolean>(false);
+  const [triageFilterDossier, setTriageFilterDossier] = useState<string>('ALL');
+
   const syncFromServer = useCallback((payload: BureauWorkspacePayload, forceOverwrite = false) => {
     setData(payload);
     const w = payload.workspace;
@@ -192,8 +203,30 @@ export const Round3ForensicsLab: React.FC<{
 
   const loadWorkspace = useCallback(async (forceOverwrite = false) => {
     try {
-      const res = await apiRequest<BureauWorkspacePayload>('/round3/bureau/workspace');
+      const [res, dosRes] = await Promise.all([
+        apiRequest<BureauWorkspacePayload>('/round3/bureau/workspace'),
+        apiRequest<{ submission: any; dossiers: any[]; images: any[]; answers: any[] }>('/round3/dossiers').catch(() => null),
+      ]);
       syncFromServer(res, forceOverwrite);
+      if (dosRes) {
+        setTriageSubmission(dosRes.submission ?? null);
+        setTriageDossiers(dosRes.dossiers ?? []);
+        setTriageImages(dosRes.images ?? []);
+        setSelectedTriageId((prev) => prev || dosRes.images?.[0]?.id || '');
+        if (forceOverwrite) {
+          const map: Record<string, any> = {};
+          for (const a of dosRes.answers ?? []) map[a.image_id] = a;
+          setTriageAnswers(map);
+        } else {
+          setTriageAnswers((prev) => {
+            const next = { ...prev };
+            for (const a of dosRes.answers ?? []) {
+              if (!next[a.image_id]?.selected_classification) next[a.image_id] = a;
+            }
+            return next;
+          });
+        }
+      }
     } catch (err) {
       if (err instanceof ApiError && err.code !== 'ROUND_NOT_ACTIVE') {
         setError(err.message);
@@ -299,11 +332,69 @@ export const Round3ForensicsLab: React.FC<{
     }
   };
 
+  const saveTriageDraft = async (imageId: string, updated: any) => {
+    setTriageAnswers((prev) => ({ ...prev, [imageId]: updated }));
+    if (triageSubmission?.status === 'LOCKED' || isLocked || !updated.selected_classification) return;
+    setError('');
+    setSaveIndicator('SAVING');
+    try {
+      await apiRequest(`/round3/drafts/${imageId}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          selectedClassification: updated.selected_classification,
+          selectedCategory: updated.selected_category || undefined,
+          anomalyDescription: updated.anomaly_description || undefined,
+          contradictionExplanation: updated.contradiction_explanation || undefined,
+        }),
+      });
+      setSaveIndicator('SAVED');
+    } catch (err) {
+      setSaveIndicator('FAILED');
+      setError(err instanceof ApiError ? err.message : 'Unable to save image classification draft.');
+    }
+  };
+
+  const lockTriageSubmission = async () => {
+    if (triageLocking || triageSubmission?.status === 'LOCKED') return;
+    setError('');
+    setTriageLocking(true);
+    try {
+      for (const [imgId, ans] of Object.entries(triageAnswers)) {
+        if (ans?.selected_classification) {
+          await apiRequest(`/round3/drafts/${imgId}`, {
+            method: 'PUT',
+            body: JSON.stringify({
+              selectedClassification: ans.selected_classification,
+              selectedCategory: ans.selected_category || undefined,
+              anomalyDescription: ans.anomaly_description || undefined,
+              contradictionExplanation: ans.contradiction_explanation || undefined,
+            }),
+          });
+        }
+      }
+      const receipt = await apiRequest<{ lockedAt: string; sha256: string }>('/round3/lock', {
+        method: 'POST',
+        idempotencyKey: crypto.randomUUID(),
+      });
+      setTriageSubmission({ status: 'LOCKED', locked_at: receipt.lockedAt, payload_sha256: receipt.sha256 });
+      setTriageLockConfirm(false);
+      setNotice('10-Image Forensic Triage sealed and auto-scored!');
+    } catch (err) {
+      setTriageLockConfirm(false);
+      setError(err instanceof ApiError ? err.message : 'Failed to seal 10-image triage.');
+    } finally {
+      setTriageLocking(false);
+    }
+  };
+
   const handleFinalSubmit = async () => {
     if (submitting || isLocked) return;
     setError('');
     setSubmitting(true);
     try {
+      if (triageSubmission?.status !== 'LOCKED' && Object.values(triageAnswers).some((a) => Boolean(a?.selected_classification))) {
+        await apiRequest('/round3/lock', { method: 'POST', idempotencyKey: crypto.randomUUID() }).catch(() => {});
+      }
       const res = await apiRequest<{ receipt: any }>('/round3/bureau/submit', {
         method: 'POST',
         idempotencyKey: crypto.randomUUID(),
@@ -365,6 +456,16 @@ export const Round3ForensicsLab: React.FC<{
   const caseMeta = (num: number) => data.cases.find((c) => c.caseNumber === num);
   const activeCaseNumForAi = tab.startsWith('case') ? Number(tab.slice(4)) : 1;
   const currentAiHistory = data.privateAiHistory.filter((h) => h.caseNumber === activeCaseNumForAi);
+  const triageClassifiedCount = triageImages.filter((i) => Boolean(triageAnswers[i.id]?.selected_classification)).length;
+  const visibleTriageImages = triageFilterDossier === 'ALL' ? triageImages : triageImages.filter((i) => i.dossier_id === triageFilterDossier);
+  const activeTriageImg = triageImages.find((i) => i.id === selectedTriageId) ?? visibleTriageImages[0] ?? null;
+  const activeTriageAns = (activeTriageImg ? triageAnswers[activeTriageImg.id] : null) ?? {
+    selected_classification: '',
+    selected_category: '',
+    anomaly_description: '',
+    contradiction_explanation: '',
+  };
+  const isTriageLocked = triageSubmission?.status === 'LOCKED' || isLocked;
 
   return (
     <div className="space-y-4">
@@ -435,16 +536,22 @@ export const Round3ForensicsLab: React.FC<{
         </div>
       </div>
 
-      {/* Advisory 7-Phase Navigation (All Cases Always Accessible) */}
+      {/* Advisory Phase Navigation (10-Image Triage + 5 Bureau Cases Always Accessible) */}
       <div className="command-surface rounded-xl border border-slateborder p-2.5 flex flex-wrap items-center gap-2">
         {[
-          { key: 'briefing' as WorkspaceTab, label: 'Briefing', sec: data.settings.phasePacingSeconds.briefing },
-          { key: 'case1' as WorkspaceTab, label: 'Case 1 • Visual', sec: data.settings.phasePacingSeconds.case1, dirty: dirtySections.case1, done: Boolean(c1.verdict && c1.explanation) },
-          { key: 'case2' as WorkspaceTab, label: 'Case 2 • Sources', sec: data.settings.phasePacingSeconds.case2, dirty: dirtySections.case2, done: Object.keys(c2.classifications ?? {}).length === 5 },
-          { key: 'case3' as WorkspaceTab, label: 'Case 3 • Timeline', sec: data.settings.phasePacingSeconds.case3, dirty: dirtySections.case3, done: Boolean(c3.temporalInconsistency) },
-          { key: 'case4' as WorkspaceTab, label: 'Case 4 • Witnesses', sec: data.settings.phasePacingSeconds.case4, dirty: dirtySections.case4, done: Object.keys(c4.classifications ?? {}).length === 4 },
-          { key: 'case5' as WorkspaceTab, label: 'Case 5 • Final Report', sec: data.settings.phasePacingSeconds.case5, dirty: dirtySections.case5, done: Boolean(c5.overallConclusion && case5RefStatus.validCount >= 4) },
-          { key: 'review' as WorkspaceTab, label: 'Final Review & Lock', sec: data.settings.phasePacingSeconds.review },
+          { key: 'briefing' as WorkspaceTab, label: 'Briefing', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.briefing ?? 120) / 60)}m` },
+          {
+            key: 'triage' as WorkspaceTab,
+            label: `10-Image Triage (${triageClassifiedCount}/${triageImages.length || 10})`,
+            sub: triageSubmission?.status === 'LOCKED' ? 'SEALED ✓' : 'Authentic vs Compromised',
+            done: triageImages.length > 0 && triageClassifiedCount === triageImages.length,
+          },
+          { key: 'case1' as WorkspaceTab, label: 'Case 1 • Overlay', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.case1 ?? 360) / 60)}m`, dirty: dirtySections.case1, done: Boolean(c1.verdict && c1.explanation) },
+          { key: 'case2' as WorkspaceTab, label: 'Case 2 • Sources', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.case2 ?? 300) / 60)}m`, dirty: dirtySections.case2, done: Object.keys(c2.classifications ?? {}).length === 5 },
+          { key: 'case3' as WorkspaceTab, label: 'Case 3 • Timeline', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.case3 ?? 360) / 60)}m`, dirty: dirtySections.case3, done: Boolean(c3.temporalInconsistency) },
+          { key: 'case4' as WorkspaceTab, label: 'Case 4 • Witnesses', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.case4 ?? 300) / 60)}m`, dirty: dirtySections.case4, done: Object.keys(c4.classifications ?? {}).length === 4 },
+          { key: 'case5' as WorkspaceTab, label: 'Case 5 • Final Report', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.case5 ?? 240) / 60)}m`, dirty: dirtySections.case5, done: Boolean(c5.overallConclusion && case5RefStatus.validCount >= 4) },
+          { key: 'review' as WorkspaceTab, label: 'Final Review & Lock', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.review ?? 120) / 60)}m` },
         ].map((item) => (
           <button
             key={item.key}
@@ -463,7 +570,7 @@ export const Round3ForensicsLab: React.FC<{
               <span>{item.label}</span>
               {item.dirty && <span className="text-amber-300">*</span>}
             </div>
-            <p className="text-[9px] text-slate-400">Suggested: {Math.round((item.sec ?? 300) / 60)}m</p>
+            <p className="text-[9px] text-slate-400">{item.sub}</p>
           </button>
         ))}
       </div>
@@ -548,13 +655,240 @@ export const Round3ForensicsLab: React.FC<{
                   <p className="text-slate-300 mt-1">No grace period (`server_received_at &lt;= round_closes_at`). Saved work auto-locks as partial snapshot if unsubmitted at expiry.</p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setTab('case1')}
-                className="rounded-lg bg-purple-600 px-5 py-2.5 font-mono text-xs font-bold uppercase text-white hover:bg-purple-500"
-              >
-                Begin Case 1 • Visual Forensics
-              </button>
+              <div className="flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  onClick={() => setTab('triage')}
+                  className="rounded-lg bg-avengergold px-5 py-2.5 font-mono text-xs font-black uppercase text-obsidian hover:bg-amber-300"
+                >
+                  Begin Part I • 10-Image Triage ({triageClassifiedCount}/{triageImages.length || 10})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('case1')}
+                  className="rounded-lg bg-purple-600 px-5 py-2.5 font-mono text-xs font-bold uppercase text-white hover:bg-purple-500"
+                >
+                  Open Case 1 • Visual Overlay Lab
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* PART I — RESTORED 10-IMAGE AUTHENTIC VS COMPROMISED CLASSIFICATION */}
+          {tab === 'triage' && (
+            <div className="space-y-4">
+              <div className="command-surface rounded-2xl border border-purple-400/50 p-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="font-mono text-[11px] font-bold uppercase text-avengergold">
+                    PART I • ARCHIVE TRIAGE ({triageClassifiedCount} / {triageImages.length} CLASSIFIED)
+                  </p>
+                  <h3 className="font-display text-lg font-bold text-white">
+                    Inspect All {triageImages.length} Images — Classify AUTHENTIC vs COMPROMISED
+                  </h3>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={triageFilterDossier}
+                    onChange={(e) => setTriageFilterDossier(e.target.value)}
+                    className="rounded border border-slateborder bg-[#070A14] px-2.5 py-1.5 font-mono text-xs text-white"
+                  >
+                    <option value="ALL">All Archives ({triageImages.length})</option>
+                    {triageDossiers.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.code} — {d.title}
+                      </option>
+                    ))}
+                  </select>
+                  {triageSubmission?.status === 'LOCKED' ? (
+                    <span className="inline-flex items-center gap-1 rounded border border-latveria bg-latveria/20 px-3 py-1.5 font-mono text-xs font-bold text-emerald-100">
+                      <Lock className="h-3.5 w-3.5" /> 10-Image Triage Sealed
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={triageClassifiedCount === 0 || isTriageLocked}
+                      onClick={() => setTriageLockConfirm(true)}
+                      className="inline-flex items-center gap-1.5 rounded bg-latveria px-3.5 py-1.5 font-mono text-xs font-black text-obsidian hover:bg-emerald-400 disabled:opacity-45"
+                    >
+                      <Lock className="h-3.5 w-3.5" /> Lock Triage ({triageClassifiedCount}/{triageImages.length})
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {triageImages.length === 0 ? (
+                <div className="command-surface rounded-2xl border border-slateborder p-8 text-center text-xs text-slate-300">
+                  No 10-image dossier records are currently loaded. Ask an Admin to sync the Round 3 10-Image Archive in CMS.
+                </div>
+              ) : (
+                <>
+                  {/* 10-Image Filmstrip Selector Grid */}
+                  <div className="command-surface rounded-2xl border border-slateborder p-3 grid grid-cols-2 sm:grid-cols-5 gap-2">
+                    {visibleTriageImages.map((img) => {
+                      const cls = triageAnswers[img.id]?.selected_classification;
+                      const isActive = activeTriageImg?.id === img.id;
+                      return (
+                        <button
+                          key={img.id}
+                          type="button"
+                          onClick={() => setSelectedTriageId(img.id)}
+                          className={`rounded-xl border p-2 text-left font-mono text-[11px] transition ${
+                            isActive
+                              ? 'border-avengergold bg-avengergold/15 text-white ring-1 ring-avengergold'
+                              : cls === 'AUTHENTIC'
+                              ? 'border-latveria/60 bg-latveria/10 text-emerald-100'
+                              : cls === 'COMPROMISED'
+                              ? 'border-crimson/60 bg-crimson/15 text-red-100'
+                              : 'border-slateborder bg-[#070A14] text-slate-300 hover:border-slate-500'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1 font-bold">
+                            <span>{img.display_code}</span>
+                            <span>
+                              {cls === 'AUTHENTIC' ? 'AUTH ✓' : cls === 'COMPROMISED' ? 'COMP !' : 'PENDING'}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Active Image Zoom/Pan Inspector & Classification Controls */}
+                  {activeTriageImg && (
+                    <div className="grid gap-4 lg:grid-cols-12">
+                      <div className="command-surface rounded-2xl border border-slateborder p-4 space-y-3 lg:col-span-8">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
+                          <span className="font-bold text-avengergold">
+                            EVIDENCE {activeTriageImg.display_code}
+                          </span>
+                          <span className="text-slate-400">Zoom, pan &amp; check clocks, reflections, geometry &amp; seals</span>
+                        </div>
+                        <TransformWrapper key={activeTriageImg.id}>
+                          {({ zoomIn, zoomOut, resetTransform }) => (
+                            <div className="space-y-2">
+                              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                                <button type="button" onClick={() => zoomIn()} className="inline-flex items-center gap-1 rounded border border-slateborder bg-[#070A14] px-2.5 py-1 text-slate-200"><ZoomIn className="h-3.5 w-3.5" /> Zoom In</button>
+                                <button type="button" onClick={() => zoomOut()} className="inline-flex items-center gap-1 rounded border border-slateborder bg-[#070A14] px-2.5 py-1 text-slate-200"><ZoomOut className="h-3.5 w-3.5" /> Zoom Out</button>
+                                <button type="button" onClick={() => resetTransform()} className="inline-flex items-center gap-1 rounded border border-slateborder bg-[#070A14] px-2.5 py-1 text-slate-200"><RotateCcw className="h-3.5 w-3.5" /> Reset</button>
+                              </div>
+                              <TransformComponent wrapperStyle={{ width: '100%' }}>
+                                <img
+                                  src={`/api/v1/media/private/${activeTriageImg.competition_asset_id}`}
+                                  alt={activeTriageImg.display_code}
+                                  className="w-full rounded-lg border border-slateborder bg-black"
+                                />
+                              </TransformComponent>
+                            </div>
+                          )}
+                        </TransformWrapper>
+                      </div>
+
+                      <div className="command-surface rounded-2xl border border-slateborder p-5 space-y-4 lg:col-span-4 text-xs">
+                        <div className="border-b border-slateborder pb-2.5">
+                          <p className="font-mono text-[10px] font-bold uppercase tracking-widest text-purple-300">
+                            CLASSIFICATION VERDICT ({activeTriageImg.display_code})
+                          </p>
+                          <h4 className="font-display text-base font-bold text-white">Authentic or Compromised?</h4>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          {(['AUTHENTIC', 'COMPROMISED'] as const).map((cls) => {
+                            const selected = activeTriageAns.selected_classification === cls;
+                            return (
+                              <button
+                                key={cls}
+                                type="button"
+                                disabled={isTriageLocked}
+                                onClick={() => void saveTriageDraft(activeTriageImg.id, { ...activeTriageAns, selected_classification: cls })}
+                                className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-3 font-mono font-bold transition disabled:opacity-55 ${
+                                  selected
+                                    ? cls === 'AUTHENTIC'
+                                      ? 'border-latveria bg-latveria/20 text-[#ECFDF5]'
+                                      : 'border-crimson bg-crimson/25 text-[#FFE4E6]'
+                                    : 'border-slateborder bg-[#070A14] text-slate-200 hover:border-slate-400'
+                                }`}
+                              >
+                                {cls === 'AUTHENTIC' ? <ShieldCheck className="h-4 w-4" /> : <ShieldAlert className="h-4 w-4" />}
+                                {cls}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {activeTriageAns.selected_classification === 'COMPROMISED' && (
+                          <div className="space-y-3">
+                            <label className="block space-y-1">
+                              <span className="font-mono text-[10px] uppercase text-slate-300">Anomaly Observed (Optional Note)</span>
+                              <textarea
+                                rows={3}
+                                disabled={isTriageLocked}
+                                maxLength={300}
+                                value={activeTriageAns.anomaly_description ?? ''}
+                                onChange={(e) =>
+                                  setTriageAnswers((p) => ({
+                                    ...p,
+                                    [activeTriageImg.id]: { ...activeTriageAns, anomaly_description: e.target.value },
+                                  }))
+                                }
+                                onBlur={() => void saveTriageDraft(activeTriageImg.id, activeTriageAns)}
+                                placeholder="Describe what looks altered or inconsistent..."
+                                className="w-full rounded-lg border border-slateborder bg-[#070A14] p-2.5 text-white"
+                              />
+                            </label>
+                            {activeTriageImg.requires_explanation && (
+                              <label className="block space-y-1">
+                                <span className="font-mono text-[10px] uppercase text-slate-300">Why It Is Impossible / Tampered</span>
+                                <textarea
+                                  rows={2}
+                                  disabled={isTriageLocked}
+                                  maxLength={400}
+                                  value={activeTriageAns.contradiction_explanation ?? ''}
+                                  onChange={(e) =>
+                                    setTriageAnswers((p) => ({
+                                      ...p,
+                                      [activeTriageImg.id]: { ...activeTriageAns, contradiction_explanation: e.target.value },
+                                    }))
+                                  }
+                                  onBlur={() => void saveTriageDraft(activeTriageImg.id, activeTriageAns)}
+                                  placeholder="Explain the contradiction (clock, lighting, geometry)..."
+                                  className="w-full rounded-lg border border-slateborder bg-[#070A14] p-2.5 text-white"
+                                />
+                              </label>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex justify-between gap-2 pt-2 border-t border-slateborder">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const idx = visibleTriageImages.findIndex((i) => i.id === activeTriageImg.id);
+                              if (idx > 0) setSelectedTriageId(visibleTriageImages[idx - 1].id);
+                            }}
+                            disabled={visibleTriageImages.findIndex((i) => i.id === activeTriageImg.id) <= 0}
+                            className="rounded border border-slateborder px-3 py-1.5 font-mono text-slate-200 disabled:opacity-40"
+                          >
+                            Prev
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const idx = visibleTriageImages.findIndex((i) => i.id === activeTriageImg.id);
+                              if (idx < visibleTriageImages.length - 1) setSelectedTriageId(visibleTriageImages[idx + 1].id);
+                              else setTab('case1');
+                            }}
+                            className="rounded bg-avengergold px-3.5 py-1.5 font-mono font-bold text-obsidian"
+                          >
+                            {visibleTriageImages.findIndex((i) => i.id === activeTriageImg.id) < visibleTriageImages.length - 1
+                              ? 'Next Image'
+                              : 'Proceed to Case 1 Overlay'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           )}
 
@@ -1171,6 +1505,17 @@ export const Round3ForensicsLab: React.FC<{
         busy={submitting}
         onConfirm={() => void handleFinalSubmit()}
         onCancel={() => setConfirmSubmitOpen(false)}
+      />
+
+      <ConfirmModal
+        open={triageLockConfirm}
+        tone="gold"
+        busy={triageLocking}
+        title="Seal All 10-Image Triage Classifications?"
+        description={`You classified ${triageClassifiedCount} of ${triageImages.length} archive images. Once sealed, classifications are locked and scored automatically for Judges.`}
+        confirmLabel="Confirm & Lock Triage"
+        onConfirm={() => void lockTriageSubmission()}
+        onCancel={() => setTriageLockConfirm(false)}
       />
     </div>
   );

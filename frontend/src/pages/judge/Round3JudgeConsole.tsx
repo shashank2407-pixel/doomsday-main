@@ -7,6 +7,8 @@ export const Round3JudgeConsole: React.FC<{ onNotice?: (m: string) => void; onEr
   onError,
 }) => {
   const [list, setList] = useState<any[]>([]);
+  const [dossierSummary, setDossierSummary] = useState<{ totalImages: number; maxClassificationScore: number; submissions: any[] } | null>(null);
+  const [viewMode, setViewMode] = useState<'BUREAU' | 'TRIAGE'>('BUREAU');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<any | null>(null);
   const [freeScores, setFreeScores] = useState<Record<string, number>>({});
@@ -16,8 +18,12 @@ export const Round3JudgeConsole: React.FC<{ onNotice?: (m: string) => void; onEr
 
   const loadList = useCallback(async () => {
     try {
-      const res = await apiRequest<{ submissions: any[] }>('/round3/judge/bureau/submissions');
+      const [res, dosRes] = await Promise.all([
+        apiRequest<{ submissions: any[] }>('/round3/judge/bureau/submissions'),
+        apiRequest<{ totalImages: number; maxClassificationScore: number; submissions: any[] }>('/round3/judge/dossier-summary').catch(() => null),
+      ]);
       setList(res.submissions ?? []);
+      if (dosRes) setDossierSummary(dosRes);
     } catch {
       // ignore initial
     }
@@ -78,16 +84,72 @@ export const Round3JudgeConsole: React.FC<{ onNotice?: (m: string) => void; onEr
 
   return (
     <div className="space-y-4">
-      <div className="command-surface rounded-2xl border border-purple-400/50 p-5">
-        <h2 className="font-display text-lg font-bold uppercase text-purple-200">
-          Round 3 — Avengers Intelligence Bureau Judge Evaluation Desk
-        </h2>
-        <p className="text-xs text-slate-300 mt-1">
-          Layer A (52 deterministic pts) auto-scored reproducibly from case keys &amp; pairwise math. Review Layer B (48 reasoning pts) with async provisional AI suggestions, conflict protection, and audit trail.
-        </p>
+      <div className="command-surface rounded-2xl border border-purple-400/50 p-5 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="font-display text-lg font-bold uppercase text-purple-200">
+            Round 3 — Avengers Intelligence Bureau Judge Evaluation Desk
+          </h2>
+          <p className="text-xs text-slate-300 mt-1">
+            Review both Part I (10-Image Triage classifications, 40 pts auto-graded) and Part II (Cases 1–5 Overlay &amp; Bureau Forensics, 100 pts).
+          </p>
+        </div>
+        <div className="flex rounded-lg border border-slateborder bg-[#070A14] p-1 font-mono text-xs">
+          <button
+            type="button"
+            onClick={() => setViewMode('BUREAU')}
+            className={`rounded px-3 py-1 font-bold ${viewMode === 'BUREAU' ? 'bg-purple-500 text-white' : 'text-slate-300'}`}
+          >
+            Part II: Cases 1–5 Overlay ({list.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('TRIAGE')}
+            className={`rounded px-3 py-1 font-bold ${viewMode === 'TRIAGE' ? 'bg-avengergold text-obsidian' : 'text-slate-300'}`}
+          >
+            Part I: 10-Image Triage ({dossierSummary?.submissions.length ?? 0})
+          </button>
+        </div>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-12">
+      {viewMode === 'TRIAGE' && (
+        <div className="command-surface rounded-2xl border border-avengergold/45 p-5 space-y-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-mono font-bold text-avengergold">
+              PART I — 10-IMAGE AUTHENTIC vs COMPROMISED TRIAGE ({dossierSummary?.totalImages ?? 0} Active Records • Max {dossierSummary?.maxClassificationScore ?? 40} Pts)
+            </span>
+          </div>
+          {!dossierSummary || dossierSummary.submissions.length === 0 ? (
+            <p className="text-slate-300">No squads have saved 10-image triage classifications yet.</p>
+          ) : (
+            <div className="space-y-3">
+              {dossierSummary.submissions.map((sub) => (
+                <details key={sub.submissionId} className="rounded-xl border border-slateborder bg-[#070A14] p-3.5 space-y-2">
+                  <summary className="cursor-pointer flex flex-wrap items-center justify-between gap-2 font-mono font-bold">
+                    <span className="text-white">{sub.teamCode} — {sub.teamName} ({sub.status})</span>
+                    <span className="text-latveria">
+                      {sub.correctCount}/{sub.answeredCount} Accurate ({sub.earnedClassificationPts}/{dossierSummary.maxClassificationScore} pts)
+                    </span>
+                  </summary>
+                  <div className="pt-2 grid gap-2 sm:grid-cols-2">
+                    {sub.items.map((it: any) => (
+                      <div key={it.imageId} className={`rounded border p-2.5 space-y-1 ${it.isCorrect ? 'border-latveria/50 bg-latveria/10' : 'border-crimson/50 bg-crimson/10'}`}>
+                        <div className="flex justify-between font-mono font-bold">
+                          <span>{it.displayCode}: Squad picked {it.selectedClassification}</span>
+                          <span>Key: {it.correctClassification} ({it.earnedPts}/{it.maxPts})</span>
+                        </div>
+                        {it.canonicalDescription && <p className="text-slate-300">Judge Note: {it.canonicalDescription}</p>}
+                        {it.anomalyDescription && <p className="text-sky-200">Squad Note: {it.anomalyDescription}</p>}
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {viewMode === 'BUREAU' && <div className="grid gap-4 lg:grid-cols-12">
         <div className="lg:col-span-4 command-surface rounded-2xl border border-slateborder p-4 space-y-2 max-h-[760px] overflow-y-auto">
           <p className="font-mono text-xs font-bold text-slate-300">SUBMISSIONS ({list.length})</p>
           {list.map((s) => (
@@ -251,7 +313,7 @@ export const Round3JudgeConsole: React.FC<{ onNotice?: (m: string) => void; onEr
             </div>
           )}
         </div>
-      </div>
+      </div>}
     </div>
   );
 };

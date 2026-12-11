@@ -6,6 +6,7 @@ import { authMiddleware } from '../middleware/authMiddleware';
 import { requireActiveTeam, requireApiOnboarding, requireRole } from '../middleware/rbacMiddleware';
 import { validateBody } from '../middleware/validateMiddleware';
 import {
+  getRound3JudgeDossierSummary,
   getRound3ParticipantDossiers,
   lockRound3Submission,
   recomputeRound3Totals,
@@ -63,6 +64,15 @@ round3Router.post('/lock', authMiddleware, requireActiveTeam(), async (req, res,
       idempotencyKey,
     });
     res.json(receipt);
+  } catch (err) {
+    next(err);
+  }
+});
+
+round3Router.get('/judge/dossier-summary', authMiddleware, requireRole(['JUDGE']), async (_req, res, next) => {
+  try {
+    const data = await getRound3JudgeDossierSummary();
+    res.json(data);
   } catch (err) {
     next(err);
   }

@@ -145,7 +145,7 @@ export const Round3CmsPanel: React.FC<{ onNotice: (m: string) => void; onError: 
         ))}
       </div>
 
-      {/* Accelerated Testing Mode Controls */}
+      {/* Accelerated Testing Mode + 10-Image Classification Archive Controls */}
       <div className="rounded border border-amber-400/50 bg-amber-500/10 p-3 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
         <div className="flex items-center gap-2">
           <Zap className="h-4 w-4 text-amber-300" />
@@ -155,6 +155,20 @@ export const Round3CmsPanel: React.FC<{ onNotice: (m: string) => void; onError: 
           <input type="number" min={5} max={600} value={testDuration} onChange={(e) => setTestDuration(Number(e.target.value || 30))} className="w-20 rounded border border-slateborder bg-obsidian px-2 py-1 text-white" />
           <button type="button" onClick={() => void toggleTestMode(true, false)} className="rounded bg-amber-500 px-2.5 py-1 font-bold text-obsidian">Enable Test Mode</button>
           <button type="button" onClick={() => void toggleTestMode(false, true)} className="rounded border border-slateborder bg-obsidian px-2.5 py-1 text-slate-200">Disable &amp; Clear Test Runs</button>
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                const res = await apiRequest<{ imageCount: number }>('/admin/round3/restore-default-archive', { method: 'POST' });
+                onNotice(`Round 3 10-image AUTHENTIC vs COMPROMISED triage archive synced (${res.imageCount} active records).`);
+              } catch (err) {
+                onError(err instanceof ApiError ? err.message : 'Failed to sync 10-image archive.');
+              }
+            }}
+            className="rounded border border-purple-400/70 bg-purple-500/20 px-2.5 py-1 font-bold text-purple-100 hover:bg-purple-500/35"
+          >
+            Seed / Sync 10-Image Triage Archive
+          </button>
         </div>
       </div>
     </form>

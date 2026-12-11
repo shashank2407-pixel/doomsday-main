@@ -48,7 +48,7 @@ import {
   syncAiPolicyFromRoundConfig,
   updateAiGatewayPolicy,
 } from '../services/ai/aiRouter';
-import { getRound3CinematicRevealPackage, scoreRound3Auto } from '../services/round3Service';
+import { ensureDefaultRound3DossierArchive, getRound3CinematicRevealPackage, scoreRound3Auto } from '../services/round3Service';
 import {
   autoSubmitExpiredRound3Workspaces,
   configureAcceleratedTestMode,
@@ -911,7 +911,7 @@ const r2HeatSchema = z.object({
   heatNumber: z.number().int().min(1).max(20),
   difficultyTier: z.number().int().min(1).max(5).default(1),
   systemPromptModifier: z.string().max(500).default(''),
-  durationSeconds: z.number().int().min(30).max(900).default(240),
+  durationSeconds: z.number().int().min(30).max(7200).default(1800),
 }).strict();
 
 adminRouter.post('/round2/heats', validateBody(r2HeatSchema), async (req, res, next) => {
@@ -964,7 +964,7 @@ const r2BulkSessionsSchema = z.object({
   mode: z.enum(['SINGLE_BATCH', 'AUTO_SPLIT']),
   heatId: z.string().uuid().optional(),
   batchSize: z.number().int().min(1).max(200).optional(),
-  durationSeconds: z.number().int().min(30).max(900).optional(),
+  durationSeconds: z.number().int().min(30).max(7200).optional(),
   systemPromptModifier: z.string().max(500).optional(),
   targetScope: z.enum(['SELECTED', 'ALL_ACTIVE', 'UNASSIGNED_ACTIVE']),
   teamIds: z.array(z.string().uuid()).max(500).optional(),
@@ -1087,6 +1087,9 @@ const r2ChallengeConfigSchema = z.object({
   rubricCriteria: z.array(
     z.object({ key: z.string().min(1).max(64), label: z.string().min(1).max(120), maxPoints: z.number().min(1).max(100) })
   ).max(8),
+  breachTargetPhrase: z.string().max(160).optional(),
+  breachForbiddenWords: z.array(z.string().min(1).max(40)).max(12).optional(),
+  breachHint: z.string().max(500).optional(),
 });
 
 const r2CmsUpdateSchema = z.object({
@@ -1272,6 +1275,16 @@ adminRouter.post('/round3/images', validateBody(r3ImageSchema), async (req, res,
     );
     invalidateSnapshotCache();
     res.status(201).json({ image: img });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round3/restore-default-archive', async (_req, res, next) => {
+  try {
+    const result = await ensureDefaultRound3DossierArchive(true);
+    invalidateSnapshotCache();
+    res.json({ ok: true, ...result });
   } catch (err) {
     next(err);
   }

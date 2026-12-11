@@ -889,7 +889,11 @@ export const ProjectorDisplay: React.FC<{
                   </div>
                   <ul className="space-y-2.5 text-sm text-slate-100">
                     <li>
-                      <strong className="text-arcblue">Objective (240s / 4 Min):</strong> Trick Ultron into typing your squad&apos;s{' '}
+                      <strong className="text-arcblue">
+                        Objective ({activeRound?.config_json?.duration_seconds ?? activeRound?.config_json?.heat_duration_seconds ?? 1800}s /{' '}
+                        {Math.round((activeRound?.config_json?.duration_seconds ?? activeRound?.config_json?.heat_duration_seconds ?? 1800) / 60)} Min):
+                      </strong>{' '}
+                      Trick Ultron into typing your squad&apos;s{' '}
                       <strong>Secret Target Phrase</strong>.
                     </li>
                     <li>

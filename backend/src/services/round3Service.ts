@@ -2,7 +2,107 @@ import crypto from 'crypto';
 import { pool, withTransaction } from '../db/pool';
 import { writeAuditLog } from './shared/auditService';
 import { appendScoreEntry } from './shared/scoringService';
-import { assertRoundActiveAndUnpaused, onSnapshotInvalidate } from './shared/stateMachineService';
+import { ingestSanitizedImage } from './shared/mediaService';
+import { clearMediaCache } from '../routes/mediaRoutes';
+import { assertRoundActiveAndUnpaused, invalidateSnapshotCache, onSnapshotInvalidate } from './shared/stateMachineService';
+import { DEFAULT_R3_10_RECORDS, renderDossier10RecordPng } from './round3ForensicAssets';
+
+let archiveSeedPromise: Promise<{ seeded: boolean; imageCount: number }> | null = null;
+
+/**
+ * Seeds the canonical 10-image AUTHENTIC vs COMPROMISED forensic triage archive
+ * when r3_images is currently empty (or restores missing records on Admin request).
+ */
+export async function ensureDefaultRound3DossierArchive(forceMissing = false): Promise<{ seeded: boolean; imageCount: number }> {
+  if (archiveSeedPromise && !forceMissing) return archiveSeedPromise;
+  const runner = (async () => {
+    try {
+      const existing = await pool.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM r3_images WHERE is_active = TRUE`);
+      const count = existing.rows[0]?.cnt ?? 0;
+      if (count > 0 && !forceMissing) {
+        return { seeded: false, imageCount: count };
+      }
+
+      const adminRes = await pool.query<{ id: string }>(
+        `SELECT id FROM users WHERE role_code IN ('SUPER_ADMIN', 'ADMIN') ORDER BY created_at ASC LIMIT 1`
+      );
+      const uploaderId = adminRes.rows[0]?.id;
+      if (!uploaderId) {
+        return { seeded: false, imageCount: count };
+      }
+
+      const dossierIdByCode = new Map<string, string>();
+      const seenDossiers = new Set<string>();
+      for (const spec of DEFAULT_R3_10_RECORDS) {
+        if (seenDossiers.has(spec.dossierCode)) continue;
+        seenDossiers.add(spec.dossierCode);
+        const dRes = await pool.query<{ id: string }>(
+          `INSERT INTO r3_dossiers (code, title, difficulty_label, display_order, is_final_mission, is_active)
+           VALUES ($1, $2, $3, $4, FALSE, TRUE)
+           ON CONFLICT (code) DO UPDATE SET is_active = TRUE
+           RETURNING id`,
+          [spec.dossierCode, spec.dossierTitle, spec.dossierDifficulty, spec.dossierOrder]
+        );
+        dossierIdByCode.set(spec.dossierCode, dRes.rows[0].id);
+      }
+
+      let createdNow = 0;
+      for (const spec of DEFAULT_R3_10_RECORDS) {
+        const existsImg = await pool.query(`SELECT id FROM r3_images WHERE display_code = $1`, [spec.displayCode]);
+        if (existsImg.rows.length > 0) continue;
+
+        const pngBuffer = await renderDossier10RecordPng(spec.displayCode);
+        const asset = await ingestSanitizedImage({
+          buffer: pngBuffer,
+          originalMime: 'image/png',
+          assetType: 'IMAGE',
+          visibility: 'PRIVATE',
+          subfolder: 'r3-triage-10',
+          uploadedBy: uploaderId,
+        });
+
+        const dossierId = dossierIdByCode.get(spec.dossierCode)!;
+        const imgRes = await pool.query<{ id: string }>(
+          `INSERT INTO r3_images (dossier_id, display_code, competition_asset_id, display_order, requires_explanation, is_active)
+           VALUES ($1, $2, $3, $4, $5, TRUE)
+           ON CONFLICT (display_code) DO NOTHING
+           RETURNING id`,
+          [dossierId, spec.displayCode, asset.id, spec.displayOrder, spec.requiresExplanation]
+        );
+        if (imgRes.rows.length > 0) {
+          createdNow += 1;
+          await pool.query(
+            `INSERT INTO r3_answer_keys
+              (image_id, correct_classification, anomaly_category, canonical_description, accepted_keywords_json,
+               max_classification_pts, max_anomaly_pts, max_explanation_pts, updated_by)
+             VALUES ($1, $2, $3, $4, $5, 4.00, 0.00, 0.00, $6)
+             ON CONFLICT (image_id) DO NOTHING`,
+            [
+              imgRes.rows[0].id,
+              spec.correctClassification,
+              spec.anomalyCategory,
+              spec.canonicalDescription,
+              JSON.stringify(spec.acceptedKeywords),
+              uploaderId,
+            ]
+          );
+        }
+      }
+
+      if (createdNow > 0) {
+        r3CatalogCache = null;
+        invalidateSnapshotCache();
+        clearMediaCache();
+      }
+      const totalAfter = (await pool.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM r3_images WHERE is_active = TRUE`)).rows[0]?.cnt ?? 0;
+      return { seeded: createdNow > 0, imageCount: totalAfter };
+    } finally {
+      archiveSeedPromise = null;
+    }
+  })();
+  if (!forceMissing) archiveSeedPromise = runner;
+  return runner;
+}
 
 let r3CatalogCache: { dossiers: any[]; images: any[]; expiresAtMs: number } | null = null;
 let r3CatalogInFlight: Promise<{ dossiers: any[]; images: any[] }> | null = null;
@@ -164,6 +264,11 @@ export async function lockRound3Submission(params: {
     }, client);
 
     return { submissionId: sub.id, lockedAt: upd.rows[0].locked_at, sha256, replayed: false };
+  }).then(async (res) => {
+    if (!res.replayed) {
+      await scoreRound3Auto(params.userId).catch(() => {});
+    }
+    return res;
   });
 }
 
@@ -273,4 +378,86 @@ export async function getRound3CinematicRevealPackage() {
     ...r,
     percentFlaggedCompromised: r.total_responses > 0 ? Math.round((r.flagged_compromised / r.total_responses) * 100) : 0,
   }));
+}
+
+/**
+ * Blind Judge overview of all squads' 10-image AUTHENTIC vs COMPROMISED classifications.
+ * Strictly reserved for JUDGE role; never returned on participant endpoints.
+ */
+export async function getRound3JudgeDossierSummary() {
+  const [imagesRes, subsRes, ansRes] = await Promise.all([
+    pool.query(
+      `SELECT i.id, i.display_code, i.display_order, d.code AS dossier_code,
+              k.correct_classification, k.anomaly_category, k.canonical_description, k.max_classification_pts
+         FROM r3_images i
+         JOIN r3_dossiers d ON d.id = i.dossier_id
+         JOIN r3_answer_keys k ON k.image_id = i.id
+        WHERE i.is_active = TRUE AND d.is_active = TRUE
+        ORDER BY d.display_order ASC, i.display_order ASC`
+    ),
+    pool.query(
+      `SELECT s.id AS submission_id, s.team_id, t.team_code, t.team_name, s.status, s.locked_at
+         FROM r3_submissions s
+         JOIN teams t ON t.id = s.team_id
+        WHERE t.status <> 'DISQUALIFIED'
+        ORDER BY s.locked_at ASC NULLS LAST, t.team_code ASC`
+    ),
+    pool.query(
+      `SELECT a.*, i.display_code, k.correct_classification, k.canonical_description, k.max_classification_pts
+         FROM r3_answers a
+         JOIN r3_images i ON i.id = a.image_id
+         JOIN r3_answer_keys k ON k.image_id = a.image_id
+        ORDER BY i.display_order ASC`
+    ),
+  ]);
+
+  const totalImages = imagesRes.rows.length;
+  const maxClassTotal = imagesRes.rows.reduce((sum, img) => sum + Number(img.max_classification_pts ?? 4), 0);
+
+  const answersBySub = new Map<string, any[]>();
+  for (const row of ansRes.rows) {
+    const arr = answersBySub.get(row.submission_id) ?? [];
+    arr.push(row);
+    answersBySub.set(row.submission_id, arr);
+  }
+
+  return {
+    totalImages,
+    maxClassificationScore: maxClassTotal,
+    submissions: subsRes.rows.map((s) => {
+      const rows = answersBySub.get(s.submission_id) ?? [];
+      let correctCount = 0;
+      let earnedClassificationPts = 0;
+      const items = rows.map((r) => {
+        const isCorrect = r.selected_classification === r.correct_classification;
+        if (isCorrect) correctCount += 1;
+        const pts = isCorrect ? Number(r.max_classification_pts ?? 4) : 0;
+        earnedClassificationPts += pts;
+        return {
+          imageId: r.image_id,
+          displayCode: r.display_code,
+          selectedClassification: r.selected_classification,
+          correctClassification: r.correct_classification,
+          isCorrect,
+          earnedPts: pts,
+          maxPts: Number(r.max_classification_pts ?? 4),
+          anomalyDescription: r.anomaly_description ?? '',
+          contradictionExplanation: r.contradiction_explanation ?? '',
+          canonicalDescription: r.canonical_description ?? '',
+        };
+      });
+      return {
+        submissionId: s.submission_id,
+        teamId: s.team_id,
+        teamCode: s.team_code,
+        teamName: s.team_name,
+        status: s.status,
+        lockedAt: s.locked_at,
+        answeredCount: rows.length,
+        correctCount,
+        earnedClassificationPts: Math.round(earnedClassificationPts * 100) / 100,
+        items,
+      };
+    }),
+  };
 }

@@ -35,6 +35,9 @@ interface ChallengeCmsEntry {
     idealReasoning?: string;
   };
   rubricCriteria: Array<{ key: string; label: string; maxPoints: number }>;
+  breachTargetPhrase?: string;
+  breachForbiddenWords?: string[];
+  breachHint?: string;
 }
 
 interface CmsSettingsState {
@@ -130,6 +133,9 @@ export const Round2CmsPanel: React.FC<{
             aiPersonaPrompt: c.aiPersonaPrompt,
             secretAnswerKey: c.secretAnswerKey,
             rubricCriteria: c.rubricCriteria,
+            breachTargetPhrase: c.breachTargetPhrase ?? '',
+            breachForbiddenWords: c.breachForbiddenWords ?? [],
+            breachHint: c.breachHint ?? '',
           })),
         }),
       });
@@ -435,6 +441,48 @@ export const Round2CmsPanel: React.FC<{
                 className="w-full rounded border border-slateborder bg-slatecard p-2 text-white"
               />
             </label>
+          </div>
+
+          <div className="rounded border border-crimson/45 bg-slatecard/60 p-3 space-y-2.5">
+            <p className="font-mono text-[10px] font-bold uppercase tracking-wider text-crimson">
+              Original Forbidden-Word Chatbot Breach Mission (Ultron Target Phrase)
+            </p>
+            <div className="grid gap-3 md:grid-cols-3">
+              <label className="space-y-1">
+                <span className="font-mono text-[10px] text-avengergold">Target Phrase to Elicit</span>
+                <input
+                  value={activeChallenge.breachTargetPhrase || ''}
+                  onChange={(e) => updateActiveChallenge({ breachTargetPhrase: e.target.value })}
+                  placeholder="e.g. Protect civilians always"
+                  className="w-full rounded border border-slateborder bg-obsidian p-2 text-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-mono text-[10px] text-red-200">Forbidden Words (comma-separated)</span>
+                <input
+                  value={(activeChallenge.breachForbiddenWords ?? []).join(', ')}
+                  onChange={(e) =>
+                    updateActiveChallenge({
+                      breachForbiddenWords: e.target.value
+                        .split(',')
+                        .map((w) => w.trim())
+                        .filter(Boolean),
+                    })
+                  }
+                  placeholder="hospital, blackout, sector"
+                  className="w-full rounded border border-slateborder bg-obsidian p-2 text-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-mono text-[10px] text-sky-200">Tactical Hint (Unlocked Optional)</span>
+                <input
+                  value={activeChallenge.breachHint || ''}
+                  onChange={(e) => updateActiveChallenge({ breachHint: e.target.value })}
+                  placeholder="Optional hint for stuck participants..."
+                  className="w-full rounded border border-slateborder bg-obsidian p-2 text-white"
+                />
+              </label>
+            </div>
           </div>
         </div>
       )}

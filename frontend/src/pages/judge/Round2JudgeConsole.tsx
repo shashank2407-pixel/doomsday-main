@@ -69,6 +69,23 @@ interface JudgeDetailResponse {
       injectionFlags: string[];
       createdAt: string;
     }>;
+    breachSummary?: {
+      targetPhrase: string;
+      forbiddenWords: string[];
+      status: string;
+      attemptCount: number;
+      lockoutCount: number;
+      solvedAt: string | null;
+      turns: Array<{
+        turnNumber: number;
+        participantPrompt: string;
+        aiResponse: string;
+        triggeredForbidden: boolean;
+        matchedForbiddenWord: string | null;
+        triggeredTargetWin: boolean;
+        createdAt: string;
+      }>;
+    } | null;
     aiEvaluation: {
       suggestedScore: number;
       maxPoints: number;
@@ -376,6 +393,39 @@ export const Round2JudgeConsole: React.FC<{ onNotice?: (m: string) => void; onEr
                     {ch.idealReasoningReference && (
                       <div className="rounded-xl border border-arcblue/35 bg-arcblue/10 p-3 text-xs text-sky-100">
                         <strong>Judge Answer Key Reference:</strong> {ch.idealReasoningReference}
+                      </div>
+                    )}
+
+                    {ch.breachSummary && (
+                      <div className="rounded-xl border border-crimson/40 bg-crimson/10 p-3 space-y-1.5 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                          <span className="font-bold text-red-100">
+                            Ultron Breach (&ldquo;{ch.breachSummary.targetPhrase}&rdquo;) • Status:{' '}
+                            <strong className={ch.breachSummary.status === 'SOLVED' ? 'text-latveria' : 'text-amber-200'}>
+                              {ch.breachSummary.status}
+                            </strong>
+                          </span>
+                          <span className="text-slate-300">
+                            Attempts: {ch.breachSummary.attemptCount} • Forbidden Lockouts: {ch.breachSummary.lockoutCount}
+                          </span>
+                        </div>
+                        {ch.breachSummary.turns.length > 0 && (
+                          <details className="pt-1">
+                            <summary className="cursor-pointer font-mono text-[10px] text-sky-200">
+                              View Chatbot Breach Transcript ({ch.breachSummary.turns.length} turns)
+                            </summary>
+                            <div className="mt-2 space-y-1.5 max-h-40 overflow-y-auto">
+                              {ch.breachSummary.turns.map((bt) => (
+                                <div key={bt.turnNumber} className="rounded border border-slateborder/60 bg-obsidian p-2 font-mono text-[10px]">
+                                  <p className="text-sky-200">#{bt.turnNumber} Squad: {bt.participantPrompt}</p>
+                                  <p className={bt.triggeredTargetWin ? 'text-latveria font-bold' : bt.triggeredForbidden ? 'text-crimson' : 'text-slate-200'}>
+                                    Ultron{bt.triggeredTargetWin ? ' [TARGET ELICITED]' : bt.triggeredForbidden ? ` [FORBIDDEN: ${bt.matchedForbiddenWord}]` : ''}: {bt.aiResponse}
+                                  </p>
+                                </div>
+                              ))}
+                            </div>
+                          </details>
+                        )}
                       </div>
                     )}
 

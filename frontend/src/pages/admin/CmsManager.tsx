@@ -28,7 +28,7 @@ export const CmsManager: React.FC = () => {
   const [targetScope, setTargetScope] = useState<'SELECTED' | 'ALL_ACTIVE' | 'UNASSIGNED_ACTIVE'>('SELECTED');
   const [selectedHeatId, setSelectedHeatId] = useState('');
   const [splitBatchSize, setSplitBatchSize] = useState(25);
-  const [splitDurationSec, setSplitDurationSec] = useState(240);
+  const [splitDurationSec, setSplitDurationSec] = useState(1800);
   const [splitModifier, setSplitModifier] = useState('');
   const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>([]);
   const [teamFilter, setTeamFilter] = useState('');
@@ -221,7 +221,7 @@ export const CmsManager: React.FC = () => {
           heatNumber: Number(fd.get('heatNumber')),
           difficultyTier: 2,
           systemPromptModifier: String(fd.get('modifier') || ''),
-          durationSeconds: Number(fd.get('duration') || 240),
+          durationSeconds: Number(fd.get('duration') || 1800),
         }),
       });
       setMsg(`Created Round 2 Batch #${res.heat.heat_number}`);
@@ -445,7 +445,7 @@ export const CmsManager: React.FC = () => {
           <h3 className="font-display text-sm font-bold text-crimson">Round 2 — Create Ultron Batch</h3>
           <div className="grid grid-cols-2 gap-2">
             <input name="heatNumber" type="number" min="1" defaultValue={1} placeholder="Batch #" required className="rounded border border-slateborder bg-obsidian p-2" />
-            <input name="duration" type="number" min="30" defaultValue={240} placeholder="Seconds" required className="rounded border border-slateborder bg-obsidian p-2" />
+            <input name="duration" type="number" min="30" max="7200" defaultValue={1800} placeholder="Seconds (1800 = 30m)" required className="rounded border border-slateborder bg-obsidian p-2" />
           </div>
           <input name="modifier" placeholder="Optional Ultron prompt modifier" className="w-full rounded border border-slateborder bg-obsidian p-2" />
           <button type="submit" className="rounded bg-crimson px-4 py-2 font-mono font-bold text-white">Create Batch</button>
@@ -516,9 +516,9 @@ export const CmsManager: React.FC = () => {
               <input
                 type="number"
                 min={30}
-                max={900}
+                max={7200}
                 value={splitDurationSec}
-                onChange={(e) => setSplitDurationSec(Number(e.target.value || 240))}
+                onChange={(e) => setSplitDurationSec(Number(e.target.value || 1800))}
                 className="w-full rounded border border-slateborder bg-obsidian p-2 text-white"
               />
             </label>
@@ -860,7 +860,26 @@ export const CmsManager: React.FC = () => {
           </div>
 
           <div className="space-y-2 rounded border border-slateborder bg-obsidian p-3.5">
-            <p className="font-mono font-bold text-multiverse">Round 3 Dossiers ({dossiers.length}) &amp; Records ({r3Images.length})</p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-mono font-bold text-multiverse">Round 3 Dossiers ({dossiers.length}) &amp; Records ({r3Images.length})</p>
+              <button
+                type="button"
+                onClick={async () => {
+                  setError('');
+                  setMsg('');
+                  try {
+                    const res = await apiRequest<{ imageCount: number }>('/admin/round3/restore-default-archive', { method: 'POST' });
+                    setMsg(`Synced Round 3 10-image classification archive (${res.imageCount} active records).`);
+                    await loadRefs();
+                  } catch (err) {
+                    setError(err instanceof ApiError ? err.message : 'Failed to sync Round 3 archive.');
+                  }
+                }}
+                className="rounded border border-purple-400/60 bg-purple-500/20 px-2.5 py-1 font-mono text-[10px] font-bold text-purple-100 hover:bg-purple-500/35"
+              >
+                Sync 10 Default Images
+              </button>
+            </div>
             {dossiers.map((d) => (
               <div key={d.id} className="flex items-center justify-between rounded border border-slateborder/60 bg-slatecard px-2.5 py-1.5">
                 <span>{d.code}: {d.title}</span>

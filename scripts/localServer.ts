@@ -96,6 +96,10 @@ async function main() {
   }
 
   const { createApp } = await import('../backend/src/app');
+  const { ensureDefaultRound1CuratedScene } = await import('../backend/src/routes/adminRoutes');
+  const { ensureDefaultRound3DossierArchive } = await import('../backend/src/services/round3Service');
+  await ensureDefaultRound1CuratedScene().catch(() => {});
+  await ensureDefaultRound3DossierArchive().catch(() => {});
   const app = createApp();
 
   const server = app.listen(PORT, '127.0.0.1', () => {

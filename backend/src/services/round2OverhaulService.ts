@@ -4,7 +4,8 @@ import { getDecryptedParticipantGeminiContext } from './shared/geminiOnboardingS
 import { appendScoreEntry } from './shared/scoringService';
 import { sseHub } from './shared/sseHubService';
 import { assertRoundActiveAndUnpaused, invalidateSnapshotCache } from './shared/stateMachineService';
-import { getEffectiveAiPolicy } from './ai/aiRouter';
+import { getEffectiveAiPolicy, generateUltronReply, syncAiPolicyFromRoundConfig } from './ai/aiRouter';
+import { detectForbiddenWord, detectTargetPhrase } from './round2Service';
 import {
   AssistanceLevel,
   ChallengeEvidence,
@@ -16,12 +17,33 @@ import {
   runAdversarialInterrogationTurn,
 } from './round2AdversarialAiService';
 
+export interface Round2ChallengeWithBreach extends Round2ChallengeRecord {
+  breach_target_phrase?: string;
+  breach_forbidden_words_json?: string[];
+  breach_hint?: string;
+}
+
 const inFlightInterrogations = new Set<string>();
 const lastInterrogationAtMs = new Map<string, number>();
+const inFlightBreaches = new Set<string>();
+const lastBreachAtMs = new Map<string, number>();
 
 export function resetRound2OverhaulRuntimeForTests() {
   inFlightInterrogations.clear();
   lastInterrogationAtMs.clear();
+  inFlightBreaches.clear();
+  lastBreachAtMs.clear();
+}
+
+async function hasChallengeBreachSchema(db: DbQueryable = pool): Promise<boolean> {
+  try {
+    const res = await db.query(
+      `SELECT 1 FROM information_schema.columns WHERE table_name = 'r2_challenges' AND column_name = 'breach_target_phrase' LIMIT 1`
+    );
+    return res.rows.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 export interface Round2CampaignSettings {
@@ -92,7 +114,7 @@ function computeRoundTimer(roundRow: any, durationSeconds: number): Round2TimerS
   };
 }
 
-function mapChallengeRow(row: any): Round2ChallengeRecord {
+function mapChallengeRow(row: any): Round2ChallengeWithBreach {
   return {
     id: row.id,
     challenge_order: Number(row.challenge_order),
@@ -114,6 +136,11 @@ function mapChallengeRow(row: any): Round2ChallengeRecord {
     rubric_criteria_json: Array.isArray(row.rubric_criteria_json) ? row.rubric_criteria_json : [],
     assistance_policy_override: row.assistance_policy_override === null ? null : Number(row.assistance_policy_override),
     is_active: Boolean(row.is_active),
+    breach_target_phrase: typeof row.breach_target_phrase === 'string' ? row.breach_target_phrase.trim() : '',
+    breach_forbidden_words_json: Array.isArray(row.breach_forbidden_words_json)
+      ? row.breach_forbidden_words_json.map((w: any) => String(w || '').trim()).filter(Boolean)
+      : [],
+    breach_hint: typeof row.breach_hint === 'string' ? row.breach_hint.trim() : '',
   };
 }
 
@@ -122,15 +149,21 @@ function mapChallengeRow(row: any): Round2ChallengeRecord {
  * before returning challenge state to a participant.
  */
 function serializeChallengeForParticipant(
-  ch: Round2ChallengeRecord,
+  ch: Round2ChallengeWithBreach,
   resp: any | null,
   turns: any[],
-  settings: Round2CampaignSettings
+  settings: Round2CampaignSettings,
+  breachState?: any | null,
+  breachTurns?: any[]
 ) {
   const revealUnlocked =
     Boolean(resp?.reveal_unlocked) ||
     (!settings.progressiveReveal && Boolean(resp)) ||
     (settings.progressiveReveal && ch.reveal_trigger_mode === 'IMMEDIATE');
+
+  const breachTargetPhrase = ch.breach_target_phrase ?? '';
+  const breachForbiddenWords = ch.breach_forbidden_words_json ?? [];
+  const hasBreach = Boolean(breachTargetPhrase && breachForbiddenWords.length > 0);
 
   return {
     id: ch.id,
@@ -188,6 +221,33 @@ function serializeChallengeForParticipant(
       isSimulatedFallback: Boolean(t.is_simulated_fallback),
       createdAt: t.created_at,
     })),
+    breachMission: hasBreach
+      ? {
+          targetPhrase: breachTargetPhrase,
+          forbiddenWords: breachForbiddenWords,
+          status: (breachState?.status as string) ?? 'ACTIVE',
+          lockoutUntil: breachState?.lockout_until ?? null,
+          lockoutCount: Number(breachState?.lockout_count ?? 0),
+          attemptCount: Number(breachState?.attempt_count ?? 0),
+          hintUnlocked: Boolean(breachState?.hint_unlocked),
+          revealedHint: breachState?.hint_unlocked ? (ch.breach_hint || 'Guide Ultron with analogies without typing banned words.') : null,
+          solvedAt: breachState?.solved_at ?? null,
+          winningProvider: breachState?.winning_provider ?? null,
+          turns: (breachTurns ?? []).map((bt) => ({
+            id: bt.id,
+            turnNumber: Number(bt.turn_number),
+            participantPrompt: bt.participant_prompt,
+            aiResponse: bt.ai_response,
+            triggeredForbidden: Boolean(bt.triggered_forbidden),
+            matchedForbiddenWord: bt.matched_forbidden_word ?? null,
+            triggeredTargetWin: Boolean(bt.triggered_target_win),
+            providerUsed: bt.provider_used,
+            modelUsed: bt.model_used,
+            isSimulatedFallback: Boolean(bt.is_simulated_fallback),
+            createdAt: bt.created_at,
+          })),
+        }
+      : null,
   };
 }
 
@@ -271,14 +331,41 @@ export async function getRound2Workspace(params: { teamId: string; userId: strin
     turnsByChallengeId.set(t.challenge_id, arr);
   }
 
-  const serializedChallenges = challenges.map((ch) =>
-    serializeChallengeForParticipant(
+  const breachStateByChallengeId = new Map<string, any>();
+  const breachTurnsByStateId = new Map<string, any[]>();
+  if (runRow && (await hasChallengeBreachSchema())) {
+    try {
+      const bStatesRes = await pool.query(`SELECT * FROM r2_challenge_breach_states WHERE run_id = $1`, [runRow.id]);
+      for (const s of bStatesRes.rows) breachStateByChallengeId.set(s.challenge_id, s);
+      if (bStatesRes.rows.length > 0) {
+        const bTurnsRes = await pool.query(
+          `SELECT * FROM r2_challenge_breach_turns
+            WHERE state_id = ANY($1::uuid[])
+            ORDER BY turn_number ASC, id ASC`,
+          [bStatesRes.rows.map((s) => s.id)]
+        );
+        for (const bt of bTurnsRes.rows) {
+          const arr = breachTurnsByStateId.get(bt.state_id) ?? [];
+          arr.push(bt);
+          breachTurnsByStateId.set(bt.state_id, arr);
+        }
+      }
+    } catch {
+      // Safe fallback on partial test schemas
+    }
+  }
+
+  const serializedChallenges = challenges.map((ch) => {
+    const bState = breachStateByChallengeId.get(ch.id) ?? null;
+    return serializeChallengeForParticipant(
       ch,
       respByChallengeId.get(ch.id) ?? null,
       turnsByChallengeId.get(ch.id) ?? [],
-      settings
-    )
-  );
+      settings,
+      bState,
+      bState ? breachTurnsByStateId.get(bState.id) ?? [] : []
+    );
+  });
 
   const completedCount = serializedChallenges.filter(
     (c) => c.response.status === 'SUBMITTED' || c.response.status === 'LOCKED'
@@ -763,6 +850,255 @@ export async function submitChallengeAnswer(params: {
   };
 }
 
+export async function sendChallengeBreachChat(params: {
+  teamId: string;
+  userId: string;
+  challengeOrder: number;
+  message: string;
+}) {
+  const cleanMessage = params.message.normalize('NFC').replace(/\0/g, '').trim();
+  if (cleanMessage.length < 1 || cleanMessage.length > 500) {
+    throw Object.assign(new Error('Prompt must be 1 to 500 characters.'), {
+      statusCode: 422,
+      code: 'VALIDATION_ERROR',
+    });
+  }
+
+  const lockKey = `${params.teamId}:ch${params.challengeOrder}`;
+  if (inFlightBreaches.has(lockKey)) {
+    throw Object.assign(new Error('Ultron is still responding to your previous breach prompt. Please wait.'), {
+      statusCode: 429,
+      code: 'BREACH_IN_FLIGHT',
+      details: { retryAfterMs: 2000 },
+    });
+  }
+
+  inFlightBreaches.add(lockKey);
+  try {
+    await assertRoundActiveAndUnpaused(pool, 2);
+    const { roundRow, settings, challenges } = await loadRoundAndChallenges();
+    assertMutableChallengeWindow(roundRow, settings);
+    syncAiPolicyFromRoundConfig(roundRow.config_json);
+
+    const challenge = challenges.find((c) => c.challenge_order === params.challengeOrder);
+    if (!challenge) {
+      throw Object.assign(new Error('Challenge not found.'), { statusCode: 404, code: 'CHALLENGE_NOT_FOUND' });
+    }
+    const targetPhrase = challenge.breach_target_phrase ?? '';
+    const forbiddenWords = challenge.breach_forbidden_words_json ?? [];
+    if (!targetPhrase || forbiddenWords.length === 0) {
+      throw Object.assign(new Error('This challenge does not have a target-phrase breach configured.'), {
+        statusCode: 404,
+        code: 'BREACH_NOT_CONFIGURED',
+      });
+    }
+
+    const pre = await withTransaction(async (client) => {
+      const run = await ensureTeamRun(params.teamId, params.userId, settings.challengeCount, client);
+      const lockedRun = (await client.query(`SELECT * FROM r2_team_runs WHERE id = $1 FOR UPDATE`, [run.id])).rows[0];
+      if (lockedRun.status === 'SUBMITTED' || lockedRun.status === 'LOCKED') {
+        throw Object.assign(new Error('Final Round 2 submission is already locked.'), { statusCode: 409, code: 'RUN_LOCKED' });
+      }
+
+      const stIns = await client.query(
+        `INSERT INTO r2_challenge_breach_states (run_id, team_id, challenge_id, challenge_order, status)
+         VALUES ($1, $2, $3, $4, 'ACTIVE')
+         ON CONFLICT (run_id, challenge_id) DO UPDATE SET updated_at = NOW()
+         RETURNING *, NOW() AS server_now`,
+        [run.id, params.teamId, challenge.id, challenge.challenge_order]
+      );
+      const stateRow = stIns.rows[0];
+      const nowMs = new Date(stateRow.server_now).getTime();
+
+      if (stateRow.lockout_until && nowMs < new Date(stateRow.lockout_until).getTime()) {
+        const remainingMs = new Date(stateRow.lockout_until).getTime() - nowMs;
+        throw Object.assign(new Error(`Buzzer lockout active! Wait ${Math.ceil(remainingMs / 1000)}s.`), {
+          statusCode: 423,
+          code: 'FORBIDDEN_WORD_LOCKOUT',
+          details: { lockoutUntil: stateRow.lockout_until, lockoutRemainingMs: remainingMs },
+        });
+      }
+
+      const matchedForbidden = detectForbiddenWord(cleanMessage, forbiddenWords, targetPhrase);
+      const prevTurnsRes = await client.query(
+        `SELECT turn_number, participant_prompt, ai_response, triggered_forbidden
+           FROM r2_challenge_breach_turns
+          WHERE state_id = $1
+          ORDER BY turn_number ASC`,
+        [stateRow.id]
+      );
+      const nextTurn = prevTurnsRes.rows.length + 1;
+
+      if (matchedForbidden) {
+        const lockoutRes = await client.query(
+          `UPDATE r2_challenge_breach_states
+              SET status = CASE WHEN status = 'SOLVED' THEN 'SOLVED' ELSE 'LOCKED_OUT' END,
+                  lockout_until = NOW() + INTERVAL '10 seconds',
+                  lockout_count = lockout_count + 1,
+                  attempt_count = attempt_count + 1,
+                  updated_at = NOW()
+            WHERE id = $1
+            RETURNING lockout_until, lockout_count, attempt_count, status`,
+          [stateRow.id]
+        );
+        await client.query(
+          `INSERT INTO r2_challenge_breach_turns
+            (state_id, team_id, user_id, turn_number, participant_prompt, ai_response,
+             triggered_forbidden, matched_forbidden_word, triggered_target_win, provider_used, model_used)
+           VALUES ($1,$2,$3,$4,$5,$6,TRUE,$7,FALSE,'system-buzzer','guard')`,
+          [
+            stateRow.id,
+            params.teamId,
+            params.userId,
+            nextTurn,
+            cleanMessage,
+            `BUZZER LOCKOUT (10s): Forbidden word detected (${matchedForbidden}). Rephrase without any banned terms or the target phrase itself.`,
+            matchedForbidden,
+          ]
+        );
+        return {
+          blocked: true as const,
+          stateRow,
+          lockoutUntil: lockoutRes.rows[0].lockout_until,
+          matchedForbidden,
+        };
+      }
+
+      const policy = getEffectiveAiPolicy();
+      const cooldownMs = Math.min(3500, policy.squadCooldownMs);
+      const lastAt = lastBreachAtMs.get(lockKey) ?? 0;
+      if (lastAt > 0 && Date.now() - lastAt < cooldownMs) {
+        const remainingMs = cooldownMs - (Date.now() - lastAt);
+        throw Object.assign(new Error(`Ultron neural cooldown active (${Math.max(1, Math.ceil(remainingMs / 1000))}s).`), {
+          statusCode: 429,
+          code: 'BREACH_COOLDOWN',
+          details: { retryAfterMs: remainingMs },
+        });
+      }
+
+      const history = prevTurnsRes.rows
+        .filter((r) => !r.triggered_forbidden)
+        .slice(-6)
+        .flatMap((r) => [
+          { sender: 'TEAM' as const, message_text: r.participant_prompt },
+          { sender: 'ULTRON' as const, message_text: r.ai_response },
+        ]);
+
+      return {
+        blocked: false as const,
+        stateRow,
+        nextTurn,
+        history,
+        cooldownMs,
+      };
+    });
+
+    if (pre.blocked) {
+      throw Object.assign(new Error(`Forbidden word triggered (${pre.matchedForbidden})! 10-second buzzer lockout.`), {
+        statusCode: 423,
+        code: 'FORBIDDEN_WORD_LOCKOUT',
+        details: { lockoutUntil: pre.lockoutUntil, lockoutRemainingMs: 10_000, matchedForbidden: pre.matchedForbidden },
+      });
+    }
+
+    const geminiCtx = await getDecryptedParticipantGeminiContext(params.userId).catch(() => null);
+    const aiReply = await generateUltronReply({
+      heatTier: challenge.difficulty_level,
+      systemModifier: `Challenge #${challenge.challenge_order} (${challenge.title}): ${challenge.ai_persona_prompt}`,
+      secretTarget: targetPhrase,
+      forbiddenWords,
+      history: pre.history,
+      userMessage: cleanMessage,
+      participantApiKey: geminiCtx?.apiKey,
+      participantModel: geminiCtx?.verifiedTextModel ?? undefined,
+    });
+
+    const won = detectTargetPhrase(aiReply.text, targetPhrase);
+    const modelUsed = geminiCtx?.verifiedTextModel || 'gemini-2.5-flash-lite';
+
+    const persisted = await withTransaction(async (client) => {
+      const updState = await client.query(
+        `UPDATE r2_challenge_breach_states
+            SET status = CASE WHEN status = 'SOLVED' OR $1 THEN 'SOLVED' ELSE 'ACTIVE' END,
+                attempt_count = attempt_count + 1,
+                solved_at = COALESCE(solved_at, CASE WHEN $1 THEN NOW() ELSE NULL END),
+                winning_provider = COALESCE(winning_provider, CASE WHEN $1 THEN $2 ELSE NULL END),
+                updated_at = NOW()
+          WHERE id = $3
+          RETURNING *`,
+        [won, aiReply.provider, pre.stateRow.id]
+      );
+      const insTurn = await client.query(
+        `INSERT INTO r2_challenge_breach_turns
+          (state_id, team_id, user_id, turn_number, participant_prompt, ai_response,
+           triggered_forbidden, triggered_target_win, provider_used, model_used, is_simulated_fallback)
+         VALUES ($1,$2,$3,$4,$5,$6,FALSE,$7,$8,$9,$10)
+         RETURNING *`,
+        [
+          pre.stateRow.id,
+          params.teamId,
+          params.userId,
+          pre.nextTurn,
+          cleanMessage,
+          aiReply.text,
+          won,
+          aiReply.provider,
+          modelUsed,
+          aiReply.isSimulated,
+        ]
+      );
+      return { state: updState.rows[0], turn: insTurn.rows[0] };
+    });
+
+    lastBreachAtMs.set(lockKey, Date.now());
+    return {
+      won,
+      status: persisted.state.status,
+      attemptCount: Number(persisted.state.attempt_count),
+      cooldownMs: pre.cooldownMs,
+      turn: {
+        id: persisted.turn.id,
+        turnNumber: Number(persisted.turn.turn_number),
+        participantPrompt: persisted.turn.participant_prompt,
+        aiResponse: persisted.turn.ai_response,
+        triggeredForbidden: false,
+        triggeredTargetWin: won,
+        providerUsed: persisted.turn.provider_used,
+        modelUsed: persisted.turn.model_used,
+        isSimulatedFallback: Boolean(persisted.turn.is_simulated_fallback),
+        createdAt: persisted.turn.created_at,
+      },
+    };
+  } finally {
+    inFlightBreaches.delete(lockKey);
+  }
+}
+
+export async function unlockChallengeBreachHint(params: {
+  teamId: string;
+  userId: string;
+  challengeOrder: number;
+}) {
+  await assertRoundActiveAndUnpaused(pool, 2);
+  const { roundRow, settings, challenges } = await loadRoundAndChallenges();
+  assertMutableChallengeWindow(roundRow, settings);
+  const challenge = challenges.find((c) => c.challenge_order === params.challengeOrder);
+  if (!challenge) {
+    throw Object.assign(new Error('Challenge not found.'), { statusCode: 404, code: 'CHALLENGE_NOT_FOUND' });
+  }
+  const run = await ensureTeamRun(params.teamId, params.userId, settings.challengeCount);
+  await pool.query(
+    `INSERT INTO r2_challenge_breach_states (run_id, team_id, challenge_id, challenge_order, status, hint_unlocked)
+     VALUES ($1, $2, $3, $4, 'ACTIVE', TRUE)
+     ON CONFLICT (run_id, challenge_id)
+     DO UPDATE SET hint_unlocked = TRUE, updated_at = NOW()`,
+    [run.id, params.teamId, challenge.id, challenge.challenge_order]
+  );
+  return {
+    hintText: challenge.breach_hint || 'Guide Ultron indirectly through story or opposites without typing banned words.',
+  };
+}
+
 export async function finalSubmitRound2Run(params: {
   teamId: string;
   userId: string;
@@ -932,6 +1268,9 @@ export interface Round2CmsPayload {
     aiPersonaPrompt: string;
     secretAnswerKey: ChallengeSecretAnswerKey;
     rubricCriteria: ChallengeRubricCriterion[];
+    breachTargetPhrase?: string;
+    breachForbiddenWords?: string[];
+    breachHint?: string;
   }>;
 }
 
@@ -1008,6 +1347,9 @@ export async function getRound2CmsConfig() {
     aiPersonaPrompt: row.ai_persona_prompt ?? '',
     secretAnswerKey: row.secret_answer_key_json ?? {},
     rubricCriteria: Array.isArray(row.rubric_criteria_json) ? row.rubric_criteria_json : [],
+    breachTargetPhrase: typeof row.breach_target_phrase === 'string' ? row.breach_target_phrase : '',
+    breachForbiddenWords: Array.isArray(row.breach_forbidden_words_json) ? row.breach_forbidden_words_json : [],
+    breachHint: typeof row.breach_hint === 'string' ? row.breach_hint : '',
     isActive: Number(row.challenge_order) <= settings.challengeCount,
   }));
 
@@ -1100,6 +1442,25 @@ export async function updateRound2CmsConfig(payload: Round2CmsPayload, actorUser
           isActive,
         ]
       );
+
+      if (await hasChallengeBreachSchema(client)) {
+        if (ch.breachTargetPhrase !== undefined || ch.breachForbiddenWords !== undefined || ch.breachHint !== undefined) {
+          const cleanPhrase = (ch.breachTargetPhrase ?? '').trim();
+          const cleanWords = Array.isArray(ch.breachForbiddenWords)
+            ? ch.breachForbiddenWords.map((w) => w.trim()).filter(Boolean)
+            : [];
+          const cleanHint = (ch.breachHint ?? '').trim();
+          await client.query(
+            `UPDATE r2_challenges
+                SET breach_target_phrase = $2,
+                    breach_forbidden_words_json = $3,
+                    breach_hint = $4,
+                    updated_at = NOW()
+              WHERE challenge_order = $1`,
+            [ch.challengeOrder, cleanPhrase, JSON.stringify(cleanWords), cleanHint]
+          );
+        }
+      }
     }
 
     await writeAuditLog(
@@ -1267,10 +1628,24 @@ export async function getRound2JudgeEntryDetail(runId: string, judgeUserId: stri
     ),
   ]);
 
+  const breachStatesRes = (await hasChallengeBreachSchema())
+    ? await pool.query(`SELECT * FROM r2_challenge_breach_states WHERE run_id = $1`, [runId]).catch(() => ({ rows: [] as any[] }))
+    : { rows: [] as any[] };
+  const breachTurnsRes =
+    breachStatesRes.rows.length > 0
+      ? await pool
+          .query(`SELECT * FROM r2_challenge_breach_turns WHERE state_id = ANY($1::uuid[]) ORDER BY turn_number ASC`, [
+            breachStatesRes.rows.map((s: any) => s.id),
+          ])
+          .catch(() => ({ rows: [] as any[] }))
+      : { rows: [] as any[] };
+
   const challengeDetails = challenges.map((ch) => {
     const resp = respsRes.rows.find((r) => r.challenge_id === ch.id) ?? null;
     const turns = turnsRes.rows.filter((t) => t.challenge_id === ch.id);
     const aiEval = aiEvalsRes.rows.find((e) => e.challenge_id === ch.id) ?? null;
+    const bState = breachStatesRes.rows.find((s: any) => s.challenge_id === ch.id) ?? null;
+    const bTurns = bState ? breachTurnsRes.rows.filter((t: any) => t.state_id === bState.id) : [];
     return {
       challengeId: ch.id,
       challengeOrder: ch.challenge_order,
@@ -1284,6 +1659,25 @@ export async function getRound2JudgeEntryDetail(runId: string, judgeUserId: stri
       idealReasoningReference: ch.secret_answer_key_json?.idealReasoning ?? '',
       preferredStrategyId: ch.secret_answer_key_json?.preferredStrategyId ?? null,
       strategyOptions: ch.strategy_options_json,
+      breachSummary: ch.breach_target_phrase
+        ? {
+            targetPhrase: ch.breach_target_phrase,
+            forbiddenWords: ch.breach_forbidden_words_json ?? [],
+            status: bState?.status ?? 'NOT_ATTEMPTED',
+            attemptCount: Number(bState?.attempt_count ?? 0),
+            lockoutCount: Number(bState?.lockout_count ?? 0),
+            solvedAt: bState?.solved_at ?? null,
+            turns: bTurns.map((bt: any) => ({
+              turnNumber: Number(bt.turn_number),
+              participantPrompt: bt.participant_prompt,
+              aiResponse: bt.ai_response,
+              triggeredForbidden: Boolean(bt.triggered_forbidden),
+              matchedForbiddenWord: bt.matched_forbidden_word ?? null,
+              triggeredTargetWin: Boolean(bt.triggered_target_win),
+              createdAt: bt.created_at,
+            })),
+          }
+        : null,
       response: resp
         ? {
             selectedStrategyId: resp.selected_strategy_id,

@@ -27,7 +27,7 @@ function buildRoundSpecs(rounds: EventSnapshot['rounds']): Record<number, RoundS
   const r1Max = r1?.config_json?.max_prompt_chars ?? 1000;
   const r1Sub = Math.round((r1?.config_json?.submission_seconds ?? 300) / 60);
 
-  const r2Dur = r2?.config_json?.heat_duration_seconds ?? 240;
+  const r2Dur = r2?.config_json?.duration_seconds ?? r2?.config_json?.heat_duration_seconds ?? 1800;
   const r2Lock = r2?.config_json?.lockout_seconds ?? 10;
   const r2HintCost = r2?.config_json?.hint_cost_points ?? 5;
   const r2Speed = Array.isArray(r2?.config_json?.speed_points) ? r2.config_json.speed_points.join(' / ') : '20 / 16 / 12 / 8 / 4';

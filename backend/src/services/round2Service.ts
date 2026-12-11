@@ -86,7 +86,7 @@ export async function startRound2Heat(heatId: string, actorUserId: string) {
     const heat = heatRes.rows[0];
     if (!heat) throw Object.assign(new Error('Heat not found.'), { statusCode: 404, code: 'NOT_FOUND' });
 
-    const durationSec = heat.duration_seconds ?? 240;
+    const durationSec = heat.duration_seconds ?? 1800;
     await client.query(
       `UPDATE r2_heats SET status = 'ACTIVE', started_at = NOW(), ends_at = NOW() + ($2 || ' seconds')::interval WHERE id = $1`,
       [heatId, String(durationSec)]
@@ -365,7 +365,7 @@ export async function bulkAssignRound2Sessions(params: {
       }
     } else {
       const batchSize = Math.max(1, Math.min(200, params.batchSize ?? 25));
-      const durationSec = Math.max(30, Math.min(900, params.durationSeconds ?? 240));
+      const durationSec = Math.max(30, Math.min(7200, params.durationSeconds ?? 1800));
       const modifier = (params.systemPromptModifier ?? '').trim();
 
       const existingHeatsRes = await client.query<HeatRow & { session_count: number }>(

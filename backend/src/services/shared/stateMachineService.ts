@@ -247,7 +247,7 @@ export async function transitionEventState(params: {
           );
           if (heat1.rows.length > 0) {
             const hId = heat1.rows[0].id;
-            const hDur = heat1.rows[0].duration_seconds ?? 240;
+            const hDur = heat1.rows[0].duration_seconds ?? Number((roundRow?.config_json as any)?.duration_seconds ?? 1800);
             await client.query(
               `UPDATE r2_heats SET status = 'ACTIVE', started_at = NOW(), ends_at = NOW() + ($2 || ' seconds')::interval WHERE id = $1`,
               [hId, String(hDur)]
