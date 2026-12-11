@@ -596,5 +596,42 @@ describe('Round 3 — Avengers Intelligence Bureau Full Competition, OCC, Securi
     await expect(
       pg.query(`UPDATE r3_bureau_submissions SET submission_type = 'OFFICIAL_SUBMITTED' WHERE id = $1`, [partialSub.submissionId])
     ).rejects.toThrow(/Locked Round 3 Bureau submission snapshot cannot be modified/);
+
+    // Regression check: Re-opening Round 3 (or calling reset-session) unlocks stale AUTO_SUBMITTED_PARTIAL locks
+    // and auto-locked r3_submissions drafts so squads are never trapped on restart.
+    await sa.agent
+      .post('/api/v1/super-admin/emergency-state')
+      .set('X-CSRF-Token', sa.csrf)
+      .send({ targetStatus: 'ROUND_ACTIVE', roundNumber: 3, reason: 'Reopen Round 3 after deadline' });
+
+    const wsAfterReopen = await sqLogins[8].agent.get('/api/v1/round3/bureau/workspace');
+    expect(wsAfterReopen.status).toBe(200);
+    expect(wsAfterReopen.body.submission).toBeNull();
+    expect(wsAfterReopen.body.workspace.submissionStatus).toBe('IN_PROGRESS');
+
+    const imgRows = await pg.query(`SELECT id FROM r3_images WHERE is_active = TRUE LIMIT 1`);
+    if (imgRows.rows.length > 0) {
+      const saveDraftRes = await sqLogins[8].agent
+        .put(`/api/v1/round3/drafts/${imgRows.rows[0].id}`)
+        .set('X-CSRF-Token', sqLogins[8].csrf)
+        .send({ selectedClassification: 'COMPROMISED' });
+      expect(saveDraftRes.status).toBe(200);
+    }
+
+    // Explicit Admin Reset Session disables test mode, clears all locks (including manual OFFICIAL), and sets 1800s timer
+    const resetRes = await admin1.agent
+      .post('/api/v1/admin/round3/bureau/reset-session')
+      .set('X-CSRF-Token', admin1.csrf)
+      .send({ reopenActive: true });
+    expect(resetRes.status).toBe(200);
+    expect(resetRes.body.ok).toBe(true);
+
+    const wsTeam1 = await sqLogins[0].agent.get('/api/v1/round3/bureau/workspace');
+    expect(wsTeam1.status).toBe(200);
+    expect(wsTeam1.body.submission).toBeNull();
+    expect(wsTeam1.body.workspace.submissionStatus).toBe('IN_PROGRESS');
+    expect(wsTeam1.body.timer.isTestMode).toBe(false);
+    expect(wsTeam1.body.timer.isDeadlineExpired).toBe(false);
+    expect(wsTeam1.body.timer.remainingSeconds).toBeGreaterThan(1700);
   });
 });

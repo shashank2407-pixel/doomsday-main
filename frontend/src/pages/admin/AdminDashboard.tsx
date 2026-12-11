@@ -235,6 +235,21 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
                   <Pause className="h-3.5 w-3.5" /> Pause
                 </button>
                 <button onClick={() => void transition('ROUND_LOCKED', activeRoundNum)} className="rounded bg-crimson px-3 py-2 font-mono text-xs font-bold text-white">Lock Submissions</button>
+                {activeRoundNum === 3 && (
+                  <button
+                    onClick={() => {
+                      if (window.confirm('Clear any Round 3 expired/partial locks (AUTO_SUBMITTED_PARTIAL) and reopen Round 3 with a fresh 30-minute timer for all squads?')) {
+                        void runAction(
+                          () => apiRequest('/admin/round3/bureau/reset-session', { method: 'POST', body: JSON.stringify({ reopenActive: true }) }),
+                          'Round 3 unlocked & restarted (fresh 30-minute window).'
+                        );
+                      }
+                    }}
+                    className="rounded border border-purple-400 bg-purple-500/20 px-3 py-2 font-mono text-xs font-bold text-purple-100 hover:bg-purple-500/35"
+                  >
+                    Unlock &amp; Restart R3 (Clear Partial Locks)
+                  </button>
+                )}
                 <button onClick={() => void transition('EVALUATION', activeRoundNum)} className="rounded border border-purple-400 px-3 py-2 font-mono text-xs text-purple-200">Evaluation</button>
                 <button onClick={() => void transition('RESULTS', activeRoundNum)} className="rounded border border-arcblue px-3 py-2 font-mono text-xs text-arcblue">Publish Results</button>
                 <button

@@ -158,6 +158,27 @@ export const Round3CmsPanel: React.FC<{ onNotice: (m: string) => void; onError: 
           <button
             type="button"
             onClick={async () => {
+              if (!window.confirm('Clear all Round 3 submissions (including AUTO_SUBMITTED_PARTIAL locks) and reopen a fresh 30-minute Round 3 session for all squads?')) {
+                return;
+              }
+              try {
+                await apiRequest('/admin/round3/bureau/reset-session', {
+                  method: 'POST',
+                  body: JSON.stringify({ reopenActive: true }),
+                });
+                onNotice('Round 3 reset & unlocked for all squads with a fresh 30-minute timer.');
+                await load();
+              } catch (err) {
+                onError(err instanceof ApiError ? err.message : 'Failed to reset Round 3 session.');
+              }
+            }}
+            className="rounded bg-latveria px-2.5 py-1 font-bold text-obsidian hover:bg-emerald-300"
+          >
+            Reset &amp; Unlock R3 Session (30m)
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
               try {
                 const res = await apiRequest<{ imageCount: number }>('/admin/round3/restore-default-archive', { method: 'POST' });
                 onNotice(`Round 3 10-image AUTHENTIC vs COMPROMISED triage archive synced (${res.imageCount} active records).`);

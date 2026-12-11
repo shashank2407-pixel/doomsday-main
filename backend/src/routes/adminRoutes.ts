@@ -53,6 +53,7 @@ import {
   autoSubmitExpiredRound3Workspaces,
   configureAcceleratedTestMode,
   getRound3BureauCmsState,
+  resetRound3Session,
   updateRound3BureauCmsConfig,
 } from '../services/round3BureauService';
 import { applyDoomPlusOneTwist, forgeVillainForPitch, openPitchVoting } from '../services/round4Service';
@@ -1188,6 +1189,23 @@ adminRouter.post('/round3/bureau/auto-close', async (_req, res, next) => {
   try {
     const count = await autoSubmitExpiredRound3Workspaces('DEADLINE_EXPIRED');
     res.json({ ok: true, autoSubmittedCount: count });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r3ResetSessionSchema = z.object({
+  reopenActive: z.boolean().optional(),
+}).strict();
+
+adminRouter.post('/round3/bureau/reset-session', validateBody(r3ResetSessionSchema), async (req, res, next) => {
+  try {
+    const out = await resetRound3Session({
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role,
+      reopenActive: req.body?.reopenActive ?? true,
+    });
+    res.json({ ok: true, cms: out });
   } catch (err) {
     next(err);
   }

@@ -236,6 +236,40 @@ export async function transitionEventState(params: {
             WHERE id = $1`,
           [roundId, String(durationSec)]
         );
+
+        // When opening a fresh Round 3 session (not resuming from EMERGENCY_PAUSED),
+        // clear stale AUTO_SUBMITTED_PARTIAL / test-run locks left over from expired runs so squads aren't locked out.
+        if (roundId === 3) {
+          await client.query(`SET LOCAL app.allow_admin_purge = 'on'`);
+          await client.query(
+            `DELETE FROM r3_bureau_judge_audits
+              WHERE submission_id IN (
+                SELECT id FROM r3_bureau_submissions WHERE submission_type = 'AUTO_SUBMITTED_PARTIAL' OR is_test_record = TRUE
+              )`
+          );
+          await client.query(
+            `DELETE FROM r3_bureau_ai_grading_jobs
+              WHERE submission_id IN (
+                SELECT id FROM r3_bureau_submissions WHERE submission_type = 'AUTO_SUBMITTED_PARTIAL' OR is_test_record = TRUE
+              )`
+          );
+          await client.query(
+            `DELETE FROM r3_bureau_submissions WHERE submission_type = 'AUTO_SUBMITTED_PARTIAL' OR is_test_record = TRUE`
+          );
+          await client.query(
+            `UPDATE r3_bureau_team_workspaces
+                SET submission_status = 'IN_PROGRESS',
+                    submitted_at = NULL,
+                    updated_at = NOW()
+              WHERE submission_status = 'AUTO_SUBMITTED_PARTIAL'`
+          );
+          await client.query(
+            `UPDATE r3_submissions
+                SET status = 'DRAFT',
+                    locked_at = NULL
+              WHERE status = 'LOCKED' AND idempotency_key IS NULL`
+          );
+        }
       }
 
       // Auto-start Round 2 Heat #1 if no heat is active yet so participants can chat immediately

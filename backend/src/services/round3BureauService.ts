@@ -1356,10 +1356,24 @@ export async function configureAcceleratedTestMode(params: {
     ]);
 
     if (params.resetExistingWorkspaces) {
-      await client.query(`DELETE FROM r3_bureau_judge_audits WHERE submission_id IN (SELECT id FROM r3_bureau_submissions WHERE is_test_record = TRUE)`);
-      await client.query(`DELETE FROM r3_bureau_ai_grading_jobs WHERE submission_id IN (SELECT id FROM r3_bureau_submissions WHERE is_test_record = TRUE)`);
-      await client.query(`DELETE FROM r3_bureau_submissions WHERE is_test_record = TRUE`);
+      await client.query(
+        `DELETE FROM r3_bureau_judge_audits
+          WHERE submission_id IN (
+            SELECT id FROM r3_bureau_submissions WHERE is_test_record = TRUE OR submission_type = 'AUTO_SUBMITTED_PARTIAL'
+          )`
+      );
+      await client.query(
+        `DELETE FROM r3_bureau_ai_grading_jobs
+          WHERE submission_id IN (
+            SELECT id FROM r3_bureau_submissions WHERE is_test_record = TRUE OR submission_type = 'AUTO_SUBMITTED_PARTIAL'
+          )`
+      );
+      await client.query(
+        `DELETE FROM r3_bureau_submissions WHERE is_test_record = TRUE OR submission_type = 'AUTO_SUBMITTED_PARTIAL'`
+      );
       await client.query(`DELETE FROM r3_bureau_team_workspaces`);
+      await client.query(`DELETE FROM r3_answers`);
+      await client.query(`DELETE FROM r3_submissions`);
     }
 
     await writeAuditLog(
@@ -1375,6 +1389,93 @@ export async function configureAcceleratedTestMode(params: {
     );
   });
   invalidateSnapshotCache();
+  return getRound3BureauCmsState();
+}
+
+export async function resetRound3Session(params: {
+  actorUserId: string;
+  actorRole: string;
+  reopenActive?: boolean;
+}) {
+  await withTransaction(async (client) => {
+    await client.query(`SET LOCAL app.allow_admin_purge = 'on'`);
+    await client.query(`DELETE FROM r3_bureau_judge_audits`);
+    await client.query(`DELETE FROM r3_bureau_ai_grading_jobs`);
+    await client.query(`DELETE FROM r3_bureau_submissions`);
+    await client.query(`DELETE FROM r3_bureau_ai_conversations`);
+    await client.query(`DELETE FROM r3_bureau_team_workspaces`);
+    await client.query(`DELETE FROM r3_answers`);
+    await client.query(`DELETE FROM r3_submissions`);
+
+    const roundRow = (await client.query(`SELECT * FROM rounds WHERE id = 3 FOR UPDATE`)).rows[0];
+    const prevCfg = roundRow?.config_json ?? {};
+    const durationSec = Math.max(60, Number(prevCfg.duration_seconds ?? 1800));
+    const nextCfg = {
+      ...prevCfg,
+      duration_seconds: durationSec,
+      test_mode: {
+        ...(prevCfg.test_mode ?? {}),
+        enabled: false,
+      },
+    };
+
+    const evtRow = (await client.query(`SELECT * FROM event_state WHERE id = 1 FOR UPDATE`)).rows[0];
+    const shouldReopen =
+      params.reopenActive ||
+      (Number(evtRow?.active_round_number) === 3 &&
+        ['ACTIVE', 'SUBMISSION_CLOSED'].includes(String(roundRow?.status ?? '')));
+
+    if (shouldReopen) {
+      await client.query(
+        `UPDATE rounds
+            SET status = 'ACTIVE',
+                grace_buffer_seconds = 0,
+                opens_at = NOW(),
+                closes_at = NOW() + ($1 || ' seconds')::interval,
+                paused_at = NULL,
+                config_json = $2,
+                version = version + 1,
+                updated_at = NOW()
+          WHERE id = 3`,
+        [String(durationSec), JSON.stringify(nextCfg)]
+      );
+      await client.query(
+        `UPDATE event_state
+            SET global_status = 'ROUND_ACTIVE',
+                active_round_number = 3,
+                version = version + 1,
+                updated_at = NOW()
+          WHERE id = 1`
+      );
+    } else {
+      await client.query(
+        `UPDATE rounds
+            SET grace_buffer_seconds = 0,
+                config_json = $1,
+                version = version + 1,
+                updated_at = NOW()
+          WHERE id = 3`,
+        [JSON.stringify(nextCfg)]
+      );
+    }
+
+    await writeAuditLog(
+      {
+        actorUserId: params.actorUserId,
+        actorRole: params.actorRole,
+        actionType: 'R3_SESSION_RESET',
+        targetEntity: 'ROUND',
+        targetId: '3',
+        details: { reopened: shouldReopen, durationSeconds: durationSec },
+      },
+      client
+    );
+  });
+
+  invalidateSnapshotCache();
+  const snapshot = await getPublicEventSnapshot();
+  sseHub.broadcastPublicState(snapshot);
+  sseHub.emit('event:auth', 'round_update', { roundId: 3, type: 'R3_SESSION_RESET' });
   return getRound3BureauCmsState();
 }
 

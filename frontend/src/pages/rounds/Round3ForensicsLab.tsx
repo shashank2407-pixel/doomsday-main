@@ -219,6 +219,9 @@ export const Round3ForensicsLab: React.FC<{
           setTriageAnswers(map);
         } else {
           setTriageAnswers((prev) => {
+            if (!dosRes.submission && (dosRes.answers ?? []).length === 0 && triageSubmission?.status === 'LOCKED') {
+              return {};
+            }
             const next = { ...prev };
             for (const a of dosRes.answers ?? []) {
               if (!next[a.image_id]?.selected_classification) next[a.image_id] = a;
