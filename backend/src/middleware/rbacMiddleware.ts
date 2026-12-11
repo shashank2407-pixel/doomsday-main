@@ -40,7 +40,7 @@ export function requireApiOnboarding() {
   };
 }
 
-export function requireActiveTeam(options?: { allowMultiverse?: boolean; finalistsOnly?: boolean }) {
+export function requireActiveTeam(options?: { allowMultiverse?: boolean; finalistsOnly?: boolean; allowChampion?: boolean; allowPostGameRead?: boolean }) {
   return (req: Request, res: Response, next: NextFunction) => {
     if (!req.auth || req.auth.role !== 'TEAM' || !req.auth.teamId) {
       return res.status(403).json({ error: 'TEAM_ONLY', message: 'Squad account required.' });
@@ -52,8 +52,10 @@ export function requireActiveTeam(options?: { allowMultiverse?: boolean; finalis
       });
     }
     let allowedStatuses = ['ACTIVE', 'FINALIST'];
-    if (options?.finalistsOnly) {
-      allowedStatuses = ['FINALIST'];
+    if (options?.allowPostGameRead) {
+      allowedStatuses = ['ACTIVE', 'FINALIST', 'CHAMPION', 'ELIMINATED_MULTIVERSE'];
+    } else if (options?.finalistsOnly) {
+      allowedStatuses = options.allowChampion ? ['FINALIST', 'CHAMPION'] : ['FINALIST'];
     } else if (options?.allowMultiverse) {
       allowedStatuses = ['ACTIVE', 'FINALIST', 'ELIMINATED_MULTIVERSE'];
     }

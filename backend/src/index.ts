@@ -8,6 +8,7 @@ import { env } from './config/env';
 import { bootstrapInitialSuperAdmin, runMigrations } from './db/migrate';
 import { getPool } from './db/pool';
 import { startRound3DeadlineSweeper } from './services/round3BureauService';
+import { autoFinalizeExpiredRound5Runs } from './services/round5OverhaulService';
 
 async function start() {
   if (env.AUTO_MIGRATE === 'true') {
@@ -17,6 +18,9 @@ async function start() {
 
   const app = createApp();
   startRound3DeadlineSweeper();
+  setInterval(() => {
+    void autoFinalizeExpiredRound5Runs('DEADLINE_T0_REACHED').catch(() => {});
+  }, 5000).unref();
 
   const server = app.listen(env.PORT, '0.0.0.0', 2048, () => {
     console.log(`Operation Doomsday backend listening on http://0.0.0.0:${env.PORT} (${env.NODE_ENV})`);

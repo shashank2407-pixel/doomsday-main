@@ -94,6 +94,9 @@ export async function deleteTeamAccount(teamId: string, actorUserId: string, act
     await client.query(`DELETE FROM r4_pitches WHERE team_id = $1`, [teamId]);
     await client.query(`DELETE FROM r5_team_progress WHERE team_id = $1`, [teamId]);
     await client.query(`DELETE FROM r5_tactical_state WHERE team_id = $1`, [teamId]);
+    await execIfTable(client, 'r5_squad_drafts', `DELETE FROM r5_squad_drafts WHERE team_id = $1`, [teamId]);
+    await execIfTable(client, 'r5_idempotency_keys', `DELETE FROM r5_idempotency_keys WHERE team_id = $1`, [teamId]);
+    await execIfTable(client, 'r5_ai_tutor_turns', `DELETE FROM r5_ai_tutor_turns WHERE team_id = $1`, [teamId]);
 
     // Ledger & participation cleanup
     await client.query(`DELETE FROM round_participation WHERE team_id = $1`, [teamId]);
@@ -262,6 +265,9 @@ export async function resetEventData(input: ResetEventInput) {
 
     await client.query(`DELETE FROM r5_team_progress`);
     await client.query(`DELETE FROM r5_tactical_state`);
+    await execIfTable(client, 'r5_squad_drafts', `DELETE FROM r5_squad_drafts`);
+    await execIfTable(client, 'r5_idempotency_keys', `DELETE FROM r5_idempotency_keys`);
+    await execIfTable(client, 'r5_ai_tutor_turns', `DELETE FROM r5_ai_tutor_turns`);
     await client.query(`DELETE FROM r5_questions`);
     await client.query(
       `UPDATE r5_doom_decrees

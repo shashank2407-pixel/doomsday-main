@@ -1,6 +1,7 @@
 import { Round1CmsPanel } from './Round1CmsPanel';
 import { Round2CmsPanel } from './Round2CmsPanel';
 import { Round3CmsPanel } from './Round3CmsPanel';
+import { Round5CmsPanel } from './Round5CmsPanel';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { apiRequest, ApiError } from '../../api/httpClient';
@@ -761,6 +762,17 @@ export const CmsManager: React.FC = () => {
           <button type="submit" className="rounded bg-purple-600 px-4 py-2 font-mono font-bold text-white">Save Evidence Record</button>
         </form>
       </div>
+
+      <Round5CmsPanel
+        onMessage={(m) => {
+          setError('');
+          setMsg(m);
+        }}
+        onError={(e) => {
+          setMsg('');
+          setError(e);
+        }}
+      />
 
       <form onSubmit={createR5Question} className="rounded-lg border border-slateborder bg-slatecard p-5 space-y-3 text-xs">
         <h3 className="font-display text-sm font-bold text-amber-300">5. Round 5 — Add Gate Question / Cipher</h3>

@@ -55,6 +55,13 @@ import {
 } from '../services/round3BureauService';
 import { applyDoomPlusOneTwist, forgeVillainForPitch, openPitchVoting } from '../services/round4Service';
 import { activateDoomDecree } from '../services/round5Service';
+import {
+  autoFinalizeExpiredRound5Runs,
+  getRound5AdminCmsBundle,
+  setRound5TestClockMultiplier,
+  toggleRound5PostGameRecap,
+  validateRound5NarrativeIntegrity,
+} from '../services/round5OverhaulService';
 
 export const adminRouter = Router();
 adminRouter.use(authMiddleware, requireRole(['ADMIN', 'SUPER_ADMIN']));
@@ -1370,6 +1377,142 @@ adminRouter.delete('/round5/questions/:id', async (req, res, next) => {
     if (del.rows.length === 0) return res.status(404).json({ error: 'QUESTION_NOT_FOUND' });
     invalidateSnapshotCache();
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 9b. Round 5 Overhaul Narrative CMS, Pre-Publish Validator & Accelerated Simulation
+adminRouter.get('/round5/overhaul/cms', async (_req, res, next) => {
+  try {
+    const data = await getRound5AdminCmsBundle();
+    res.json(data);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round5/overhaul/validate', async (_req, res, next) => {
+  try {
+    const validation = await validateRound5NarrativeIntegrity();
+    res.json({ validation });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r5PolicySchema = z.object({
+  durationSeconds: z.number().int().min(30).max(7200).optional(),
+  freeAttemptsBeforeCooldown: z.number().int().min(0).max(10).optional(),
+  escalationCooldownsSeconds: z.array(z.number().int().min(1).max(300)).min(1).max(5).optional(),
+  bypassAttemptThreshold: z.number().int().min(1).max(25).optional(),
+  bypassTimeThresholdSeconds: z.number().int().min(5).max(3600).optional(),
+  checkpointLockoutsEnabled: z.boolean().optional(),
+  aiTutorEnabled: z.boolean().optional(),
+}).strict();
+
+adminRouter.patch('/round5/overhaul/policy', validateBody(r5PolicySchema), async (req, res, next) => {
+  try {
+    const check = await validateRound5NarrativeIntegrity();
+    if (!check.valid) {
+      return res.status(400).json({ error: 'NARRATIVE_INTEGRITY_FAILED', validation: check });
+    }
+    const patchCfg: Record<string, unknown> = {};
+    if (req.body.durationSeconds !== undefined) patchCfg.duration_seconds = req.body.durationSeconds;
+    if (req.body.freeAttemptsBeforeCooldown !== undefined) patchCfg.free_attempts_before_cooldown = req.body.freeAttemptsBeforeCooldown;
+    if (req.body.escalationCooldownsSeconds !== undefined) patchCfg.escalation_cooldowns_seconds = req.body.escalationCooldownsSeconds;
+    if (req.body.bypassAttemptThreshold !== undefined) patchCfg.bypass_attempt_threshold = req.body.bypassAttemptThreshold;
+    if (req.body.bypassTimeThresholdSeconds !== undefined) patchCfg.bypass_time_threshold_seconds = req.body.bypassTimeThresholdSeconds;
+    if (req.body.checkpointLockoutsEnabled !== undefined) patchCfg.checkpoint_lockouts_enabled = req.body.checkpointLockoutsEnabled;
+    if (req.body.aiTutorEnabled !== undefined) patchCfg.ai_tutor_enabled = req.body.aiTutorEnabled;
+
+    const upd = await pool.query(
+      `UPDATE rounds
+          SET config_json = COALESCE(config_json, '{}'::jsonb) || $1::jsonb,
+              updated_at = NOW()
+        WHERE id = 5
+        RETURNING *`,
+      [JSON.stringify(patchCfg)]
+    );
+    invalidateSnapshotCache();
+    res.json({ round: upd.rows[0], validation: check });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r5GateUpdateSchema = z.object({
+  title: z.string().min(2).max(80).optional(),
+  chapterSubtitle: z.string().min(2).max(120).optional(),
+  storyIntro: z.string().min(10).max(2000).optional(),
+  survivorsAfterGate: z.number().int().min(1).max(100).nullable().optional(),
+}).strict();
+
+adminRouter.patch('/round5/gates/:gateNumber', validateBody(r5GateUpdateSchema), async (req, res, next) => {
+  try {
+    const gateNum = Number(req.params.gateNumber);
+    if (!Number.isInteger(gateNum) || gateNum < 1 || gateNum > 5) {
+      return res.status(400).json({ error: 'INVALID_GATE_NUMBER' });
+    }
+    const upd = await pool.query(
+      `UPDATE r5_gates
+          SET title = COALESCE($2, title),
+              chapter_subtitle = COALESCE($3, chapter_subtitle),
+              story_intro = COALESCE($4, story_intro),
+              survivors_after_gate = CASE WHEN $5::boolean THEN $6::int ELSE survivors_after_gate END
+        WHERE gate_number = $1
+        RETURNING *`,
+      [
+        gateNum,
+        req.body.title ?? null,
+        req.body.chapterSubtitle ?? null,
+        req.body.storyIntro ?? null,
+        req.body.survivorsAfterGate !== undefined,
+        req.body.survivorsAfterGate ?? null,
+      ]
+    );
+    invalidateSnapshotCache();
+    res.json({ gate: upd.rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round5/overhaul/recap-toggle', validateBody(z.object({ released: z.boolean() }).strict()), async (req, res, next) => {
+  try {
+    const round = await toggleRound5PostGameRecap(req.body.released, req.auth!.userId);
+    res.json({ round });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post(
+  '/round5/overhaul/test-clock',
+  validateBody(
+    z.object({
+      multiplier: z.number().min(1).max(360),
+      durationSeconds: z.number().int().min(15).max(3600).optional(),
+      bypassTimeThresholdSeconds: z.number().int().min(2).max(3600).optional(),
+    }).strict()
+  ),
+  async (req, res, next) => {
+    try {
+      const round = await setRound5TestClockMultiplier({
+        ...req.body,
+        actorUserId: req.auth!.userId,
+      });
+      res.json({ round });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+adminRouter.post('/round5/overhaul/finalize-expired', async (_req, res, next) => {
+  try {
+    const finalizedCount = await autoFinalizeExpiredRound5Runs('ADMIN_MANUAL_SWEEP');
+    res.json({ finalizedCount });
   } catch (err) {
     next(err);
   }

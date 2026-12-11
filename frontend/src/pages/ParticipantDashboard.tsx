@@ -173,29 +173,34 @@ export const ParticipantDashboard: React.FC<{
         )}
 
         {isChampion && (
-          <div className="relative overflow-hidden rounded-2xl border-2 border-avengergold bg-[#10172F] p-6 sm:p-8 shadow-[0_0_40px_rgba(255,194,26,0.2)]">
-            <img
-              src="/brand/doom-eclipse-bg.webp"
-              alt=""
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-15"
-            />
-            <div className="relative z-10 flex flex-wrap items-center gap-5">
-              <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border border-avengergold/60 bg-avengergold/20 text-avengergold">
-                <Trophy className="h-9 w-9" />
-              </div>
-              <div className="space-y-1">
-                <p className="font-mono text-xs font-bold uppercase tracking-[0.25em] text-latveria">
-                  SUPREME SURVIVOR CROWNED
-                </p>
-                <h2 className="font-display text-2xl font-extrabold uppercase tracking-wide text-avengergold sm:text-4xl">
-                  DOOMSDAY VAULT BREACHED — CHAMPION!
-                </h2>
-                <p className="max-w-2xl text-sm leading-relaxed text-slate-100 sm:text-base">
-                  Your squad cracked Gate 5 first and conquered Operation Doomsday: The Multiverse Showdown. Your victory has been verified and locked across the arena.
-                </p>
+          <div className="space-y-6">
+            <div className="relative overflow-hidden rounded-2xl border-2 border-avengergold bg-[#10172F] p-6 sm:p-8 shadow-[0_0_40px_rgba(255,194,26,0.2)]">
+              <img
+                src="/brand/doom-eclipse-bg.webp"
+                alt=""
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-15"
+              />
+              <div className="relative z-10 flex flex-wrap items-center gap-5">
+                <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border border-avengergold/60 bg-avengergold/20 text-avengergold">
+                  <Trophy className="h-9 w-9" />
+                </div>
+                <div className="space-y-1">
+                  <p className="font-mono text-xs font-bold uppercase tracking-[0.25em] text-latveria">
+                    SUPREME SURVIVOR CROWNED
+                  </p>
+                  <h2 className="font-display text-2xl font-extrabold uppercase tracking-wide text-avengergold sm:text-4xl">
+                    DOOMSDAY VAULT BREACHED — CHAMPION!
+                  </h2>
+                  <p className="max-w-2xl text-sm leading-relaxed text-slate-100 sm:text-base">
+                    Your squad cracked Gate 5 first and conquered Operation Doomsday: The Multiverse Showdown. Your victory has been verified and locked across the arena.
+                  </p>
+                </div>
               </div>
             </div>
+            {activeRoundNum === 5 && (
+              <Round5DoomsdayVault swappedClues={snapshot?.activeDoomDecree?.effect_code === 'SWAPPED_CLUES'} />
+            )}
           </div>
         )}
 

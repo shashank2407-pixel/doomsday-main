@@ -222,6 +222,8 @@ export async function transitionEventState(params: {
             ? r3Duration
             : roundId === 2
             ? (cfg.duration_seconds ?? 1800)
+            : roundId === 5
+            ? Number(cfg.duration_seconds ?? 3600)
             : 3600;
         await client.query(
           `UPDATE rounds
@@ -323,6 +325,9 @@ export async function transitionEventState(params: {
           `UPDATE r3_submissions SET status = 'LOCKED', locked_at = NOW() WHERE status = 'DRAFT'`
         );
       }
+      if (roundId === 5) {
+        await client.query(`UPDATE rounds SET closes_at = LEAST(COALESCE(closes_at, NOW()), NOW()) WHERE id = 5`);
+      }
     } else if (params.targetStatus === 'EVALUATION') {
       await client.query(
         `UPDATE rounds SET status = 'EVALUATION', version = version + 1, updated_at = NOW() WHERE id = $1`,
@@ -418,6 +423,10 @@ export async function transitionEventState(params: {
   if (params.targetStatus === 'ROUND_LOCKED' && result.roundId === 3) {
     const { autoSubmitExpiredRound3Workspaces } = await import('../round3BureauService');
     await autoSubmitExpiredRound3Workspaces('ADMIN_LOCK').catch(() => {});
+  }
+  if (result.roundId === 5 && ['ROUND_LOCKED', 'EVALUATION', 'RESULTS'].includes(params.targetStatus)) {
+    const { autoFinalizeExpiredRound5Runs } = await import('../round5OverhaulService');
+    await autoFinalizeExpiredRound5Runs('ADMIN_CLOSED_ROUND').catch(() => {});
   }
 
   if (params.targetStatus === 'EVALUATION') {

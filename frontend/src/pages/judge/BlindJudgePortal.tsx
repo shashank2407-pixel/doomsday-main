@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Round1JudgeConsole } from './Round1JudgeConsole';
 import { Round2JudgeConsole } from './Round2JudgeConsole';
 import { Round3JudgeConsole } from './Round3JudgeConsole';
+import { Round5JudgeConsole } from './Round5JudgeConsole';
 import {
   Activity,
   AlertTriangle,
@@ -16,7 +17,6 @@ import {
   RefreshCw,
   Scale,
   ShieldCheck,
-  Sparkles,
   Trophy,
   Zap,
 } from 'lucide-react';
@@ -913,88 +913,34 @@ export const BlindJudgePortal: React.FC<{
         {/* ROUND 5 */}
         {tab === 'r5' && (
           <div className="space-y-5">
-            <div className="command-surface rounded-2xl border border-avengergold/45 p-5 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="flex items-center gap-2 font-display text-lg font-bold uppercase text-avengergold">
-                  <Sparkles className="h-5 w-5" /> Round 5 — Doomsday Vault Finale
-                </h2>
-                <span className="rounded-full border border-arcblue/60 bg-arcblue/15 px-3 py-1 font-mono text-xs font-bold text-[#E0F2FE]">
-                  AUTO-SCORED FINALE • READ-ONLY JUDGE VIEW
+            {pulse?.champion && (
+              <div className="flex items-center gap-3 rounded-xl border border-avengergold bg-avengergold/20 px-4 py-3">
+                <Crown className="h-6 w-6 text-avengergold" />
+                <p className="font-display text-base font-bold text-white">
+                  CHAMPION CROWNED: {pulse.champion.team_code} — {pulse.champion.team_name}
+                </p>
+              </div>
+            )}
+
+            {snapshot?.activeDoomDecree && (
+              <div className="flex items-center gap-2 rounded-xl border border-crimson bg-crimson/20 px-4 py-2.5 font-mono text-xs text-[#FFE4E6]">
+                <AlertTriangle className="h-4 w-4 text-avengergold" />
+                <span>
+                  DOOM DECREE ACTIVE: <strong>{snapshot.activeDoomDecree.title}</strong> — {snapshot.activeDoomDecree.description}
                 </span>
               </div>
-              <p className="text-sm text-slate-200">
-                5 sequential security gates auto-evaluated by exact answer/alias verification plus tactical Aegis Shield &amp; Energy Sabotage protocols. First squad to breach Gate 5 claims the Multiverse Crown.
-              </p>
+            )}
 
-              {pulse?.champion && (
-                <div className="flex items-center gap-3 rounded-xl border border-avengergold bg-avengergold/20 px-4 py-3">
-                  <Crown className="h-6 w-6 text-avengergold" />
-                  <p className="font-display text-base font-bold text-white">
-                    CHAMPION CROWNED: {pulse.champion.team_code} — {pulse.champion.team_name}
-                  </p>
-                </div>
-              )}
-
-              {snapshot?.activeDoomDecree && (
-                <div className="flex items-center gap-2 rounded-xl border border-crimson bg-crimson/20 px-4 py-2.5 font-mono text-xs text-[#FFE4E6]">
-                  <AlertTriangle className="h-4 w-4 text-avengergold" />
-                  <span>
-                    DOOM DECREE ACTIVE: <strong>{snapshot.activeDoomDecree.title}</strong> — {snapshot.activeDoomDecree.description}
-                  </span>
-                </div>
-              )}
-            </div>
-
-            <section className="command-surface rounded-2xl p-5 space-y-3">
-              <h3 className="font-display text-base font-bold uppercase text-white">
-                Finalist Gate Progress Matrix ({r5ProgressByTeam.length} Squads)
-              </h3>
-              {r5ProgressByTeam.length === 0 ? (
-                <p className="text-sm text-slate-300">Round 5 finalist gate progress will appear here once Round 5 opens.</p>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs font-mono">
-                    <thead className="border-b border-slateborder text-slate-300">
-                      <tr>
-                        <th className="py-2 pr-3">Squad</th>
-                        {[1, 2, 3, 4, 5].map((g) => (
-                          <th key={g} className="px-2 text-center">
-                            Gate {g}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {r5ProgressByTeam.map((t) => (
-                        <tr key={t.teamCode} className="border-b border-slateborder/50">
-                          <td className="py-2.5 pr-3 font-bold text-white">
-                            {t.teamCode} — {t.teamName}
-                          </td>
-                          {[1, 2, 3, 4, 5].map((g) => {
-                            const st = t.gates[g] ?? 'LOCKED';
-                            return (
-                              <td key={g} className="px-2 text-center">
-                                <span
-                                  className={`inline-block rounded px-2 py-0.5 text-[10px] font-bold ${
-                                    st === 'SOLVED'
-                                      ? 'bg-latveria/25 text-[#ECFDF5]'
-                                      : st === 'UNLOCKED'
-                                      ? 'bg-avengergold/25 text-[#FEF08A]'
-                                      : 'bg-slate-800 text-slate-400'
-                                  }`}
-                                >
-                                  {st}
-                                </span>
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
+            <Round5JudgeConsole
+              onNotice={(m) => {
+                setError('');
+                setMsg(m);
+              }}
+              onError={(e) => {
+                setMsg('');
+                setError(e);
+              }}
+            />
 
             {renderStandingsCard(5, 'Round 5 Live & Official Standings')}
           </div>

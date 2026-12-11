@@ -5,6 +5,12 @@ import { writeAuditLog } from './shared/auditService';
 import { sseHub } from './shared/sseHubService';
 import { appendScoreEntry } from './shared/scoringService';
 import { assertRoundActiveAndUnpaused, getPublicEventSnapshot, invalidateSnapshotCache, onSnapshotInvalidate } from './shared/stateMachineService';
+import {
+  computePairwiseTimelineAccuracyR5,
+  getRound5IdempotentReplay,
+  hasR5OverhaulSchema,
+  saveRound5IdempotentReplay,
+} from './round5OverhaulService';
 
 export type TacticalProtocol = 'AEGIS_SHIELD' | 'QUANTUM_ORACLE' | 'CHRONO_TAX' | 'DOOMS_GAMBIT';
 
@@ -104,14 +110,30 @@ async function getCachedRound5Catalog() {
   if (r5CatalogInFlight) return r5CatalogInFlight;
 
   const gen = r5CacheGen;
+  const overhaul = await hasR5OverhaulSchema(pool);
   const loader = Promise.all([
-    pool.query(`SELECT gate_number, title, gate_type, survivors_after_gate FROM r5_gates ORDER BY gate_number ASC`),
     pool.query(
-      `SELECT id, gate_number, display_order, prompt_text, media_asset_id, options_json,
-              hint_text, correct_answer_json
-         FROM r5_questions
-        WHERE is_active = TRUE
-        ORDER BY gate_number ASC, display_order ASC`
+      overhaul
+        ? `SELECT gate_number, title, gate_type, survivors_after_gate, chapter_subtitle, story_intro, story_unlock_note, suggested_minutes, max_points
+             FROM r5_gates ORDER BY gate_number ASC`
+        : `SELECT gate_number, title, gate_type, survivors_after_gate FROM r5_gates ORDER BY gate_number ASC`
+    ),
+    pool.query(
+      overhaul
+        ? `SELECT id, gate_number, display_order, COALESCE(question_role, 'CORE') AS question_role,
+                  prompt_text, media_asset_id, media_key, options_json,
+                  hint_text, hint_tiers_json, COALESCE(max_points, 20) AS max_points,
+                  evidence_refs_json, correct_answer_json
+             FROM r5_questions
+            WHERE is_active = TRUE
+            ORDER BY gate_number ASC, display_order ASC`
+        : `SELECT id, gate_number, display_order, 'CORE' AS question_role,
+                  prompt_text, media_asset_id, NULL AS media_key, options_json,
+                  hint_text, '[]'::jsonb AS hint_tiers_json, 20 AS max_points,
+                  '[]'::jsonb AS evidence_refs_json, correct_answer_json
+             FROM r5_questions
+            WHERE is_active = TRUE
+            ORDER BY gate_number ASC, display_order ASC`
     ),
     getActiveDecree(pool),
   ])
@@ -164,27 +186,37 @@ async function ensureTeamTacticalRow(db: DbQueryable, teamId: string) {
 }
 
 /**
- * Participant view for Round 5: strictly OMITS correct_answer_json and accepted_aliases_json,
- * exposes Quantum Oracle hint_text ONLY for unlocked question IDs, and computes tactical costs.
+ * Participant view for Round 5: strictly OMITS correct_answer_json, accepted_aliases_json,
+ * unrevealed progressive hints, locked chapters, and unreleased Stage 2 post-game recap.
  */
-export async function getRound5ParticipantState(teamId: string) {
+export async function getRound5ParticipantState(teamId: string, userId?: string) {
   await ensureRound5TacticalSchema();
   await ensureTeamTacticalRow(pool, teamId);
+  const overhaul = await hasR5OverhaulSchema(pool);
 
-  const [catalog, progressRes, tacticalRes, standing] = await Promise.all([
+  const [catalog, progressRes, tacticalRes, standing, roundRes] = await Promise.all([
     getCachedRound5Catalog(),
     pool.query(
-      `SELECT gate_number, status, unlocked_at, solved_at, wrong_attempts, cooldown_until, solved_question_ids_json, collected_clues_json
-         FROM r5_team_progress WHERE team_id = $1 ORDER BY gate_number ASC`,
+      overhaul
+        ? `SELECT gate_number, status, unlocked_at, solved_at, wrong_attempts, cooldown_until,
+                  solved_question_ids_json, collected_clues_json, unlocked_hints_json,
+                  bypass_used, best_partial_score, core_attempts, state_version
+             FROM r5_team_progress WHERE team_id = $1 ORDER BY gate_number ASC`
+        : `SELECT gate_number, status, unlocked_at, solved_at, wrong_attempts, cooldown_until,
+                  solved_question_ids_json, collected_clues_json
+             FROM r5_team_progress WHERE team_id = $1 ORDER BY gate_number ASC`,
       [teamId]
     ),
     pool.query(`SELECT * FROM r5_tactical_state WHERE team_id = $1`, [teamId]),
     getCachedVaultStanding(),
+    pool.query(`SELECT status, COALESCE((config_json->>'duration_seconds')::int, 3600) AS duration_seconds, closes_at, config_json FROM rounds WHERE id = 5`),
   ]);
 
   const gatesRes = { rows: catalog.gates };
   const questionsRes = { rows: catalog.questions };
   const activeDecree = catalog.activeDecree;
+  const roundMeta = roundRes.rows[0] ?? {};
+  const roundCfg = roundMeta.config_json ?? {};
 
   const tactical = tacticalRes.rows[0];
   const revealedSet = new Set<string>(Array.isArray(tactical?.revealed_question_ids) ? tactical.revealed_question_ids : []);
@@ -193,13 +225,27 @@ export async function getRound5ParticipantState(teamId: string) {
   );
 
   const revealedHints: Record<string, string> = {};
+  const progressiveHints: Record<string, { tier: number; maxTier: number; hints: string[] }> = {};
   const visibleQuestions = questionsRes.rows
     .filter((q) => unlockedGates.has(q.gate_number))
     .map((q) => {
       if (revealedSet.has(q.id)) {
         revealedHints[q.id] = buildSafeOracleHint(q);
       }
-      const { hint_text: _h, correct_answer_json: _a, ...safeQ } = q;
+      const gateProg = progressRes.rows.find((p) => p.gate_number === q.gate_number);
+      const allTiers: string[] = Array.isArray(q.hint_tiers_json) && q.hint_tiers_json.length > 0
+        ? q.hint_tiers_json.map(String)
+        : q.hint_text
+        ? [String(q.hint_text)]
+        : [];
+      const unlockedTier = Number(gateProg?.unlocked_hints_json?.[q.id] ?? 0);
+      progressiveHints[q.id] = {
+        tier: unlockedTier,
+        maxTier: allTiers.length,
+        hints: allTiers.slice(0, unlockedTier),
+      };
+
+      const { hint_text: _h, hint_tiers_json: _ht, correct_answer_json: _a, ...safeQ } = q;
       if (Array.isArray(safeQ.options_json) && safeQ.gate_number === 4) {
         const copy = [...safeQ.options_json].sort((a: any, b: any) => {
           const ha = crypto.createHash('sha256').update(`${teamId}:${a.id}`).digest('hex');
@@ -225,11 +271,108 @@ export async function getRound5ParticipantState(teamId: string) {
   );
   const chronoTaxCost = freeBountyAvailable ? 0 : 50;
 
+  let overhaulData: Record<string, unknown> = {};
+  if (overhaul) {
+    const unlockedNums = Array.from(unlockedGates);
+    const [evRes, draftRes, tutorRes, bibleRes] = await Promise.all([
+      unlockedNums.length > 0
+        ? pool.query(
+            `SELECT evidence_id, chapter_number, title, category, is_primary_clue, authenticity_status,
+                    source_label, occurred_at_utc, displayed_timestamp, created_at_utc,
+                    narrative_summary, content_text, media_key, contributes_fragment, accessibility_json
+               FROM r5_evidence_items
+              WHERE is_active = TRUE AND chapter_number = ANY($1::int[])
+              ORDER BY chapter_number ASC, is_primary_clue DESC, evidence_id ASC`,
+            [unlockedNums]
+          )
+        : Promise.resolve({ rows: [] }),
+      pool.query(`SELECT draft_key, payload_json, version, updated_at FROM r5_squad_drafts WHERE team_id = $1`, [teamId]),
+      userId
+        ? pool.query(
+            `SELECT id, chapter_number, user_prompt, assistant_reply, provider_used, created_at
+               FROM r5_ai_tutor_turns WHERE team_id = $1 ORDER BY created_at DESC LIMIT 20`,
+            [teamId]
+          )
+        : Promise.resolve({ rows: [] }),
+      pool.query(
+        `SELECT title, opening_briefing, stage1_ending_reveal, stage2_postgame_recap_json, characters_json
+           FROM r5_narrative_versions ORDER BY version_number DESC LIMIT 1`
+      ),
+    ]);
+
+    const bible = bibleRes.rows[0];
+    const g5Solved = progressRes.rows.some((p) => p.gate_number === 5 && p.status === 'SOLVED');
+    const vaultCompleted = tactical?.final_closure_status === 'VAULT_COMPLETED' || g5Solved;
+    const recapReleased = Boolean(roundCfg.post_game_recap_released) && ['SUBMISSION_CLOSED', 'FINALIZED'].includes(roundMeta.status);
+
+    const bypassAttemptThreshold = Number(roundCfg.bypass_attempt_threshold ?? 5);
+    const clockScale = Number(roundCfg.test_clock_multiplier ?? 1) > 1 ? Number(roundCfg.test_clock_multiplier) : 1;
+    const bypassTimeThresholdSec = Math.max(5, Math.floor(Number(roundCfg.bypass_time_threshold_seconds ?? 480) / clockScale));
+    const bypassEligibility: Record<number, { eligible: boolean; attempts: number; attemptThreshold: number; elapsedSec: number; timeThresholdSec: number }> = {};
+    for (const p of progressRes.rows) {
+      if (p.gate_number >= 1 && p.gate_number <= 4 && p.status === 'UNLOCKED') {
+        const elapsedSec = p.unlocked_at ? Math.max(0, Math.floor((Date.now() - new Date(p.unlocked_at).getTime()) / 1000)) : 0;
+        const attempts = Number(p.wrong_attempts ?? 0);
+        bypassEligibility[p.gate_number] = {
+          eligible: attempts >= bypassAttemptThreshold || elapsedSec >= bypassTimeThresholdSec,
+          attempts,
+          attemptThreshold: bypassAttemptThreshold,
+          elapsedSec,
+          timeThresholdSec: bypassTimeThresholdSec,
+        };
+      }
+    }
+
+    const bypassedGates = progressRes.rows.filter((p) => p.bypass_used && p.gate_number >= 1 && p.gate_number <= 4).map((p) => `FRAG-0${p.gate_number}`);
+    const collectedFragments: string[] = Array.isArray(tactical?.collected_fragments_json) ? tactical.collected_fragments_json : [];
+    const fallbackDecrypted: string[] = Array.isArray(tactical?.fallback_decrypted_json) ? tactical.fallback_decrypted_json : [];
+    const pendingFallbackFragments = bypassedGates.filter((fid) => !collectedFragments.includes(fid) && !fallbackDecrypted.includes(fid));
+
+    overhaulData = {
+      storyTitle: bible?.title ?? 'Protocol Eclipse',
+      openingBriefing: bible?.opening_briefing ?? null,
+      characters: bible?.characters_json ?? [],
+      evidenceLocker: evRes.rows,
+      progressiveHints,
+      drafts: Object.fromEntries(draftRes.rows.map((d) => [d.draft_key, { payload: d.payload_json, version: Number(d.version), updatedAt: d.updated_at }])),
+      collectedFragments,
+      fallbackDecrypted,
+      pendingFallbackFragments,
+      bypassEligibility,
+      closureStatus: tactical?.final_closure_status ?? 'ACTIVE',
+      finalSubmittedAt: tactical?.final_submitted_at ?? null,
+      stage1EndingReveal: vaultCompleted ? bible?.stage1_ending_reveal ?? null : null,
+      stage2PostGameRecap: recapReleased ? bible?.stage2_postgame_recap_json ?? null : null,
+      recapReleased,
+      aiTutorEnabled: Boolean(roundCfg.ai_tutor_enabled ?? true),
+      aiTutorHistory: [...tutorRes.rows].reverse(),
+      policy: {
+        freeAttemptsBeforeCooldown: Number(roundCfg.free_attempts_before_cooldown ?? 3),
+        escalationCooldowns: roundCfg.escalation_cooldowns_seconds ?? [15, 30, 60],
+        checkpointLockoutsEnabled: Boolean(roundCfg.checkpoint_lockouts_enabled ?? false),
+      },
+    };
+  }
+
+  const progressByGate = new Map(progressRes.rows.map((p) => [Number(p.gate_number), p]));
+  const safeGates = gatesRes.rows.map((g) => {
+    const gNum = Number(g.gate_number);
+    const p = progressByGate.get(gNum);
+    const isUnlocked = p && ['UNLOCKED', 'SOLVED'].includes(p.status);
+    const isSolved = p?.status === 'SOLVED';
+    return {
+      ...g,
+      story_intro: isUnlocked ? g.story_intro ?? null : null,
+      story_unlock_note: isSolved ? g.story_unlock_note ?? null : null,
+    };
+  });
+
   return {
-    gates: gatesRes.rows,
+    gates: safeGates,
     progress: progressRes.rows,
     questions: visibleQuestions,
     revealedHints,
+    ...overhaulData,
     tactical: {
       energy: tactical?.energy ?? 100,
       shieldUntil: tactical?.shield_until ?? null,
@@ -257,11 +400,17 @@ export async function activateRound5TacticalProtocol(params: {
   userId: string;
   protocol: TacticalProtocol;
   questionId?: string;
+  idempotencyKey?: string;
 }) {
   await ensureRound5TacticalSchema();
+  const overhaul = await hasR5OverhaulSchema(pool);
 
   const out = await withTransaction(async (client: PoolClient) => {
     await assertRoundActiveAndUnpaused(client, 5);
+    if (overhaul && params.idempotencyKey) {
+      const replay = await getRound5IdempotentReplay(client, params.teamId, `tac:${params.protocol}:${params.idempotencyKey}`);
+      if (replay) return replay.response_json;
+    }
 
     const activeProg = await client.query(
       `SELECT gate_number FROM r5_team_progress WHERE team_id = $1 AND status = 'UNLOCKED' ORDER BY gate_number DESC LIMIT 1`,
@@ -430,7 +579,11 @@ export async function activateRound5TacticalProtocol(params: {
       details: { cost, currentGate, targetLeaderId },
     }, client);
 
-    return { ok: true, protocol: params.protocol, cost, message };
+    const result = { ok: true, protocol: params.protocol, cost, message };
+    if (overhaul && params.idempotencyKey) {
+      await saveRound5IdempotentReplay(client, params.teamId, `tac:${params.protocol}:${params.idempotencyKey}`, 200, result);
+    }
+    return result;
   });
 
   invalidateSnapshotCache();
@@ -445,8 +598,10 @@ export async function evaluateRound5Submission(params: {
   gateNumber: number;
   questionId: string;
   answerPayload: unknown;
+  idempotencyKey?: string;
 }) {
   await ensureRound5TacticalSchema();
+  const overhaul = await hasR5OverhaulSchema(pool);
   const gateCatalog = await getCachedRound5Catalog();
   const gateMeta = gateCatalog.gates.find((g: any) => Number(g.gate_number) === params.gateNumber);
   const needsGlobalCheckpointLock = Boolean(gateMeta?.survivors_after_gate || params.gateNumber === 5);
@@ -456,7 +611,24 @@ export async function evaluateRound5Submission(params: {
       await client.query(`SELECT pg_advisory_xact_lock(555001)`);
     }
     const round = await assertRoundActiveAndUnpaused(client, 5);
-    const cooldownSec = round.config_json?.wrong_answer_cooldown_seconds ?? 3;
+    if (round.closes_at && Date.now() > new Date(round.closes_at).getTime()) {
+      throw Object.assign(new Error('Round 5 has closed at T=0; no further submissions are accepted.'), {
+        statusCode: 403,
+        code: 'ROUND_CLOSED_DEADLINE',
+      });
+    }
+
+    if (overhaul && params.idempotencyKey) {
+      const replay = await getRound5IdempotentReplay(
+        client,
+        params.teamId,
+        `sub:${params.gateNumber}:${params.questionId}:${params.idempotencyKey}`
+      );
+      if (replay) return { ...replay.response_json, _replayed: true };
+    }
+
+    const roundCfg = round.config_json ?? {};
+    const cooldownSec = Number(roundCfg.wrong_answer_cooldown_seconds ?? 3);
 
     const progRes = await client.query(
       `SELECT * FROM r5_team_progress WHERE team_id = $1 AND gate_number = $2 FOR UPDATE`,
@@ -495,12 +667,16 @@ export async function evaluateRound5Submission(params: {
       throw Object.assign(new Error('Question not found for this gate.'), { statusCode: 404, code: 'NOT_FOUND' });
     }
     const question = qRes.rows[0];
+    const questionRole = (question.question_role ?? 'CORE') as 'CORE' | 'OPTIONAL';
 
     let isCorrect = false;
-    if (params.gateNumber === 4) {
+    let pairwiseAccuracy: ReturnType<typeof computePairwiseTimelineAccuracyR5> | null = null;
+    if (params.gateNumber === 4 && questionRole === 'CORE') {
       const expected: string[] = Array.isArray(question.correct_answer_json) ? question.correct_answer_json : [];
       const submitted: string[] = Array.isArray(params.answerPayload) ? params.answerPayload.map(String) : [];
-      isCorrect = expected.length > 0 && expected.length === submitted.length && expected.every((id, idx) => id === submitted[idx]);
+      const maxPts = Number(question.max_points ?? 20);
+      pairwiseAccuracy = computePairwiseTimelineAccuracyR5(submitted, expected, maxPts);
+      isCorrect = pairwiseAccuracy.valid && pairwiseAccuracy.exactMatch;
     } else {
       const submittedNorm = normalizeAnswer(String(params.answerPayload ?? ''));
       const expectedRaw = String(question.correct_answer_json ?? '');
@@ -510,7 +686,22 @@ export async function evaluateRound5Submission(params: {
     }
 
     if (!isCorrect) {
-      let effectiveCooldown = activeDecree?.effect_code === 'LIGHTS_OUT' && !isShieldActive ? cooldownSec * 2 : cooldownSec;
+      const nextWrongCount = Number(prog.wrong_attempts ?? 0) + 1;
+      let baseWrongCooldown = cooldownSec;
+      const freeLimit = roundCfg.free_attempts_before_cooldown != null ? Number(roundCfg.free_attempts_before_cooldown) : null;
+      const escCurve: number[] = Array.isArray(roundCfg.escalation_cooldowns_seconds)
+        ? roundCfg.escalation_cooldowns_seconds.map(Number)
+        : [];
+      if (freeLimit !== null && escCurve.length > 0) {
+        if (nextWrongCount <= freeLimit) {
+          baseWrongCooldown = 0;
+        } else {
+          const idx = Math.min(escCurve.length - 1, nextWrongCount - freeLimit - 1);
+          baseWrongCooldown = escCurve[idx] ?? 60;
+        }
+      }
+
+      let effectiveCooldown = activeDecree?.effect_code === 'LIGHTS_OUT' && !isShieldActive ? baseWrongCooldown * 2 : baseWrongCooldown;
       let gambitPenaltyPts = 0;
       if (isGambitActive) {
         effectiveCooldown += 8;
@@ -521,11 +712,20 @@ export async function evaluateRound5Submission(params: {
       }
 
       await client.query(
-        `UPDATE r5_team_progress
-            SET wrong_attempts = wrong_attempts + 1,
-                cooldown_until = CASE WHEN $3 > 0 THEN NOW() + ($3 || ' seconds')::interval ELSE NULL END
-          WHERE team_id = $1 AND gate_number = $2`,
-        [params.teamId, params.gateNumber, String(effectiveCooldown)]
+        overhaul
+          ? `UPDATE r5_team_progress
+                SET wrong_attempts = wrong_attempts + 1,
+                    best_partial_score = GREATEST(COALESCE(best_partial_score, 0), $4::numeric),
+                    cooldown_until = CASE WHEN $3 > 0 THEN NOW() + ($3 || ' seconds')::interval ELSE NULL END,
+                    state_version = state_version + 1
+              WHERE team_id = $1 AND gate_number = $2`
+          : `UPDATE r5_team_progress
+                SET wrong_attempts = wrong_attempts + 1,
+                    cooldown_until = CASE WHEN $3 > 0 THEN NOW() + ($3 || ' seconds')::interval ELSE NULL END
+              WHERE team_id = $1 AND gate_number = $2`,
+        overhaul
+          ? [params.teamId, params.gateNumber, String(effectiveCooldown), Number(pairwiseAccuracy?.partialScore ?? 0)]
+          : [params.teamId, params.gateNumber, String(effectiveCooldown)]
       );
       await client.query(
         `UPDATE r5_tactical_state
@@ -544,41 +744,74 @@ export async function evaluateRound5Submission(params: {
         gambitPenaltyPts,
         eclipseBonusPts: 0,
         gambitSurgePts: 0,
+        optionalBonusPts: 0,
+        fragmentSynergyPts: 0,
+        pairwiseAccuracy,
         shieldBlockedCooldown: isShieldActive && !isGambitActive,
+        cooldownSecondsApplied: effectiveCooldown,
+        wrongAttempts: nextWrongCount,
       };
     }
 
-    // Correct Answer!
+    // Check Gate 5 Fallback Decryption requirement before breaching Final Vault cleanly
+    if (overhaul && params.gateNumber === 5 && questionRole === 'CORE') {
+      const allProg = (await client.query(`SELECT gate_number, bypass_used FROM r5_team_progress WHERE team_id = $1`, [params.teamId])).rows;
+      const bypassedFrags = allProg.filter((p) => p.bypass_used && p.gate_number >= 1 && p.gate_number <= 4).map((p) => `FRAG-0${p.gate_number}`);
+      const collectedFrags: string[] = Array.isArray(tacRow.collected_fragments_json) ? tacRow.collected_fragments_json : [];
+      const fallbackDone: string[] = Array.isArray(tacRow.fallback_decrypted_json) ? tacRow.fallback_decrypted_json : [];
+      const missingFrags = bypassedFrags.filter((fid) => !collectedFrags.includes(fid) && !fallbackDone.includes(fid));
+      if (missingFrags.length > 0) {
+        throw Object.assign(
+          new Error(`Fallback Decryption required for bypassed fragments (${missingFrags.join(', ')}) before stabilizing Vault B.`),
+          { statusCode: 409, code: 'FALLBACK_DECRYPTION_REQUIRED', details: { missingFragments: missingFrags } }
+        );
+      }
+    }
+
+    // Correct Answer! Separate OPTIONAL bonus discovery from CORE completion progression.
     const allGateQRes = await client.query(
-      `SELECT id, vault_clue_reward FROM r5_questions WHERE gate_number = $1 AND is_active = TRUE ORDER BY display_order ASC`,
+      overhaul
+        ? `SELECT id, COALESCE(question_role, 'CORE') AS question_role, vault_clue_reward, COALESCE(max_points, 20) AS max_points
+             FROM r5_questions WHERE gate_number = $1 AND is_active = TRUE ORDER BY display_order ASC`
+        : `SELECT id, 'CORE' AS question_role, vault_clue_reward, 20 AS max_points
+             FROM r5_questions WHERE gate_number = $1 AND is_active = TRUE ORDER BY display_order ASC`,
       [params.gateNumber]
     );
     const solvedQIds: string[] = Array.isArray(prog.solved_question_ids_json) ? [...prog.solved_question_ids_json] : [];
     const clues: string[] = Array.isArray(prog.collected_clues_json) ? [...prog.collected_clues_json] : [];
 
+    const alreadySolvedThisQ = solvedQIds.includes(question.id);
     if (isGambitActive) {
-      // Doom's Gambit fast-tracks all remaining questions in this gate!
       for (const gq of allGateQRes.rows) {
-        if (!solvedQIds.includes(gq.id)) solvedQIds.push(gq.id);
-        if (gq.vault_clue_reward && !clues.includes(gq.vault_clue_reward)) clues.push(gq.vault_clue_reward);
+        if ((gq.question_role ?? 'CORE') === 'CORE') {
+          if (!solvedQIds.includes(gq.id)) solvedQIds.push(gq.id);
+          if (gq.vault_clue_reward && !clues.includes(gq.vault_clue_reward)) clues.push(gq.vault_clue_reward);
+        }
       }
     } else {
-      if (!solvedQIds.includes(question.id)) solvedQIds.push(question.id);
+      if (!alreadySolvedThisQ) solvedQIds.push(question.id);
       if (question.vault_clue_reward && !clues.includes(question.vault_clue_reward)) {
         clues.push(question.vault_clue_reward);
       }
     }
 
-    const gateFullySolved = solvedQIds.length >= allGateQRes.rows.length;
+    const optionalBonusPts = questionRole === 'OPTIONAL' && !alreadySolvedThisQ ? Number(roundCfg.optional_discovery_bonus_pts ?? 5) : 0;
+
+    const coreQuestionIds = allGateQRes.rows.filter((gq) => (gq.question_role ?? 'CORE') === 'CORE').map((gq) => gq.id);
+    const gateFullySolved = questionRole === 'CORE' && coreQuestionIds.every((id) => solvedQIds.includes(id));
 
     if (!gateFullySolved) {
       await client.query(
-        `UPDATE r5_team_progress
-            SET solved_question_ids_json = $3, collected_clues_json = $4
-          WHERE team_id = $1 AND gate_number = $2`,
+        overhaul
+          ? `UPDATE r5_team_progress
+                SET solved_question_ids_json = $3, collected_clues_json = $4, state_version = state_version + 1
+              WHERE team_id = $1 AND gate_number = $2`
+          : `UPDATE r5_team_progress
+                SET solved_question_ids_json = $3, collected_clues_json = $4
+              WHERE team_id = $1 AND gate_number = $2`,
         [params.teamId, params.gateNumber, JSON.stringify(solvedQIds), JSON.stringify(clues)]
       );
-      return {
+      const partialOut = {
         correct: true,
         gateSolved: false,
         lockedOutTeams: [],
@@ -587,15 +820,28 @@ export async function evaluateRound5Submission(params: {
         gambitPenaltyPts: 0,
         eclipseBonusPts: 0,
         gambitSurgePts: 0,
+        optionalBonusPts,
+        fragmentSynergyPts: 0,
+        pairwiseAccuracy,
         shieldBlockedCooldown: false,
       };
+      if (overhaul && params.idempotencyKey) {
+        await saveRound5IdempotentReplay(client, params.teamId, `sub:${params.gateNumber}:${params.questionId}:${params.idempotencyKey}`, 200, partialOut);
+      }
+      return partialOut;
     }
 
-    // Entire Gate Solved!
+    // Entire Chapter CORE Solved!
     await client.query(
-      `UPDATE r5_team_progress
-          SET status = 'SOLVED', solved_at = NOW(), solved_question_ids_json = $3, collected_clues_json = $4
-        WHERE team_id = $1 AND gate_number = $2`,
+      overhaul
+        ? `UPDATE r5_team_progress
+              SET status = 'SOLVED', solved_at = NOW(), solved_question_ids_json = $3,
+                  collected_clues_json = $4, best_partial_score = GREATEST(COALESCE(best_partial_score, 0), 20),
+                  state_version = state_version + 1
+            WHERE team_id = $1 AND gate_number = $2`
+        : `UPDATE r5_team_progress
+              SET status = 'SOLVED', solved_at = NOW(), solved_question_ids_json = $3, collected_clues_json = $4
+            WHERE team_id = $1 AND gate_number = $2`,
       [params.teamId, params.gateNumber, JSON.stringify(solvedQIds), JSON.stringify(clues)]
     );
 
@@ -603,20 +849,58 @@ export async function evaluateRound5Submission(params: {
     const eclipseBonusPts = activeDecree?.effect_code === 'LIGHTS_OUT' ? 15 : 0;
     const energyGain = 15 + (isGambitActive ? 50 : 0) + (activeDecree?.effect_code === 'LIGHTS_OUT' ? 35 : 0);
 
-    await client.query(
-      `UPDATE r5_tactical_state
-          SET energy = LEAST(200, energy + $2),
-              gambit_until = CASE WHEN $3 THEN NULL ELSE gambit_until END,
-              updated_at = NOW()
-        WHERE team_id = $1`,
-      [params.teamId, energyGain, isGambitActive]
-    );
+    // Collect Primary Clue Fragment FRAG-01..04 on Chapters 1..4 & calculate organic fragment synergy on Chapter 5
+    const nextCollectedFrags: string[] = overhaul && Array.isArray(tacRow.collected_fragments_json) ? [...tacRow.collected_fragments_json] : [];
+    if (overhaul && params.gateNumber <= 4) {
+      const fragTag = `FRAG-0${params.gateNumber}`;
+      if (!nextCollectedFrags.includes(fragTag)) nextCollectedFrags.push(fragTag);
+    }
+    const fragmentSynergyPts =
+      overhaul && params.gateNumber === 5 ? nextCollectedFrags.length * Number(roundCfg.fragment_synergy_pts ?? 5) : 0;
+
+    if (overhaul) {
+      await client.query(
+        `UPDATE r5_tactical_state
+            SET energy = LEAST(200, energy + $2),
+                gambit_until = CASE WHEN $3 THEN NULL ELSE gambit_until END,
+                collected_fragments_json = $4,
+                final_closure_status = CASE WHEN $5 = 5 THEN 'VAULT_COMPLETED' ELSE final_closure_status END,
+                final_submitted_at = CASE WHEN $5 = 5 THEN NOW() ELSE final_submitted_at END,
+                final_snapshot_json = CASE WHEN $5 = 5 THEN $6::jsonb ELSE final_snapshot_json END,
+                updated_at = NOW()
+          WHERE team_id = $1`,
+        [
+          params.teamId,
+          energyGain,
+          isGambitActive,
+          JSON.stringify(nextCollectedFrags),
+          params.gateNumber,
+          params.gateNumber === 5
+            ? JSON.stringify({
+                breachedAt: new Date().toISOString(),
+                collectedFragments: nextCollectedFrags,
+                solvedVectorSubmitted: true,
+              })
+            : null,
+        ]
+      );
+    } else {
+      await client.query(
+        `UPDATE r5_tactical_state
+            SET energy = LEAST(200, energy + $2),
+                gambit_until = CASE WHEN $3 THEN NULL ELSE gambit_until END,
+                updated_at = NOW()
+          WHERE team_id = $1`,
+        [params.teamId, energyGain, isGambitActive]
+      );
+    }
 
     const lockedOutTeams: string[] = [];
     const gateRow = (await client.query(`SELECT * FROM r5_gates WHERE gate_number = $1 FOR UPDATE`, [params.gateNumber])).rows[0];
+    const checkpointsEnabled = roundCfg.checkpoint_lockouts_enabled !== undefined ? Boolean(roundCfg.checkpoint_lockouts_enabled) : true;
 
-    // Check Gate 2 & Gate 4 checkpoint lockouts (only stragglers whose gate_number = $1 is NOT yet SOLVED)
-    if (gateRow.survivors_after_gate && params.gateNumber < 5) {
+    // Check Gate 2 & Gate 4 checkpoint lockouts if enabled
+    if (checkpointsEnabled && gateRow.survivors_after_gate && params.gateNumber < 5) {
       const solvedGateRes = await client.query(
         `SELECT COUNT(*)::int AS cnt FROM r5_team_progress WHERE gate_number = $1 AND status = 'SOLVED'`,
         [params.gateNumber]
@@ -675,7 +959,7 @@ export async function evaluateRound5Submission(params: {
       }
     }
 
-    return {
+    const solvedOut = {
       correct: true,
       gateSolved: true,
       lockedOutTeams,
@@ -684,9 +968,23 @@ export async function evaluateRound5Submission(params: {
       gambitPenaltyPts: 0,
       eclipseBonusPts,
       gambitSurgePts,
+      optionalBonusPts,
+      fragmentSynergyPts,
+      collectedFragments: nextCollectedFrags,
+      stage1EndingUnlocked: params.gateNumber === 5,
+      pairwiseAccuracy,
       shieldBlockedCooldown: false,
     };
+    if (overhaul && params.idempotencyKey) {
+      await saveRound5IdempotentReplay(client, params.teamId, `sub:${params.gateNumber}:${params.questionId}:${params.idempotencyKey}`, 200, solvedOut);
+    }
+    return solvedOut;
   });
+
+  if ((outcome as any)._replayed) {
+    const { _replayed: _ignored, ...cleanReplay } = outcome as any;
+    return cleanReplay;
+  }
 
   if (outcome.gambitPenaltyPts < 0) {
     await appendScoreEntry({
@@ -699,13 +997,24 @@ export async function evaluateRound5Submission(params: {
     });
   }
 
+  if (outcome.optionalBonusPts > 0) {
+    await appendScoreEntry({
+      teamId: params.teamId,
+      roundId: 5,
+      category: `R5_OPTIONAL_DISCOVERY_G${params.gateNumber}`,
+      pointsDelta: outcome.optionalBonusPts,
+      scoreSource: 'AUTO_CALC',
+      actorUserId: params.userId,
+    });
+  }
+
   if (outcome.gateSolved) {
     await grantCatchupEnergy(params.teamId, params.gateNumber);
     await appendScoreEntry({
       teamId: params.teamId,
       roundId: 5,
       category: `R5_GATE_${params.gateNumber}_SOLVED`,
-      pointsDelta: 20 + outcome.eclipseBonusPts + outcome.gambitSurgePts,
+      pointsDelta: 20 + outcome.eclipseBonusPts + outcome.gambitSurgePts + (outcome.fragmentSynergyPts ?? 0),
       scoreSource: 'AUTO_CALC',
       actorUserId: params.userId,
     });

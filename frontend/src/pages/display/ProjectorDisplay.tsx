@@ -1228,11 +1228,6 @@ export const ProjectorDisplay: React.FC<{
                               SHIELDED
                             </span>
                           )}
-                          {f.tac?.gambit_until && new Date(f.tac.gambit_until).getTime() > nowTs && (
-                            <span className="rounded-md border border-multiverse bg-multiverse/25 px-2.5 py-0.5 font-bold text-[#EDE9FE]">
-                              GAMBIT ACTIVE
-                            </span>
-                          )}
                           <span className="font-semibold text-slate-200">{f.status}</span>
                         </div>
                       </div>
