@@ -11,6 +11,7 @@ RUN npm --prefix backend ci --no-audit --no-fund && \
 
 COPY backend/tsconfig.json ./backend/
 COPY backend/src ./backend/src
+COPY backend/assets ./backend/assets
 COPY frontend ./frontend
 COPY database ./database
 
@@ -34,6 +35,7 @@ COPY backend/package.json backend/package-lock.json ./backend/
 RUN npm --prefix backend ci --omit=dev --no-audit --no-fund
 
 COPY --from=builder /app/backend/dist ./backend/dist
+COPY --from=builder /app/backend/assets ./backend/assets
 COPY --from=builder /app/frontend/dist ./frontend/dist
 COPY --from=builder /app/database ./database
 COPY uploads ./uploads

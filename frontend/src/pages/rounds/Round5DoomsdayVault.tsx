@@ -683,12 +683,12 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                       onChange={(e) => setFallbackInputs((p) => ({ ...p, [fid]: e.target.value }))}
                       placeholder={
                         fid === 'FRAG-01'
-                          ? 'Firmware flag (e.g. FW-88R)'
+                          ? 'Mirror scarf color (e.g. CRIMSON)'
                           : fid === 'FRAG-02'
-                          ? 'Culprit name (e.g. Orlov)'
+                          ? 'Culprit name (e.g. ORLOV)'
                           : fid === 'FRAG-03'
-                          ? 'Seal badge # (e.g. 417)'
-                          : 'First push UTC time (e.g. 21:12)'
+                          ? 'Chime seal # (e.g. 417)'
+                          : 'Tamper UTC HHMM (e.g. 2112)'
                       }
                       className="command-inset flex-1 min-w-[180px] rounded-lg px-3 py-1.5 text-xs text-white"
                     />
@@ -943,7 +943,7 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                   <div className="space-y-3">
                     <div className="grid gap-2.5 sm:grid-cols-2">
                       <label className="text-xs space-y-1">
-                        <span className="font-mono text-slate-300">1. Responsible Instigator Surname</span>
+                        <span className="font-mono text-slate-300">1. Suspect Surname (Ch.2)</span>
                         <input
                           type="text"
                           disabled={qSolved}
@@ -954,18 +954,18 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                         />
                       </label>
                       <label className="text-xs space-y-1">
-                        <span className="font-mono text-slate-300">2. Overload Firmware Flag (Ch.1)</span>
+                        <span className="font-mono text-slate-300">2. Mirror Scarf Color (Ch.1)</span>
                         <input
                           type="text"
                           disabled={qSolved}
                           value={vaultCoords.firmware}
                           onChange={(e) => setVaultCoords((p) => ({ ...p, firmware: e.target.value }))}
-                          placeholder="e.g. FW88R"
+                          placeholder="e.g. CRIMSON"
                           className="command-inset w-full rounded-lg px-3 py-2 text-sm text-white"
                         />
                       </label>
                       <label className="text-xs space-y-1">
-                        <span className="font-mono text-slate-300">3. SEAL-OMEGA Initiator Badge (Ch.3)</span>
+                        <span className="font-mono text-slate-300">3. Chime Seal Code (Ch.3)</span>
                         <input
                           type="text"
                           disabled={qSolved}
@@ -976,7 +976,7 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                         />
                       </label>
                       <label className="text-xs space-y-1">
-                        <span className="font-mono text-slate-300">4. Firmware Push UTC HHMM (Ch.4)</span>
+                        <span className="font-mono text-slate-300">4. Tamper UTC HHMM (Ch.4)</span>
                         <input
                           type="text"
                           disabled={qSolved}
@@ -992,7 +992,7 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                       disabled={qSolved}
                       value={answers[q.id] ?? synthesizedVaultVector}
                       onChange={(e) => setAnswers((p) => ({ ...p, [q.id]: e.target.value }))}
-                      placeholder="Synthesized Vector (<SURNAME>-<FW>-<BADGE>-<HHMM>)"
+                      placeholder="Synthesized Key (<SURNAME>-<SCARF>-<SEAL>-<HHMM>)"
                       className="command-inset w-full rounded-xl px-4 py-3 font-mono text-sm text-white"
                     />
                   </div>

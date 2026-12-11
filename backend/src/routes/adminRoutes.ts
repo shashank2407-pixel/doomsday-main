@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import multer from 'multer';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -694,6 +696,63 @@ adminRouter.post('/round1/analyze-exceptional', async (req, res, next) => {
   try {
     const out = await analyzeRound1ExceptionalQueue(req.auth!.userId);
     res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+export async function ensureDefaultRound1CuratedScene(actorUserId?: string) {
+  const r1 = (await pool.query(`SELECT reference_asset_id FROM rounds WHERE id = 1`)).rows[0];
+  if (r1?.reference_asset_id) return null;
+  const srcPath = path.resolve(__dirname, '../../assets/competition/r1_scene_rooftop.webp');
+  if (!fs.existsSync(srcPath)) return null;
+  let uploaderId = actorUserId ?? null;
+  if (!uploaderId) {
+    const adminUser = (await pool.query(`SELECT id FROM users WHERE role_code IN ('SUPER_ADMIN','ADMIN') ORDER BY created_at ASC LIMIT 1`)).rows[0];
+    uploaderId = adminUser?.id ?? null;
+  }
+  if (!uploaderId) return null;
+  const asset = await ingestSanitizedImage({
+    buffer: fs.readFileSync(srcPath),
+    originalMime: 'image/webp',
+    assetType: 'IMAGE',
+    visibility: 'PUBLIC',
+    subfolder: 'round1_ref',
+    uploadedBy: uploaderId,
+  });
+  await pool.query(
+    `UPDATE rounds SET reference_asset_id = $1, version = version + 1, updated_at = NOW() WHERE id = 1 AND reference_asset_id IS NULL`,
+    [asset.id]
+  );
+  invalidateSnapshotCache();
+  clearMediaCache();
+  return asset;
+}
+
+adminRouter.post('/round1/use-curated-scene', validateBody(z.object({ sceneId: z.enum(['rooftop', 'lab']) }).strict()), async (req, res, next) => {
+  try {
+    const filename = req.body.sceneId === 'lab' ? 'r1_scene_lab.webp' : 'r1_scene_rooftop.webp';
+    const absPath = path.resolve(__dirname, '../../assets/competition', filename);
+    if (!fs.existsSync(absPath)) {
+      return res.status(404).json({ error: 'CURATED_ASSET_MISSING', message: `Curated scene file ${filename} not found.` });
+    }
+    const asset = await ingestSanitizedImage({
+      buffer: fs.readFileSync(absPath),
+      originalMime: 'image/webp',
+      assetType: 'IMAGE',
+      visibility: 'PUBLIC',
+      subfolder: 'round1_ref',
+      uploadedBy: req.auth!.userId,
+    });
+    await pool.query(
+      `UPDATE rounds SET reference_asset_id = $1, version = version + 1, updated_at = NOW() WHERE id = 1`,
+      [asset.id]
+    );
+    invalidateSnapshotCache();
+    clearMediaCache();
+    const snapshot = await getPublicEventSnapshot();
+    sseHub.broadcastPublicState(snapshot);
+    res.json({ ok: true, referenceAssetId: asset.id, sceneId: req.body.sceneId });
   } catch (err) {
     next(err);
   }

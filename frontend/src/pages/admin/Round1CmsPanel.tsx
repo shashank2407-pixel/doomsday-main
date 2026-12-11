@@ -223,6 +223,22 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
     }
   };
 
+  const handleSelectCuratedScene = async (sceneId: 'rooftop' | 'lab', title: string) => {
+    setSaving(true);
+    try {
+      await apiRequest('/admin/round1/use-curated-scene', {
+        method: 'POST',
+        body: JSON.stringify({ sceneId }),
+      });
+      await onUpdated();
+      onNotice(`Round 1 Reference Scene updated to "${title}" cleanly.`);
+    } catch (err) {
+      onNotice(err instanceof ApiError ? err.message : 'Unable to load curated reference scene.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleScanExceptional = async () => {
     setScanningAi(true);
     try {
@@ -259,6 +275,51 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
 
   return (
     <div className="space-y-4">
+      <div className="command-surface rounded-2xl border border-arcblue/45 p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-arcblue">
+              ROUND 1 CURATED CINEMATIC REFERENCE SCENES (1-CLICK READY)
+            </p>
+            <h3 className="font-display text-base font-extrabold uppercase text-white">
+              Recognizable Story Scenes for 15-Second Observation
+            </h3>
+          </div>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          {[
+            {
+              id: 'rooftop' as const,
+              title: 'Twilight Command Helipad (Default)',
+              img: '/competition/r1_scene_rooftop.webp',
+              desc: 'Armored crimson-gold sentinel holding cracked Earth hologram, emerald mystic with lantern, Pod 07, and 3 storm drones.',
+            },
+            {
+              id: 'lab' as const,
+              title: 'Sunset Orbital Workshop',
+              img: '/competition/r1_scene_lab.webp',
+              desc: 'Azure ring stabilizer on brass tripod workbench, planetary orbit chalkboard, open red toolbox, blueprints, and coffee mug.',
+            },
+          ].map((scene) => (
+            <div key={scene.id} className="command-inset rounded-xl border border-slateborder p-3 flex gap-3 items-center">
+              <img src={scene.img} alt={scene.title} className="h-20 w-32 rounded-lg object-cover border border-slateborder shrink-0" />
+              <div className="min-w-0 space-y-1.5 flex-1">
+                <p className="font-display text-sm font-bold text-white truncate">{scene.title}</p>
+                <p className="text-[11px] text-slate-300 line-clamp-2">{scene.desc}</p>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleSelectCuratedScene(scene.id, scene.title)}
+                  className="rounded-lg border border-arcblue/60 bg-arcblue/20 px-2.5 py-1 font-mono text-[11px] font-bold text-[#BAE6FD] hover:bg-arcblue hover:text-black disabled:opacity-50"
+                >
+                  Set Active Reference
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
       <form onSubmit={(e) => void handleSaveConfig(e)} className="command-surface rounded-2xl border border-avengergold/40 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slateborder pb-3">
           <div>

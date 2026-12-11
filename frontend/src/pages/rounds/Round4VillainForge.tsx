@@ -81,6 +81,46 @@ export const Round4VillainForge: React.FC<{ isMultiverse: boolean }> = ({ isMult
             </span>
           </div>
 
+          <div className="mt-4 grid gap-2 sm:grid-cols-4 text-[11px]">
+            <div className="command-inset rounded-lg border border-slateborder p-2.5">
+              <p className="font-mono font-bold text-latveria">1. RELATABILITY</p>
+              <p className="text-slate-300 mt-0.5">Every student instantly feels the pain (mess lines, dead Wi-Fi, 8 AM labs).</p>
+            </div>
+            <div className="command-inset rounded-lg border border-slateborder p-2.5">
+              <p className="font-mono font-bold text-latveria">2. DOMINO CHAOS</p>
+              <p className="text-slate-300 mt-0.5">How does one small annoyance spiral into a campus-wide superhero threat?</p>
+            </div>
+            <div className="command-inset rounded-lg border border-slateborder p-2.5">
+              <p className="font-mono font-bold text-latveria">3. IRONY &amp; FLAIR</p>
+              <p className="text-slate-300 mt-0.5">Give your villain a memorable title, dramatic origin, and signature weakness.</p>
+            </div>
+            <div className="command-inset rounded-lg border border-slateborder p-2.5">
+              <p className="font-mono font-bold text-latveria">4. 30-SEC HOOK</p>
+              <p className="text-slate-300 mt-0.5">Open strong—Hall Multiverse (50%) + Host Judges (30%) + AI (20%) score you!</p>
+            </div>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="font-mono text-slate-400 mr-1">Story Sparks:</span>
+            {[
+              { t: 'Midnight Wi-Fi Vampire', d: 'Campus router bandwidth vanishes precisely at 11:57 PM before portal lock, draining everyone into panic mode.' },
+              { t: 'Attendance Proxy Phantom', d: 'Hallway biometric scanner freezes 30 seconds before 8:00 AM roll call, trapping half the hostel outside.' },
+              { t: 'Group Project Ghost', d: 'A rogue clone vanishes from every shared doc right after typing "lets discuss tomorrow" until Doom turns it into an invisible army.' },
+            ].map((sp) => (
+              <button
+                key={sp.t}
+                type="button"
+                onClick={() => {
+                  setProblemTitle(sp.t);
+                  setProblemDescription(sp.d);
+                }}
+                className="rounded-md border border-latveria/40 bg-latveria/10 px-2 py-0.5 font-mono text-[#A7F3D0] hover:bg-latveria/20"
+              >
+                + {sp.t}
+              </button>
+            ))}
+          </div>
+
           <form onSubmit={handleSubmitPitch} className="mt-4 space-y-3.5">
             <div>
               <label htmlFor="r4-title" className="mb-1 block font-mono text-xs font-semibold uppercase tracking-wider text-slate-200">

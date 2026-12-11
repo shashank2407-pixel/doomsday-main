@@ -9,11 +9,13 @@ import { bootstrapInitialSuperAdmin, runMigrations } from './db/migrate';
 import { getPool } from './db/pool';
 import { startRound3DeadlineSweeper } from './services/round3BureauService';
 import { autoFinalizeExpiredRound5Runs } from './services/round5OverhaulService';
+import { ensureDefaultRound1CuratedScene } from './routes/adminRoutes';
 
 async function start() {
   if (env.AUTO_MIGRATE === 'true') {
     await runMigrations();
     await bootstrapInitialSuperAdmin();
+    await ensureDefaultRound1CuratedScene().catch(() => {});
   }
 
   const app = createApp();

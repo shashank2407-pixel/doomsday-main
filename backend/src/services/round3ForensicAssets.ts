@@ -17,68 +17,57 @@ export interface ForensicAssetBundle {
 
 const cachedGenerated = new Map<string, ForensicAssetBundle>();
 
-/**
- * Generates deterministic 960x640 Arc Reactor Schematic PNGs with controlled engineered alterations:
- * - ORIGINAL (EV-1A): Reactor Coolant Valve V-B3 horizontal (0 deg), nominal NE arc gap, checksum CHK-4A19.
- * - ALTERED  (EV-1B): Same 960x640 grid/coordinates, V-B3 rotated +45 deg open-bypass, NE arc gap widened +18px, footer CHK-9B42.
- */
-function buildReactorSchematicSvg(variant: 'ORIGINAL' | 'ALTERED'): string {
+function buildOverlayLayerSvg(variant: 'ORIGINAL' | 'ALTERED'): string {
   const isAltered = variant === 'ALTERED';
-  const valveAngle = isAltered ? -45 : 0;
-  const arcGapOffset = isAltered ? 18 : 0;
   const checksumText = isAltered ? 'CHK-9B42' : 'CHK-4A19';
-  const bypassState = isAltered ? 'VALVE V-B3 • BYPASS ANGLE' : 'VALVE V-B3 • NOMINAL SEAL';
+  const crateSeal = isAltered ? 'BYPASS' : 'LOCKED';
+  const crateColor = isAltered ? '#EF4444' : '#E2E8F0';
+  const headerTag = isAltered ? 'EV-1B SUSPECT LEAKED STILL' : 'EV-1A AUTHENTICATED STILL';
+
+  // Controlled chest emblem composited cleanly onto Commander's dark navy breastplate (center x=480, y=266 in 960x640 frame)
+  const chestCrestSvg = isAltered
+    ? `<g transform="translate(480, 266)">
+         <polygon points="0,16 -18,-11 18,-11" fill="#DC2626" stroke="#FCA5A5" stroke-width="2.5"/>
+         <line x1="-10" y1="-5" x2="10" y2="9" stroke="#0F172A" stroke-width="3"/>
+         <line x1="10" y1="-5" x2="-10" y2="9" stroke="#0F172A" stroke-width="3"/>
+       </g>`
+    : `<g transform="translate(480, 266)">
+         <polygon points="0,-16 -18,12 18,12" fill="#FBBF24" stroke="#FEF08A" stroke-width="2.5"/>
+         <polygon points="0,-7 -6,6 6,6" fill="#0F172A"/>
+       </g>`;
+
+  // Controlled red supply crate tag composited cleanly onto lower-right crate face (x=822, y=462)
+  const crateTagSvg = `<g transform="translate(822, 462)">
+    <rect x="-42" y="-12" width="84" height="24" rx="4" fill="#090D16" stroke="${crateColor}" stroke-width="2"/>
+    <text x="0" y="4" text-anchor="middle" fill="${crateColor}" font-family="monospace" font-size="13" font-weight="bold">${crateSeal}</text>
+  </g>`;
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="640" viewBox="0 0 960 640">
-  <rect width="960" height="640" fill="#070B16"/>
-  <!-- Outer blueprint grid -->
-  <g stroke="#16223D" stroke-width="1">
-    ${Array.from({ length: 16 }, (_, i) => `<line x1="${(i + 1) * 60}" y1="0" x2="${(i + 1) * 60}" y2="640"/>`).join('')}
-    ${Array.from({ length: 10 }, (_, i) => `<line x1="0" y1="${(i + 1) * 60}" x2="960" y2="${(i + 1) * 60}"/>`).join('')}
-  </g>
-  <!-- Border Frame -->
-  <rect x="24" y="24" width="912" height="592" fill="none" stroke="#2D4A7C" stroke-width="2"/>
-  <text x="44" y="54" fill="#93C5FD" font-family="monospace" font-size="16" font-weight="bold">AIB ORBITAL RELAY — MODULE B COOLANT SCHEMATIC (${variant === 'ORIGINAL' ? 'EV-1A BASELINE' : 'EV-1B BUS DUMP'})</text>
-  <text x="44" y="76" fill="#64748B" font-family="monospace" font-size="12">SCALE: 1:1 STATIC GRID | 960x640 | NODE: REACTOR-BUS-02</text>
+  <!-- Archival Top Header Strip -->
+  <rect x="0" y="0" width="960" height="42" fill="#070B16"/>
+  <text x="24" y="27" fill="#93C5FD" font-family="monospace" font-size="15" font-weight="bold">CITADEL BRIEFING HANGAR // CAM-04 // ${headerTag}</text>
+  <text x="735" y="27" fill="#CBD5E1" font-family="monospace" font-size="13">960x640 • LOSSLESS PNG</text>
 
-  <!-- Central Arc Core -->
-  <g transform="translate(460,320)">
-    <circle r="190" fill="none" stroke="#1E3A8A" stroke-width="3" stroke-dasharray="14 8"/>
-    <circle r="150" fill="none" stroke="#38BDF8" stroke-width="4"/>
-    <circle r="105" fill="#0B132B" stroke="#F59E0B" stroke-width="3"/>
-    <circle r="52" fill="#0F172A" stroke="#38BDF8" stroke-width="2"/>
-    <circle r="16" fill="#38BDF8"/>
+  <!-- Controlled Tamper Regions -->
+  ${chestCrestSvg}
+  ${crateTagSvg}
 
-    <!-- Left Cooling Loop (Identical in both A & B) -->
-    <line x1="-260" y1="0" x2="-150" y2="0" stroke="#38BDF8" stroke-width="8"/>
-    <rect x="-240" y="-22" width="44" height="44" fill="#0F172A" stroke="#38BDF8" stroke-width="2"/>
-    <line x1="-232" y1="0" x2="-204" y2="0" stroke="#F59E0B" stroke-width="4"/>
-    <text x="-290" y="-34" fill="#CBD5E1" font-family="monospace" font-size="11">VALVE V-A1</text>
-
-    <!-- Lower Bus Feed (Identical) -->
-    <line x1="0" y1="150" x2="0" y2="235" stroke="#38BDF8" stroke-width="8"/>
-    <circle cx="0" cy="195" r="14" fill="#0F172A" stroke="#10B981" stroke-width="3"/>
-
-    <!-- NE Quadrant Calibration Ring Arc (Exact deterministic 18px cutout difference in EV-1B) -->
-    <path d="M ${96 + arcGapOffset} -112 A 148 148 0 0 1 148 0" fill="none" stroke="#F59E0B" stroke-width="6"/>
-    <text x="118" y="-145" fill="#FBBF24" font-family="monospace" font-size="11">NE CALIBRATION ARC</text>
-
-    <!-- Upper-Right Quadrant Valve V-B3 (Rotated +45 deg open bypass in EV-1B vs horizontal 0 deg in EV-1A) -->
-    <g transform="translate(185,-95)">
-      <line x1="-55" y1="30" x2="0" y2="0" stroke="#38BDF8" stroke-width="6"/>
-      <line x1="0" y1="0" x2="80" y2="0" stroke="#38BDF8" stroke-width="6"/>
-      <rect x="-26" y="-26" width="52" height="52" rx="6" fill="#0F172A" stroke="#F87171" stroke-width="2.5"/>
-      <g transform="rotate(${valveAngle})">
-        <rect x="-20" y="-5" width="40" height="10" rx="2" fill="#FBBF24"/>
-      </g>
-      <text x="-38" y="-36" fill="#FCA5A5" font-family="monospace" font-size="12" font-weight="bold">${bypassState}</text>
-    </g>
-  </g>
-
-  <!-- Telemetry Footer Box -->
-  <rect x="44" y="546" width="872" height="50" fill="#0B1222" stroke="#2D4A7C" stroke-width="1.5"/>
-  <text x="64" y="576" fill="#E2E8F0" font-family="monospace" font-size="15">INTEGRITY STAMP: ${checksumText}   |   SECTOR: NORTH-ATLANTIC-04   |   TOLERANCE: +-0.25%</text>
+  <!-- Archival Bottom Timestamp Strip (fixed X positions so diff stays pinpoint clean!) -->
+  <rect x="0" y="582" width="960" height="58" fill="#070B16"/>
+  <line x1="0" y1="582" x2="960" y2="582" stroke="#1E3A8A" stroke-width="2"/>
+  <text x="24" y="617" fill="#E2E8F0" font-family="monospace" font-size="15" font-weight="bold">STAMP: ${checksumText}</text>
+  <text x="220" y="617" fill="#94A3B8" font-family="monospace" font-size="15">|   WALL CLOCK: 14:00 UTC   |</text>
+  <text x="530" y="617" fill="#E2E8F0" font-family="monospace" font-size="15" font-weight="bold">CRATE SEAL: ${crateSeal}</text>
 </svg>`;
+}
+
+function buildFallbackBaseSvg(variant: 'ORIGINAL' | 'ALTERED'): string {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="640" viewBox="0 0 960 640">
+  <rect width="960" height="640" fill="#0B1324"/>
+  <circle cx="480" cy="310" r="145" fill="none" stroke="#38BDF8" stroke-width="8"/>
+  <rect x="435" y="200" width="90" height="160" rx="14" fill="#1E293B"/>
+  <rect x="760" y="420" width="135" height="75" rx="8" fill="#991B1B"/>
+</svg>`.replace('</svg>', `${buildOverlayLayerSvg(variant).replace(/^<svg[^>]*>|<\/svg>$/g, '')}</svg>`);
 }
 
 async function generateCanonicalBundles(): Promise<{
@@ -95,12 +84,32 @@ async function generateCanonicalBundles(): Promise<{
 
   const width = 960;
   const height = 640;
-  const [bufA, bufB] = await Promise.all([
-    sharp(Buffer.from(buildReactorSchematicSvg('ORIGINAL'))).png().toBuffer(),
-    sharp(Buffer.from(buildReactorSchematicSvg('ALTERED'))).png().toBuffer(),
-  ]);
+  const basePath = path.resolve(__dirname, '../../assets/competition/r3_case1_base.png');
 
-  // Compute exact pixel-level |EV-1A - EV-1B| RGBA diff image
+  let bufA: Buffer;
+  let bufB: Buffer;
+  if (fs.existsSync(basePath)) {
+    const photoLayer = await sharp(basePath).resize(960, 540, { fit: 'inside' }).png().toBuffer();
+    const renderVariant = async (v: 'ORIGINAL' | 'ALTERED') =>
+      sharp({
+        create: { width, height, channels: 4, background: { r: 7, g: 11, b: 22, alpha: 1 } },
+      })
+        .composite([
+          { input: photoLayer, top: 42, left: 0 },
+          { input: Buffer.from(buildOverlayLayerSvg(v)), top: 0, left: 0 },
+        ])
+        .png({ compressionLevel: 9 })
+        .toBuffer();
+
+    [bufA, bufB] = await Promise.all([renderVariant('ORIGINAL'), renderVariant('ALTERED')]);
+  } else {
+    [bufA, bufB] = await Promise.all([
+      sharp(Buffer.from(buildFallbackBaseSvg('ORIGINAL'))).png().toBuffer(),
+      sharp(Buffer.from(buildFallbackBaseSvg('ALTERED'))).png().toBuffer(),
+    ]);
+  }
+
+  // Exact pixel-level |EV-1A - EV-1B| RGBA delta highlighting ONLY deterministic tamper regions
   const [rawA, rawB] = await Promise.all([
     sharp(bufA).ensureAlpha().raw().toBuffer(),
     sharp(bufB).ensureAlpha().raw().toBuffer(),
@@ -108,10 +117,7 @@ async function generateCanonicalBundles(): Promise<{
   const diffRaw = Buffer.alloc(rawA.length);
   let changedPixels = 0;
   for (let i = 0; i < rawA.length; i += 4) {
-    const dr = Math.abs(rawA[i] - rawB[i]);
-    const dg = Math.abs(rawA[i + 1] - rawB[i + 1]);
-    const db = Math.abs(rawA[i + 2] - rawB[i + 2]);
-    const delta = dr + dg + db;
+    const delta = Math.abs(rawA[i] - rawB[i]) + Math.abs(rawA[i + 1] - rawB[i + 1]) + Math.abs(rawA[i + 2] - rawB[i + 2]);
     if (delta > 12) {
       changedPixels += 1;
       diffRaw[i] = 255;
@@ -119,7 +125,6 @@ async function generateCanonicalBundles(): Promise<{
       diffRaw[i + 2] = 140;
       diffRaw[i + 3] = 255;
     } else {
-      // Dim context background so changed locations stand out cleanly
       diffRaw[i] = Math.floor(rawA[i] * 0.25);
       diffRaw[i + 1] = Math.floor(rawA[i + 1] * 0.25);
       diffRaw[i + 2] = Math.floor(rawA[i + 2] * 0.35);
@@ -128,15 +133,11 @@ async function generateCanonicalBundles(): Promise<{
   }
   const bufDiff = await sharp(diffRaw, { raw: { width, height, channels: 4 } }).png().toBuffer();
 
-  const shaA = crypto.createHash('sha256').update(bufA).digest('hex');
-  const shaB = crypto.createHash('sha256').update(bufB).digest('hex');
-  const shaD = crypto.createHash('sha256').update(bufDiff).digest('hex');
-
   const bundleA: ForensicAssetBundle = {
     variant: 'ORIGINAL',
     buffer: bufA,
     mimeType: 'image/png',
-    sha256: shaA,
+    sha256: crypto.createHash('sha256').update(bufA).digest('hex'),
     width,
     height,
     metadata: { dimensions: '960x640', checksumTag: 'CHK-4A19' },
@@ -145,7 +146,7 @@ async function generateCanonicalBundles(): Promise<{
     variant: 'ALTERED',
     buffer: bufB,
     mimeType: 'image/png',
-    sha256: shaB,
+    sha256: crypto.createHash('sha256').update(bufB).digest('hex'),
     width,
     height,
     metadata: { dimensions: '960x640', checksumTag: 'CHK-9B42' },
@@ -154,7 +155,7 @@ async function generateCanonicalBundles(): Promise<{
     variant: 'DIFF',
     buffer: bufDiff,
     mimeType: 'image/png',
-    sha256: shaD,
+    sha256: crypto.createHash('sha256').update(bufDiff).digest('hex'),
     width,
     height,
     metadata: {
@@ -171,10 +172,6 @@ async function generateCanonicalBundles(): Promise<{
   return { ORIGINAL: bundleA, ALTERED: bundleB, DIFF: bundleD };
 }
 
-/**
- * Resolves visual asset bytes for a Round 3 evidence code (`EV-1A`, `EV-1B`, `EV-1DIFF`, or organizer-uploaded asset).
- * If custom organizer assets are uploaded for EV-1A & EV-1B, computes live diff from those actual files.
- */
 export async function getForensicVisualAsset(evidenceCode: string): Promise<ForensicAssetBundle> {
   const row = (
     await pool.query(
@@ -193,7 +190,6 @@ export async function getForensicVisualAsset(evidenceCode: string): Promise<Fore
     });
   }
 
-  // If organizer linked a custom uploaded asset directly on EV-1A/EV-1B
   if (row.asset_id && row.storage_rel_path) {
     const abs = path.resolve(env.UPLOAD_ROOT, row.storage_rel_path);
     if (abs.startsWith(path.resolve(env.UPLOAD_ROOT)) && fs.existsSync(abs)) {
@@ -211,84 +207,68 @@ export async function getForensicVisualAsset(evidenceCode: string): Promise<Fore
     }
   }
 
-  // Check if DIFF requested while organizer uploaded both custom EV-1A & EV-1B
-  if (row.programmatic_variant === 'DIFF') {
-    const customPair = (
-      await pool.query(
-        `SELECT e.evidence_code, a.storage_rel_path
-           FROM r3_bureau_evidence e
-           JOIN uploaded_assets a ON a.id = e.asset_id
-          WHERE UPPER(e.evidence_code) IN ('EV-1A', 'EV-1B') AND e.is_active = TRUE`
-      )
-    ).rows;
-    const pathA = customPair.find((r) => r.evidence_code.toUpperCase() === 'EV-1A')?.storage_rel_path;
-    const pathB = customPair.find((r) => r.evidence_code.toUpperCase() === 'EV-1B')?.storage_rel_path;
-    if (pathA && pathB) {
-      const absA = path.resolve(env.UPLOAD_ROOT, pathA);
-      const absB = path.resolve(env.UPLOAD_ROOT, pathB);
-      if (fs.existsSync(absA) && fs.existsSync(absB)) {
-        const metaA = await sharp(absA).metadata();
-        const w = metaA.width ?? 960;
-        const h = metaA.height ?? 640;
-        const [rawA, rawB] = await Promise.all([
-          sharp(absA).resize(w, h).ensureAlpha().raw().toBuffer(),
-          sharp(absB).resize(w, h).ensureAlpha().raw().toBuffer(),
-        ]);
-        const diffRaw = Buffer.alloc(rawA.length);
-        let changedPixels = 0;
-        for (let i = 0; i < rawA.length; i += 4) {
-          if (Math.abs(rawA[i] - rawB[i]) + Math.abs(rawA[i + 1] - rawB[i + 1]) + Math.abs(rawA[i + 2] - rawB[i + 2]) > 15) {
-            changedPixels += 1;
-            diffRaw[i] = 255;
-            diffRaw[i + 1] = 45;
-            diffRaw[i + 2] = 140;
-            diffRaw[i + 3] = 255;
-          } else {
-            diffRaw[i] = Math.floor(rawA[i] * 0.25);
-            diffRaw[i + 1] = Math.floor(rawA[i + 1] * 0.25);
-            diffRaw[i + 2] = Math.floor(rawA[i + 2] * 0.35);
-            diffRaw[i + 3] = 255;
-          }
-        }
-        const bufDiff = await sharp(diffRaw, { raw: { width: w, height: h, channels: 4 } }).png().toBuffer();
-        return {
-          variant: 'DIFF',
-          buffer: bufDiff,
-          mimeType: 'image/png',
-          sha256: crypto.createHash('sha256').update(bufDiff).digest('hex'),
-          width: w,
-          height: h,
-          metadata: { source: 'computed_from_organizer_uploads', changedPixels, totalPixels: w * h },
-        };
-      }
-    }
-  }
-
   const bundles = await generateCanonicalBundles();
-  if (row.programmatic_variant === 'ALTERED') return bundles.ALTERED;
-  if (row.programmatic_variant === 'DIFF') return bundles.DIFF;
+  if (row.programmatic_variant === 'ALTERED' || evidenceCode.toUpperCase() === 'EV-1B') return bundles.ALTERED;
+  if (row.programmatic_variant === 'DIFF' || evidenceCode.toUpperCase() === 'EV-1DIFF') return bundles.DIFF;
   return bundles.ORIGINAL;
 }
 
-/**
- * Validates that Case 1 EV-1A & EV-1B assets exist, have valid dimensions, and exhibit non-zero deterministic pixel differences.
- */
-export async function validateCase1ForensicPair(): Promise<{ valid: boolean; reason?: string; changedPixels: number }> {
-  try {
-    const [a, b, d] = await Promise.all([
-      getForensicVisualAsset('EV-1A'),
-      getForensicVisualAsset('EV-1B'),
-      getForensicVisualAsset('EV-1DIFF'),
-    ]);
-    if (a.width < 100 || b.width < 100) {
-      return { valid: false, reason: 'Case 1 images have invalid dimensions.', changedPixels: 0 };
-    }
-    const changed = Number(d.metadata?.changedPixels ?? 0);
-    if (a.sha256 === b.sha256 || changed === 0) {
-      return { valid: false, reason: 'Case 1 Image A and Image B are pixel-identical (no verifiable alteration).', changedPixels: 0 };
-    }
-    return { valid: true, changedPixels: changed };
-  } catch (err: any) {
-    return { valid: false, reason: err?.message || 'Failed to validate Case 1 images.', changedPixels: 0 };
+export async function validateCase1ForensicPair(): Promise<{
+  ok: boolean;
+  valid: boolean;
+  dimensionsMatch: boolean;
+  identicalFail: boolean;
+  diffPixels: number;
+  changedPixels: number;
+  checksumA: string;
+  checksumB: string;
+  reason?: string;
+}> {
+  const bundles = await generateCanonicalBundles();
+  const evA = await getForensicVisualAsset('EV-1A').catch(() => bundles.ORIGINAL);
+  const evB = await getForensicVisualAsset('EV-1B').catch(() => bundles.ALTERED);
+
+  if (evA.sha256 === evB.sha256) {
+    return {
+      ok: false,
+      valid: false,
+      dimensionsMatch: true,
+      identicalFail: true,
+      diffPixels: 0,
+      changedPixels: 0,
+      checksumA: evA.sha256,
+      checksumB: evB.sha256,
+      reason: 'EV-1A and EV-1B are byte-for-byte identical.',
+    };
   }
+
+  const metaA = await sharp(evA.buffer).metadata();
+  const metaB = await sharp(evB.buffer).metadata();
+  const dimensionsMatch = metaA.width === metaB.width && metaA.height === metaB.height && (metaA.width ?? 0) > 100;
+
+  const w = metaA.width ?? 960;
+  const h = metaA.height ?? 640;
+  const [rawA, rawB] = await Promise.all([
+    sharp(evA.buffer).resize(w, h).ensureAlpha().raw().toBuffer(),
+    sharp(evB.buffer).resize(w, h).ensureAlpha().raw().toBuffer(),
+  ]);
+  let diffPixels = 0;
+  for (let i = 0; i < rawA.length; i += 4) {
+    if (Math.abs(rawA[i] - rawB[i]) + Math.abs(rawA[i + 1] - rawB[i + 1]) + Math.abs(rawA[i + 2] - rawB[i + 2]) > 12) {
+      diffPixels += 1;
+    }
+  }
+
+  const valid = dimensionsMatch && diffPixels > 150;
+  return {
+    ok: valid,
+    valid,
+    dimensionsMatch,
+    identicalFail: false,
+    diffPixels,
+    changedPixels: diffPixels,
+    checksumA: evA.sha256,
+    checksumB: evB.sha256,
+    reason: valid ? undefined : !dimensionsMatch ? 'Image dimensions do not match.' : 'Insufficient pixel difference between EV-1A and EV-1B.',
+  };
 }

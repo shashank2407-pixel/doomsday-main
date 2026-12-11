@@ -338,9 +338,9 @@ export async function bypassRound5Chapter(params: {
 }
 
 const FALLBACK_EXPECTED: Record<string, { accepted: string[]; tokenSummary: string }> = {
-  'FRAG-01': { accepted: ['FW-88R', 'FW88R', 'DELTA-09', 'FW 88R'], tokenSummary: 'FW-88R' },
-  'FRAG-02': { accepted: ['ORLOV', 'VIKTOR ORLOV', 'DIRECTOR ORLOV'], tokenSummary: 'ORLOV (#009)' },
-  'FRAG-03': { accepted: ['417', '#417', 'VANCE', 'ELENA VANCE', '4-1-7'], tokenSummary: 'SEAL-OMEGA #417' },
+  'FRAG-01': { accepted: ['CRIMSON', 'RED', 'CRIMSON SCARF', 'RED SCARF', 'CRIMSON COAT', 'FW-88R', 'FW88R', 'DELTA-09', 'FW 88R'], tokenSummary: 'CRIMSON SCARF (#09)' },
+  'FRAG-02': { accepted: ['ORLOV', 'VIKTOR ORLOV', 'DIRECTOR ORLOV'], tokenSummary: 'ORLOV (#09)' },
+  'FRAG-03': { accepted: ['417', '#417', 'VANCE', 'ELENA VANCE', '4-1-7'], tokenSummary: 'VANCE SEAL #417' },
   'FRAG-04': { accepted: ['2112', '21:12', '2112Z', '21:12 UTC', 'EVT-5B'], tokenSummary: '21:12 UTC (EVT-5B)' },
 };
 
