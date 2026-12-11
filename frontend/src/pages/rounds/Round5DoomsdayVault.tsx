@@ -124,9 +124,10 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
 
   useEffect(() => {
     void loadState();
+    const jitterMs = Math.floor(Math.random() * 1500);
     const id = window.setInterval(() => {
       if (!document.hidden) void loadState();
-    }, 4500);
+    }, 5000 + jitterMs);
     const tick = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => {
       clearInterval(id);

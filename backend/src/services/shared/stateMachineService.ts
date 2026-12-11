@@ -65,7 +65,6 @@ export function invalidateSnapshotCache() {
   snapshotGeneration += 1;
   cachedSnapshot = null;
   inFlightSnapshot = null;
-  clearSessionCache();
   for (const fn of cacheInvalidateListeners) fn();
 }
 
@@ -240,29 +239,34 @@ export async function transitionEventState(params: {
         // When opening a fresh Round 3 session (not resuming from EMERGENCY_PAUSED),
         // clear stale AUTO_SUBMITTED_PARTIAL / test-run locks left over from expired runs so squads aren't locked out.
         if (roundId === 3) {
-          await client.query(`SET LOCAL app.allow_admin_purge = 'on'`);
-          await client.query(
-            `DELETE FROM r3_bureau_judge_audits
-              WHERE submission_id IN (
-                SELECT id FROM r3_bureau_submissions WHERE submission_type = 'AUTO_SUBMITTED_PARTIAL' OR is_test_record = TRUE
-              )`
+          const hasBureauRes = await client.query<{ ok: boolean }>(
+            `SELECT to_regclass('public.r3_bureau_submissions') IS NOT NULL AS ok`
           );
-          await client.query(
-            `DELETE FROM r3_bureau_ai_grading_jobs
-              WHERE submission_id IN (
-                SELECT id FROM r3_bureau_submissions WHERE submission_type = 'AUTO_SUBMITTED_PARTIAL' OR is_test_record = TRUE
-              )`
-          );
-          await client.query(
-            `DELETE FROM r3_bureau_submissions WHERE submission_type = 'AUTO_SUBMITTED_PARTIAL' OR is_test_record = TRUE`
-          );
-          await client.query(
-            `UPDATE r3_bureau_team_workspaces
-                SET submission_status = 'IN_PROGRESS',
-                    submitted_at = NULL,
-                    updated_at = NOW()
-              WHERE submission_status = 'AUTO_SUBMITTED_PARTIAL'`
-          );
+          if (hasBureauRes.rows[0]?.ok) {
+            await client.query(`SET LOCAL app.allow_admin_purge = 'on'`);
+            await client.query(
+              `DELETE FROM r3_bureau_judge_audits
+                WHERE submission_id IN (
+                  SELECT id FROM r3_bureau_submissions WHERE submission_type = 'AUTO_SUBMITTED_PARTIAL' OR is_test_record = TRUE
+                )`
+            );
+            await client.query(
+              `DELETE FROM r3_bureau_ai_grading_jobs
+                WHERE submission_id IN (
+                  SELECT id FROM r3_bureau_submissions WHERE submission_type = 'AUTO_SUBMITTED_PARTIAL' OR is_test_record = TRUE
+                )`
+            );
+            await client.query(
+              `DELETE FROM r3_bureau_submissions WHERE submission_type = 'AUTO_SUBMITTED_PARTIAL' OR is_test_record = TRUE`
+            );
+            await client.query(
+              `UPDATE r3_bureau_team_workspaces
+                  SET submission_status = 'IN_PROGRESS',
+                      submitted_at = NULL,
+                      updated_at = NOW()
+                WHERE submission_status = 'AUTO_SUBMITTED_PARTIAL'`
+            );
+          }
           await client.query(
             `UPDATE r3_submissions
                 SET status = 'DRAFT',
@@ -437,6 +441,10 @@ export async function transitionEventState(params: {
   });
 
   invalidateSnapshotCache();
+  if (params.targetStatus === 'ROUND_ACTIVE' && result.roundId === 5) {
+    // Teams promote from ACTIVE -> FINALIST on Round 5 open; flush cached teamStatus immediately.
+    clearSessionCache();
+  }
   if (params.targetStatus === 'RESULTS') {
     if (result.roundId === 1) {
       const { aggregateRound1Scores } = await import('../round1Service');

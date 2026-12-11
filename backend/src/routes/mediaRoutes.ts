@@ -18,12 +18,13 @@ interface CachedAssetMeta {
   is_r3_secret: boolean;
   is_r3_comp: boolean;
   r5_gate_number: number | null;
+  r1_owner_team_id: string | null;
   expiresAtMs: number;
 }
 
-const MAX_META_CACHE = 300;
-const MAX_MEM_BYTES = 256 * 1024;
-const MAX_MEM_ITEMS = 60;
+const MAX_META_CACHE = 400;
+const MAX_MEM_BYTES = 1536 * 1024;
+const MAX_MEM_ITEMS = 80;
 const assetMetaCache = new Map<string, CachedAssetMeta>();
 const assetBufferCache = new Map<string, { buf: Buffer; expiresAtMs: number }>();
 const inFlightMeta = new Map<string, Promise<CachedAssetMeta | null>>();
@@ -35,6 +36,9 @@ export function clearMediaCache() {
 }
 
 async function loadAssetMeta(assetId: string): Promise<CachedAssetMeta | null> {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(assetId)) {
+    return null;
+  }
   const now = Date.now();
   const cached = assetMetaCache.get(assetId);
   if (cached && now < cached.expiresAtMs) return cached;
@@ -47,7 +51,11 @@ async function loadAssetMeta(assetId: string): Promise<CachedAssetMeta | null> {
       `SELECT a.storage_rel_path, a.mime_type, a.sha256_hex, a.file_size_bytes,
               EXISTS(SELECT 1 FROM r3_answer_keys k WHERE k.original_ref_asset_id = a.id OR k.highlight_overlay_id = a.id) AS is_r3_secret,
               EXISTS(SELECT 1 FROM r3_images i WHERE i.competition_asset_id = a.id) AS is_r3_comp,
-              (SELECT q.gate_number FROM r5_questions q WHERE q.media_asset_id = a.id LIMIT 1) AS r5_gate_number
+              (SELECT q.gate_number FROM r5_questions q WHERE q.media_asset_id = a.id LIMIT 1) AS r5_gate_number,
+              COALESCE(
+                (SELECT g.team_id FROM r1_generations g WHERE g.full_asset_id = a.id OR g.thumbnail_asset_id = a.id LIMIT 1),
+                (SELECT s.team_id FROM r1_submissions s WHERE s.final_asset_id = a.id LIMIT 1)
+              ) AS r1_owner_team_id
          FROM uploaded_assets a
         WHERE a.id = $1`,
       [assetId]
@@ -62,7 +70,8 @@ async function loadAssetMeta(assetId: string): Promise<CachedAssetMeta | null> {
       is_r3_secret: Boolean(rows[0].is_r3_secret),
       is_r3_comp: Boolean(rows[0].is_r3_comp),
       r5_gate_number: rows[0].r5_gate_number ?? null,
-      expiresAtMs: Date.now() + 5000,
+      r1_owner_team_id: rows[0].r1_owner_team_id ?? null,
+      expiresAtMs: Date.now() + 30_000,
     };
     if (assetMetaCache.size >= MAX_META_CACHE) {
       const oldest = assetMetaCache.keys().next().value;
@@ -178,35 +187,20 @@ mediaRouter.get('/display/:assetId', async (req, res, next) => {
  * Serves protected PRIVATE assets to authenticated users after role & phase verification.
  */
 mediaRouter.get('/private/:assetId', authMiddleware, requireApiOnboarding(), async (req, res, next) => {
-  const requestedAssetId = String(req.params.assetId || '');
-  if (
-    req.auth?.role === 'TEAM' &&
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestedAssetId)
-  ) {
-    const ownerRes = await pool
-      .query<{ team_id: string }>(
-        `SELECT team_id FROM r1_generations WHERE full_asset_id = $1 OR thumbnail_asset_id = $1
-         UNION
-         SELECT team_id FROM r1_submissions WHERE final_asset_id = $1
-         LIMIT 1`,
-        [requestedAssetId]
-      )
-      .catch(() => ({ rows: [] as Array<{ team_id: string }> }));
-    if (ownerRes.rows.length > 0 && ownerRes.rows[0].team_id !== req.auth.teamId) {
-      return res.status(403).json({
-        error: 'ASSET_TEAM_ISOLATED',
-        message: 'Access denied: Round 1 generated media belongs strictly to the creating squad.',
-      });
-    }
-  }
   try {
-    const assetId = String(req.params.assetId);
+    const assetId = String(req.params.assetId || '');
     const meta = await loadAssetMeta(assetId);
     if (!meta) {
       return res.status(404).json({ error: 'ASSET_NOT_FOUND' });
     }
 
     if (req.auth!.role === 'TEAM') {
+      if (meta.r1_owner_team_id && meta.r1_owner_team_id !== req.auth!.teamId) {
+        return res.status(403).json({
+          error: 'ASSET_TEAM_ISOLATED',
+          message: 'Access denied: Round 1 generated media belongs strictly to the creating squad.',
+        });
+      }
       const snapshot = await getPublicEventSnapshot();
       const state = snapshot.event;
       const r1 = snapshot.rounds.find((r: any) => r.id === 1);

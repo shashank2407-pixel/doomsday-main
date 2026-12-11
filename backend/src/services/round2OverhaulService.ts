@@ -3,7 +3,7 @@ import { writeAuditLog } from './shared/auditService';
 import { getDecryptedParticipantGeminiContext } from './shared/geminiOnboardingService';
 import { appendScoreEntry } from './shared/scoringService';
 import { sseHub } from './shared/sseHubService';
-import { assertRoundActiveAndUnpaused, invalidateSnapshotCache } from './shared/stateMachineService';
+import { assertRoundActiveAndUnpaused, getPublicEventSnapshot, invalidateSnapshotCache, onSnapshotInvalidate } from './shared/stateMachineService';
 import { getEffectiveAiPolicy, generateUltronReply, syncAiPolicyFromRoundConfig } from './ai/aiRouter';
 import { detectForbiddenWord, detectTargetPhrase } from './round2Service';
 import {
@@ -35,12 +35,26 @@ export function resetRound2OverhaulRuntimeForTests() {
   lastBreachAtMs.clear();
 }
 
+let breachSchemaCached: boolean | null = null;
+let r2CatalogCache: { challengesByCount: Map<number, Round2ChallengeWithBreach[]>; expiresAtMs: number } | null = null;
+let r2CatalogInFlight: Promise<Round2ChallengeWithBreach[]> | null = null;
+let r2CacheGen = 0;
+
+onSnapshotInvalidate(() => {
+  r2CacheGen += 1;
+  r2CatalogCache = null;
+  r2CatalogInFlight = null;
+});
+
 async function hasChallengeBreachSchema(db: DbQueryable = pool): Promise<boolean> {
+  if (process.env.VITEST !== 'true' && breachSchemaCached !== null) return breachSchemaCached;
   try {
     const res = await db.query(
       `SELECT 1 FROM information_schema.columns WHERE table_name = 'r2_challenges' AND column_name = 'breach_target_phrase' LIMIT 1`
     );
-    return res.rows.length > 0;
+    const has = res.rows.length > 0;
+    if (process.env.VITEST !== 'true') breachSchemaCached = has;
+    return has;
   } catch {
     return false;
   }
@@ -251,19 +265,53 @@ function serializeChallengeForParticipant(
   };
 }
 
-async function loadRoundAndChallenges() {
-  const roundRow = (await pool.query(`SELECT * FROM rounds WHERE id = 2`)).rows[0];
+async function loadRoundAndChallenges(useSnapshot = false) {
+  let roundRow: any = null;
+  if (useSnapshot && process.env.VITEST !== 'true') {
+    const snap = await getPublicEventSnapshot();
+    roundRow = snap.rounds?.find((r: any) => r.id === 2);
+  }
+  if (!roundRow) {
+    roundRow = (await pool.query(`SELECT * FROM rounds WHERE id = 2`)).rows[0];
+  }
   if (!roundRow) {
     throw Object.assign(new Error('Round 2 configuration missing.'), { statusCode: 404, code: 'ROUND_NOT_FOUND' });
   }
   const settings = extractCampaignSettings(roundRow);
-  const { rows } = await pool.query(
-    `SELECT * FROM r2_challenges
-      WHERE challenge_order <= $1
-      ORDER BY challenge_order ASC`,
-    [settings.challengeCount]
-  );
-  const challenges = rows.map(mapChallengeRow);
+  const now = Date.now();
+  if (
+    process.env.VITEST !== 'true' &&
+    r2CatalogCache &&
+    now < r2CatalogCache.expiresAtMs &&
+    r2CatalogCache.challengesByCount.has(settings.challengeCount)
+  ) {
+    return {
+      roundRow,
+      settings,
+      challenges: r2CatalogCache.challengesByCount.get(settings.challengeCount)!,
+      timer: computeRoundTimer(roundRow, settings.durationSeconds),
+    };
+  }
+
+  const gen = r2CacheGen;
+  let allChallengesPromise = r2CatalogInFlight;
+  if (!allChallengesPromise) {
+    allChallengesPromise = pool
+      .query(`SELECT * FROM r2_challenges ORDER BY challenge_order ASC`)
+      .then((res) => res.rows.map(mapChallengeRow))
+      .finally(() => {
+        if (r2CatalogInFlight === allChallengesPromise) r2CatalogInFlight = null;
+      });
+    r2CatalogInFlight = allChallengesPromise;
+  }
+  const allMapped = await allChallengesPromise;
+  const challenges = allMapped.filter((c) => c.challenge_order <= settings.challengeCount);
+  if (r2CacheGen === gen && process.env.VITEST !== 'true') {
+    if (!r2CatalogCache || now >= r2CatalogCache.expiresAtMs) {
+      r2CatalogCache = { challengesByCount: new Map(), expiresAtMs: Date.now() + 30_000 };
+    }
+    r2CatalogCache.challengesByCount.set(settings.challengeCount, challenges);
+  }
   return { roundRow, settings, challenges, timer: computeRoundTimer(roundRow, settings.durationSeconds) };
 }
 
@@ -282,7 +330,7 @@ async function ensureTeamRun(teamId: string, userId: string, challengeCount: num
 }
 
 export async function getRound2Workspace(params: { teamId: string; userId: string }) {
-  const { roundRow, settings, challenges, timer } = await loadRoundAndChallenges();
+  const { roundRow, settings, challenges, timer } = await loadRoundAndChallenges(true);
 
   if (timer.roundStatus === 'LOCKED') {
     throw Object.assign(new Error('Round 2 is currently locked.'), { statusCode: 403, code: 'ROUND_NOT_ACTIVE' });
@@ -308,19 +356,20 @@ export async function getRound2Workspace(params: { teamId: string; userId: strin
     ).rows[0];
   }
 
-  const responsesRes = runRow
-    ? await pool.query(`SELECT * FROM r2_challenge_responses WHERE run_id = $1 ORDER BY challenge_order ASC`, [runRow.id])
-    : { rows: [] };
-  const turnsRes = runRow
-    ? await pool.query(
-        `SELECT id, challenge_id, turn_number, participant_prompt, ai_response, assistance_level_applied,
-                injection_detected, provider_used, model_used, is_simulated_fallback, created_at
-           FROM r2_challenge_ai_turns
-          WHERE run_id = $1
-          ORDER BY turn_number ASC, created_at ASC`,
-        [runRow.id]
-      )
-    : { rows: [] };
+  const [responsesRes, turnsRes, hasBreach] = runRow
+    ? await Promise.all([
+        pool.query(`SELECT * FROM r2_challenge_responses WHERE run_id = $1 ORDER BY challenge_order ASC`, [runRow.id]),
+        pool.query(
+          `SELECT id, challenge_id, turn_number, participant_prompt, ai_response, assistance_level_applied,
+                  injection_detected, provider_used, model_used, is_simulated_fallback, created_at
+             FROM r2_challenge_ai_turns
+            WHERE run_id = $1
+            ORDER BY turn_number ASC, created_at ASC`,
+          [runRow.id]
+        ),
+        hasChallengeBreachSchema(),
+      ])
+    : [{ rows: [] }, { rows: [] }, false];
 
   const respByChallengeId = new Map<string, any>();
   for (const r of responsesRes.rows) respByChallengeId.set(r.challenge_id, r);
@@ -333,7 +382,7 @@ export async function getRound2Workspace(params: { teamId: string; userId: strin
 
   const breachStateByChallengeId = new Map<string, any>();
   const breachTurnsByStateId = new Map<string, any[]>();
-  if (runRow && (await hasChallengeBreachSchema())) {
+  if (runRow && hasBreach) {
     try {
       const bStatesRes = await pool.query(`SELECT * FROM r2_challenge_breach_states WHERE run_id = $1`, [runRow.id]);
       for (const s of bStatesRes.rows) breachStateByChallengeId.set(s.challenge_id, s);

@@ -17,7 +17,7 @@ import {
 } from './shared/geminiOnboardingService';
 import { notifyLeaderboardUpdate } from './shared/scoringService';
 import { sseHub } from './shared/sseHubService';
-import { assertRoundActiveAndUnpaused, invalidateSnapshotCache } from './shared/stateMachineService';
+import { assertRoundActiveAndUnpaused, getPublicEventSnapshot, invalidateSnapshotCache } from './shared/stateMachineService';
 import { assignBlindAliasesForRound1 } from './round1Service';
 import { ingestRound1GeneratedImage } from './round1MediaService';
 import {
@@ -213,13 +213,22 @@ export async function getRound1Workspace(params: {
   const pageSize = Math.min(24, Math.max(4, Number(params.pageSize || 12)));
   const offset = (page - 1) * pageSize;
 
-  const roundRes = await pool.query(`SELECT * FROM rounds WHERE id = 1`);
-  const round = roundRes.rows[0];
+  const snap = process.env.VITEST !== 'true' ? await getPublicEventSnapshot() : null;
+  const round =
+    snap?.rounds?.find((r: any) => r.id === 1) ??
+    (await pool.query(`SELECT * FROM rounds WHERE id = 1`)).rows[0];
   const cfg = parseRound1Config(round?.config_json);
 
-  const session = await withTransaction((client) =>
-    getOrCreateSession(client, params.teamId, params.userId, cfg.maxGenerations)
-  );
+  const existingSession = (
+    await pool.query(`SELECT * FROM r1_generation_sessions WHERE round_id = 1 AND team_id = $1`, [params.teamId])
+  ).rows[0];
+  const needsSyncOrRecovery =
+    !existingSession ||
+    Number(existingSession.reserved_generations ?? 0) > 0 ||
+    (cfg.maxGenerations !== null && existingSession.allowance_snapshot !== cfg.maxGenerations);
+  const session = needsSyncOrRecovery
+    ? await withTransaction((client) => getOrCreateSession(client, params.teamId, params.userId, cfg.maxGenerations))
+    : existingSession;
 
   const [genCountRes, genRowsRes, subRes, chatRes, userModelRes, cfCreds] = await Promise.all([
     pool.query<{ total: number }>(

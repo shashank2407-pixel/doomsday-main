@@ -182,10 +182,15 @@ round3Router.get(
     try {
       const code = String(req.params.evidenceCode || '').trim();
       const asset = await getForensicVisualAsset(code);
+      const etag = `"${asset.sha256}"`;
+      res.setHeader('ETag', etag);
       res.setHeader('Content-Type', asset.mimeType);
       res.setHeader('Cache-Control', 'private, max-age=120');
       res.setHeader('X-Evidence-SHA256', asset.sha256);
       res.setHeader('X-Evidence-Dimensions', `${asset.width}x${asset.height}`);
+      if (req.headers['if-none-match'] === etag) {
+        return res.status(304).end();
+      }
       res.send(asset.buffer);
     } catch (err) {
       next(err);

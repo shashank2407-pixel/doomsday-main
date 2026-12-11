@@ -3,7 +3,7 @@ import { DbQueryable, pool, withTransaction } from '../db/pool';
 import { writeAuditLog } from './shared/auditService';
 import { appendScoreEntry } from './shared/scoringService';
 import { sseHub } from './shared/sseHubService';
-import { getPublicEventSnapshot, invalidateSnapshotCache } from './shared/stateMachineService';
+import { getPublicEventSnapshot, invalidateSnapshotCache, onSnapshotInvalidate } from './shared/stateMachineService';
 import {
   BureauAssistanceLevel,
   askBureauInvestigationAssistant,
@@ -497,19 +497,78 @@ export function scheduleAiGradingDrain() {
 }
 
 let sweeperHandle: NodeJS.Timeout | null = null;
+let sweeperInFlight = false;
 export function startRound3DeadlineSweeper() {
   if (sweeperHandle) return;
   sweeperHandle = setInterval(() => {
-    void autoSubmitExpiredRound3Workspaces('DEADLINE_EXPIRED').catch(() => {});
+    if (sweeperInFlight) return;
+    sweeperInFlight = true;
+    void (async () => {
+      try {
+        const snap = await getPublicEventSnapshot();
+        const r3 = snap.rounds?.find((r: any) => r.id === 3);
+        if (!r3 || r3.status !== 'ACTIVE' || !r3.closes_at || Date.now() <= new Date(r3.closes_at).getTime()) {
+          return;
+        }
+        await autoSubmitExpiredRound3Workspaces('DEADLINE_EXPIRED');
+      } finally {
+        sweeperInFlight = false;
+      }
+    })().catch(() => {
+      sweeperInFlight = false;
+    });
   }, 2000);
   sweeperHandle.unref();
+}
+
+let r3BureauCatalogCache: { cases: any[]; evidence: any[]; expiresAtMs: number } | null = null;
+let r3BureauCatalogInFlight: Promise<{ cases: any[]; evidence: any[] }> | null = null;
+let r3BureauCacheGen = 0;
+
+onSnapshotInvalidate(() => {
+  r3BureauCacheGen += 1;
+  r3BureauCatalogCache = null;
+  r3BureauCatalogInFlight = null;
+});
+
+async function getCachedR3BureauCatalog() {
+  if (process.env.VITEST !== 'true' && r3BureauCatalogCache && Date.now() < r3BureauCatalogCache.expiresAtMs) {
+    return r3BureauCatalogCache;
+  }
+  if (r3BureauCatalogInFlight) return r3BureauCatalogInFlight;
+  const gen = r3BureauCacheGen;
+  const loader = Promise.all([
+    // STRICT SECURITY: NEVER select answer_key_json for participants!
+    pool.query(
+      `SELECT case_number, code, title, category, suggested_seconds, max_points, briefing_md, objective, prompt_config_json, public_rubric_json
+         FROM r3_bureau_cases WHERE is_active = TRUE ORDER BY case_number ASC`
+    ),
+    pool.query(
+      `SELECT id, evidence_code, case_number, evidence_type, title, subtitle, content_body, metadata_json, programmatic_variant, display_order
+         FROM r3_bureau_evidence WHERE is_active = TRUE ORDER BY case_number ASC, display_order ASC`
+    ),
+  ])
+    .then(([casesRes, evidenceRes]) => {
+      const entry = { cases: casesRes.rows, evidence: evidenceRes.rows, expiresAtMs: Date.now() + 30_000 };
+      if (r3BureauCacheGen === gen) r3BureauCatalogCache = entry;
+      return entry;
+    })
+    .finally(() => {
+      if (r3BureauCatalogInFlight === loader) r3BureauCatalogInFlight = null;
+    });
+  r3BureauCatalogInFlight = loader;
+  return loader;
 }
 
 // ==========================================
 // PARTICIPANT WORKSPACE & CONCURRENCY
 // ==========================================
 export async function getRound3BureauWorkspace(params: { teamId: string; userId: string }) {
-  const roundRow = (await pool.query(`SELECT * FROM rounds WHERE id = 3`)).rows[0];
+  const snapshot = await getPublicEventSnapshot();
+  let roundRow = snapshot.rounds?.find((r: any) => r.id === 3);
+  if (!roundRow) {
+    roundRow = (await pool.query(`SELECT * FROM rounds WHERE id = 3`)).rows[0];
+  }
   if (!roundRow) throw Object.assign(new Error('Round 3 configuration not found.'), { statusCode: 404, code: 'NOT_FOUND' });
 
   const settings = extractBureauSettings(roundRow);
@@ -525,22 +584,14 @@ export async function getRound3BureauWorkspace(params: { teamId: string; userId:
     throw Object.assign(new Error('Round 3 has not been opened by Command yet.'), { statusCode: 403, code: 'ROUND_NOT_ACTIVE' });
   }
 
-  const [ws, teamRes, membersRes, casesRes, evidenceRes, aiConvRes, submissionRes] = await Promise.all([
+  const [ws, teamRes, membersRes, catalog, aiConvRes, submissionRes] = await Promise.all([
     ensureWorkspaceRow(params.teamId),
     pool.query(`SELECT id, team_code, team_name, designated_submitter_user_id FROM teams WHERE id = $1`, [params.teamId]),
     pool.query(
       `SELECT id, username, display_name FROM users WHERE team_id = $1 AND role_code = 'TEAM' ORDER BY created_at ASC`,
       [params.teamId]
     ),
-    // STRICT SECURITY: NEVER select answer_key_json for participants!
-    pool.query(
-      `SELECT case_number, code, title, category, suggested_seconds, max_points, briefing_md, objective, prompt_config_json, public_rubric_json
-         FROM r3_bureau_cases WHERE is_active = TRUE ORDER BY case_number ASC`
-    ),
-    pool.query(
-      `SELECT id, evidence_code, case_number, evidence_type, title, subtitle, content_body, metadata_json, programmatic_variant, display_order
-         FROM r3_bureau_evidence WHERE is_active = TRUE ORDER BY case_number ASC, display_order ASC`
-    ),
+    getCachedR3BureauCatalog(),
     // STRICT PRIVATE ISOLATION: query strictly by user_id (NOT team_id alone!) so teammates never see each other's chats
     pool.query(
       `SELECT id, case_number, turn_number, participant_prompt, assistant_reply, assistance_level_applied, injection_detected, provider_used, created_at
@@ -553,6 +604,8 @@ export async function getRound3BureauWorkspace(params: { teamId: string; userId:
       [params.teamId]
     ),
   ]);
+  const casesRes = { rows: catalog.cases };
+  const evidenceRes = { rows: catalog.evidence };
 
   const team = teamRes.rows[0];
   const isDesignatedSubmitter = Boolean(team?.designated_submitter_user_id && team.designated_submitter_user_id === params.userId);

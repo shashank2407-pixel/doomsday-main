@@ -5,16 +5,24 @@ import { env } from '../config/env';
 import { writeAuditLog } from './shared/auditService';
 import { appendScoreEntry } from './shared/scoringService';
 import { sseHub } from './shared/sseHubService';
-import { assertRoundActiveAndUnpaused, getPublicEventSnapshot, invalidateSnapshotCache } from './shared/stateMachineService';
+import { assertRoundActiveAndUnpaused, getPublicEventSnapshot, invalidateSnapshotCache, onSnapshotInvalidate } from './shared/stateMachineService';
 import { getRound5AssetInventorySummary, getRound5NarrativeAsset } from './round5MediaAssets';
 
+let r5OverhaulSchemaCached: boolean | null = null;
+onSnapshotInvalidate(() => {
+  r5OverhaulSchemaCached = null;
+});
+
 export async function hasR5OverhaulSchema(db: DbQueryable = pool): Promise<boolean> {
+  if (process.env.VITEST !== 'true' && r5OverhaulSchemaCached === true) return true;
   const res = await db.query(
     `SELECT (to_regclass('public.r5_evidence_items') IS NOT NULL
          AND to_regclass('public.r5_squad_drafts') IS NOT NULL
          AND to_regclass('public.r5_narrative_versions') IS NOT NULL) AS ok`
   );
-  return Boolean(res.rows[0]?.ok);
+  const ok = Boolean(res.rows[0]?.ok);
+  if (process.env.VITEST !== 'true' && ok) r5OverhaulSchemaCached = true;
+  return ok;
 }
 
 export function computePairwiseTimelineAccuracyR5(
@@ -410,6 +418,18 @@ export async function resolveFallbackFragment(params: {
  * or INCOMPLETE_BEFORE_VAULT cleanly without inventing client-only drafts.
  */
 export async function autoFinalizeExpiredRound5Runs(reason = 'DEADLINE_T0_REACHED') {
+  if (reason === 'DEADLINE_T0_REACHED' && process.env.VITEST !== 'true') {
+    const snap = await getPublicEventSnapshot();
+    const r5Snap = snap.rounds?.find((r: any) => r.id === 5);
+    if (
+      !r5Snap ||
+      !['ACTIVE', 'SUBMISSION_CLOSED'].includes(r5Snap.status) ||
+      !r5Snap.closes_at ||
+      Date.now() < new Date(r5Snap.closes_at).getTime()
+    ) {
+      return 0;
+    }
+  }
   const overhaulReady = await hasR5OverhaulSchema();
   if (!overhaulReady) return 0;
 

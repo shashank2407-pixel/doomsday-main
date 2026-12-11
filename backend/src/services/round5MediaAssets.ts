@@ -14,6 +14,7 @@ export interface GeneratedRound5Asset {
 }
 
 const cachedAssets = new Map<string, GeneratedRound5Asset>();
+const inFlightAssets = new Map<string, Promise<GeneratedRound5Asset | null>>();
 
 function buildAtriumOverlaySvg(): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="640" viewBox="0 0 960 640">
@@ -118,49 +119,58 @@ export async function getRound5NarrativeAsset(mediaKey: string): Promise<Generat
   if (mediaKey !== 'vault-img-01' && mediaKey !== 'vault-aud-01') return null;
   const cached = cachedAssets.get(mediaKey);
   if (cached) return cached;
+  const pending = inFlightAssets.get(mediaKey);
+  if (pending) return pending;
 
-  if (mediaKey === 'vault-img-01') {
-    const atriumPath = path.resolve(__dirname, '../../assets/competition/r5_ch1_atrium.png');
-    let pngBuffer: Buffer;
-    if (fs.existsSync(atriumPath)) {
-      const photoLayer = await sharp(atriumPath).resize(960, 540, { fit: 'inside' }).png().toBuffer();
-      pngBuffer = await sharp({
-        create: { width: 960, height: 640, channels: 4, background: { r: 7, g: 11, b: 22, alpha: 1 } },
-      })
-        .composite([
-          { input: photoLayer, top: 42, left: 0 },
-          { input: Buffer.from(buildAtriumOverlaySvg()), top: 0, left: 0 },
-        ])
-        .png({ compressionLevel: 9 })
-        .toBuffer();
-    } else {
-      pngBuffer = await sharp(Buffer.from(buildFallbackAtriumSvg())).png({ compressionLevel: 9 }).toBuffer();
+  const loader = (async (): Promise<GeneratedRound5Asset | null> => {
+    if (mediaKey === 'vault-img-01') {
+      const atriumPath = path.resolve(__dirname, '../../assets/competition/r5_ch1_atrium.png');
+      let pngBuffer: Buffer;
+      if (fs.existsSync(atriumPath)) {
+        const photoLayer = await sharp(atriumPath).resize(960, 540, { fit: 'inside' }).png().toBuffer();
+        pngBuffer = await sharp({
+          create: { width: 960, height: 640, channels: 4, background: { r: 7, g: 11, b: 22, alpha: 1 } },
+        })
+          .composite([
+            { input: photoLayer, top: 42, left: 0 },
+            { input: Buffer.from(buildAtriumOverlaySvg()), top: 0, left: 0 },
+          ])
+          .png({ compressionLevel: 9 })
+          .toBuffer();
+      } else {
+        pngBuffer = await sharp(Buffer.from(buildFallbackAtriumSvg())).png({ compressionLevel: 9 }).toBuffer();
+      }
+      const asset: GeneratedRound5Asset = {
+        mediaKey: 'vault-img-01',
+        mimeType: 'image/png',
+        buffer: pngBuffer,
+        sha256: crypto.createHash('sha256').update(pngBuffer).digest('hex'),
+        byteLength: pngBuffer.byteLength,
+        opaqueFilename: 'vault-img-01.png',
+        licenseNote: 'Original generated Citadel Atrium mystery scene (960x640 lossless PNG, zero external deps).',
+      };
+      cachedAssets.set(mediaKey, asset);
+      return asset;
     }
+
+    const wavBuffer = buildVaultBeaconWav();
     const asset: GeneratedRound5Asset = {
-      mediaKey: 'vault-img-01',
-      mimeType: 'image/png',
-      buffer: pngBuffer,
-      sha256: crypto.createHash('sha256').update(pngBuffer).digest('hex'),
-      byteLength: pngBuffer.byteLength,
-      opaqueFilename: 'vault-img-01.png',
-      licenseNote: 'Original generated Citadel Atrium mystery scene (960x640 lossless PNG, zero external deps).',
+      mediaKey: 'vault-aud-01',
+      mimeType: 'audio/wav',
+      buffer: wavBuffer,
+      sha256: crypto.createHash('sha256').update(wavBuffer).digest('hex'),
+      byteLength: wavBuffer.byteLength,
+      opaqueFilename: 'vault-aud-01.wav',
+      licenseNote: 'Programmatic 8kHz 16-bit mono harmonic chime beacon (~99 KB WAV, offline-capable).',
     };
     cachedAssets.set(mediaKey, asset);
     return asset;
-  }
+  })().finally(() => {
+    inFlightAssets.delete(mediaKey);
+  });
 
-  const wavBuffer = buildVaultBeaconWav();
-  const asset: GeneratedRound5Asset = {
-    mediaKey: 'vault-aud-01',
-    mimeType: 'audio/wav',
-    buffer: wavBuffer,
-    sha256: crypto.createHash('sha256').update(wavBuffer).digest('hex'),
-    byteLength: wavBuffer.byteLength,
-    opaqueFilename: 'vault-aud-01.wav',
-    licenseNote: 'Programmatic 8kHz 16-bit mono harmonic chime beacon (~99 KB WAV, offline-capable).',
-  };
-  cachedAssets.set(mediaKey, asset);
-  return asset;
+  inFlightAssets.set(mediaKey, loader);
+  return loader;
 }
 
 export async function getRound5AssetInventorySummary() {

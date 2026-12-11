@@ -4,6 +4,7 @@ import path from 'path';
 import sharp from 'sharp';
 import { pool } from '../db/pool';
 import { env } from '../config/env';
+import { onSnapshotInvalidate } from './shared/stateMachineService';
 
 export interface ForensicAssetBundle {
   variant: 'ORIGINAL' | 'ALTERED' | 'DIFF';
@@ -16,6 +17,21 @@ export interface ForensicAssetBundle {
 }
 
 const cachedGenerated = new Map<string, ForensicAssetBundle>();
+let bundlesInFlight: Promise<{
+  ORIGINAL: ForensicAssetBundle;
+  ALTERED: ForensicAssetBundle;
+  DIFF: ForensicAssetBundle;
+}> | null = null;
+
+const forensicAssetCache = new Map<string, { bundle: ForensicAssetBundle; expiresAtMs: number }>();
+const forensicAssetInFlight = new Map<string, Promise<ForensicAssetBundle>>();
+let forensicCacheGen = 0;
+
+onSnapshotInvalidate(() => {
+  forensicCacheGen += 1;
+  forensicAssetCache.clear();
+  forensicAssetInFlight.clear();
+});
 
 function buildOverlayLayerSvg(variant: 'ORIGINAL' | 'ALTERED'): string {
   const isAltered = variant === 'ALTERED';
@@ -81,6 +97,10 @@ async function generateCanonicalBundles(): Promise<{
   if (cachedA && cachedB && cachedD) {
     return { ORIGINAL: cachedA, ALTERED: cachedB, DIFF: cachedD };
   }
+  if (bundlesInFlight) {
+    return bundlesInFlight;
+  }
+  bundlesInFlight = (async () => {
 
   const width = 960;
   const height = 640;
@@ -170,47 +190,78 @@ async function generateCanonicalBundles(): Promise<{
   cachedGenerated.set('ALTERED', bundleB);
   cachedGenerated.set('DIFF', bundleD);
   return { ORIGINAL: bundleA, ALTERED: bundleB, DIFF: bundleD };
+  })().finally(() => {
+    bundlesInFlight = null;
+  });
+  return bundlesInFlight;
 }
 
 export async function getForensicVisualAsset(evidenceCode: string): Promise<ForensicAssetBundle> {
-  const row = (
-    await pool.query(
-      `SELECT e.evidence_code, e.programmatic_variant, e.asset_id, a.storage_rel_path, a.mime_type
-         FROM r3_bureau_evidence e
-         LEFT JOIN uploaded_assets a ON a.id = e.asset_id
-        WHERE UPPER(e.evidence_code) = UPPER($1) AND e.is_active = TRUE`,
-      [evidenceCode]
-    )
-  ).rows[0];
-
-  if (!row) {
-    throw Object.assign(new Error(`Evidence visual asset "${evidenceCode}" not found.`), {
-      statusCode: 404,
-      code: 'EVIDENCE_NOT_FOUND',
-    });
+  const key = evidenceCode.trim().toUpperCase();
+  const now = Date.now();
+  const hit = forensicAssetCache.get(key);
+  if (hit && now < hit.expiresAtMs) {
+    return hit.bundle;
+  }
+  const pending = forensicAssetInFlight.get(key);
+  if (pending) {
+    return pending;
   }
 
-  if (row.asset_id && row.storage_rel_path) {
-    const abs = path.resolve(env.UPLOAD_ROOT, row.storage_rel_path);
-    if (abs.startsWith(path.resolve(env.UPLOAD_ROOT)) && fs.existsSync(abs)) {
-      const buf = fs.readFileSync(abs);
-      const meta = await sharp(buf).metadata();
-      return {
-        variant: (row.programmatic_variant || 'ORIGINAL') as any,
-        buffer: buf,
-        mimeType: row.mime_type || 'image/png',
-        sha256: crypto.createHash('sha256').update(buf).digest('hex'),
-        width: meta.width ?? 0,
-        height: meta.height ?? 0,
-        metadata: { source: 'organizer_upload', dimensions: `${meta.width ?? 0}x${meta.height ?? 0}` },
-      };
+  const gen = forensicCacheGen;
+  const loader = (async () => {
+    const row = (
+      await pool.query(
+        `SELECT e.evidence_code, e.programmatic_variant, e.asset_id, a.storage_rel_path, a.mime_type
+           FROM r3_bureau_evidence e
+           LEFT JOIN uploaded_assets a ON a.id = e.asset_id
+          WHERE UPPER(e.evidence_code) = UPPER($1) AND e.is_active = TRUE`,
+        [evidenceCode]
+      )
+    ).rows[0];
+
+    if (!row) {
+      throw Object.assign(new Error(`Evidence visual asset "${evidenceCode}" not found.`), {
+        statusCode: 404,
+        code: 'EVIDENCE_NOT_FOUND',
+      });
     }
-  }
 
-  const bundles = await generateCanonicalBundles();
-  if (row.programmatic_variant === 'ALTERED' || evidenceCode.toUpperCase() === 'EV-1B') return bundles.ALTERED;
-  if (row.programmatic_variant === 'DIFF' || evidenceCode.toUpperCase() === 'EV-1DIFF') return bundles.DIFF;
-  return bundles.ORIGINAL;
+    let resolvedBundle: ForensicAssetBundle | null = null;
+    if (row.asset_id && row.storage_rel_path) {
+      const abs = path.resolve(env.UPLOAD_ROOT, row.storage_rel_path);
+      if (abs.startsWith(path.resolve(env.UPLOAD_ROOT)) && fs.existsSync(abs)) {
+        const buf = await fs.promises.readFile(abs);
+        const meta = await sharp(buf).metadata();
+        resolvedBundle = {
+          variant: (row.programmatic_variant || 'ORIGINAL') as any,
+          buffer: buf,
+          mimeType: row.mime_type || 'image/png',
+          sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+          width: meta.width ?? 0,
+          height: meta.height ?? 0,
+          metadata: { source: 'organizer_upload', dimensions: `${meta.width ?? 0}x${meta.height ?? 0}` },
+        };
+      }
+    }
+
+    if (!resolvedBundle) {
+      const bundles = await generateCanonicalBundles();
+      if (row.programmatic_variant === 'ALTERED' || key === 'EV-1B') resolvedBundle = bundles.ALTERED;
+      else if (row.programmatic_variant === 'DIFF' || key === 'EV-1DIFF') resolvedBundle = bundles.DIFF;
+      else resolvedBundle = bundles.ORIGINAL;
+    }
+
+    if (forensicCacheGen === gen) {
+      forensicAssetCache.set(key, { bundle: resolvedBundle, expiresAtMs: Date.now() + 30_000 });
+    }
+    return resolvedBundle;
+  })().finally(() => {
+    if (forensicAssetInFlight.get(key) === loader) forensicAssetInFlight.delete(key);
+  });
+
+  forensicAssetInFlight.set(key, loader);
+  return loader;
 }
 
 export async function validateCase1ForensicPair(): Promise<{

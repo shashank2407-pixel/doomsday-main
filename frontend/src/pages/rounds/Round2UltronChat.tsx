@@ -222,9 +222,10 @@ export const Round2UltronChat: React.FC<{
   }, [loadWorkspace]);
 
   useEffect(() => {
+    const jitterMs = Math.floor(Math.random() * 1500);
     const id = window.setInterval(() => {
       if (!document.hidden) void loadWorkspace(false);
-    }, 5000);
+    }, 5500 + jitterMs);
     return () => clearInterval(id);
   }, [loadWorkspace, snapshot?.event.version, lastSseEvent]);
 

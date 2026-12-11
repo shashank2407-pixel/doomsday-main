@@ -135,7 +135,7 @@ async function getCachedRound3Catalog() {
     ),
   ])
     .then(([dossiers, images]) => {
-      const entry = { dossiers: dossiers.rows, images: images.rows, expiresAtMs: Date.now() + 5000 };
+      const entry = { dossiers: dossiers.rows, images: images.rows, expiresAtMs: Date.now() + 30_000 };
       if (r3CatalogGen === gen) r3CatalogCache = entry;
       return entry;
     })

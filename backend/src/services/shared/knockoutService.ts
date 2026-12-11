@@ -2,6 +2,7 @@ import { withTransaction } from '../../db/pool';
 import { writeAuditLog } from './auditService';
 import { sseHub } from './sseHubService';
 import { getPublicEventSnapshot, invalidateSnapshotCache } from './stateMachineService';
+import { clearSessionCache } from '../../middleware/authMiddleware';
 
 export async function finalizeRoundKnockout(params: {
   roundId: number;
@@ -123,6 +124,7 @@ export async function finalizeRoundKnockout(params: {
   });
 
   invalidateSnapshotCache();
+  clearSessionCache();
   const snapshot = await getPublicEventSnapshot();
   sseHub.broadcastPublicState(snapshot);
   return result;
@@ -165,6 +167,7 @@ export async function restoreTeamComeback(params: {
     return res.rows[0];
   });
   invalidateSnapshotCache();
+  clearSessionCache();
   const snapshot = await getPublicEventSnapshot();
   sseHub.broadcastPublicState(snapshot);
   return restored;

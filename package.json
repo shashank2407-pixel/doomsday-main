@@ -15,6 +15,8 @@
     "seed:demo": "npx --prefix backend tsx scripts/seedDemoData.ts",
     "seed:test": "npx --prefix backend tsx scripts/setupTestArena.ts",
     "rehearsal:e2e": "npx --prefix backend tsx scripts/rehearsalE2E.ts",
+    "rehearsal:staging": "npx --prefix backend tsx scripts/rehearsalStaging300.ts",
+    "load:staging": "npx --prefix backend tsx scripts/stagingLoadBenchmark.ts --mode=matrix",
     "load:baseline": "npx --prefix backend tsx scripts/loadSuite.ts --mode=baseline",
     "load:150": "npx --prefix backend tsx scripts/loadSuite.ts --mode=150",
     "load:200": "npx --prefix backend tsx scripts/loadSuite.ts --mode=200",

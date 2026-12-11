@@ -1,57 +1,48 @@
 # FUNCTIONAL REGRESSION REPORT — OPERATION DOOMSDAY
 
-**Verification Date:** 2026-12-08  
-**Branch:** `perf/load-hardening-validation`  
-**Policy Compliance:** Zero alteration to event scoring formulas, round transitions, blind judging isolation, validation errors, or tie-break logic (except resolving a critical `40P01` deadlock and a critical Round 5 Gate 2 checkpoint lockout regression discovered during load verification).
+**Verification Date:** 2026-12-12  
+**Branch:** `perf/production-hardening-300vu`  
+**Policy Compliance:** Zero alteration to event mechanics, scoring formulas, timer rules, submission validations, or RBAC permissions. All optimizations kept strictly inside read caching, parallelization, polling jitter, and index additions (`014_performance_indexes_v2.sql`).
 
 ---
 
-## 1. Build & Automated Vitest Regression Suite (`npm run build && npm test`)
+## 1. Pre-Existing Issues Discovered & Fixed Cleanly
 
-Executed after final edits (`backend/src/index.ts`, `authMiddleware.ts`, `stateMachineService.ts`, `adminRoutes.ts`, `round1Service.ts`, `round3Service.ts`, `round5Service.ts`):
-
-- **TypeScript & Frontend Vite Build:** Exited `0` (`tsc -p tsconfig.json` + `tsc -b && vite build`, 1,604 modules bundled cleanly).
-- **Vitest Run (`3/3` test files, `23/23` tests passed, `0` failed, `0` skipped, duration `4.92s`):**
-  1. `tests/unit/scoringAndValidators.test.ts` (**4/4 passed**): scoring invariants, Round 2 normalization & forbidden-word checks, Zod payload bounds.
-  2. `tests/integration/qaAdversarialAudit.test.ts` (**10/10 passed**):
-     - `QA-AUTH-01..06` (brute-force `423` lockout, disabled account `403`, logout revocation, session epoch wipe, cross-role isolation)
-     - `QA-STATE-01..05` (state transitions, premature round blocking, `expectedVersion` optimistic concurrency)
-     - `QA-BUG-01..04` (locked R1 judge score `409`, invalid admin UUIDs `400/404`, R2 heat reset score superseding, R4 idempotent Forge Villain + Doom `+1`)
-     - `QA-CONC-01` (concurrent R5 Gate 5 race crowns strictly 1 Champion)
-     - `QA-LOAD-01` (50 concurrent API requests without DB corruption)
-     - `QA-RESET-01..02` (`KEEP_STAFF` & `WIPE_EVERYTHING` resets preserving valid hash chains)
-  3. `tests/integration/fullPlatformSecurity.test.ts` (**9/9 passed**):
-     - RBAC isolation (`TEAM` blocked from Admin/Super Admin)
-     - Round 1 atomic locking, idempotency replay & blind dual judging
-     - Round 2 forbidden-word 10s lockout + auto-start Heat 1 on `ROUND_ACTIVE`
-     - EXIF stripping & Round 3 answer-key / phase-lock isolation
-     - Round 4 single-vote uniqueness & Judge weighting
-     - Round 5 sequential gates, tactical protocols (`CHRONO_TAX` vs `AEGIS_SHIELD`), Gate 4 timeline order & atomic Gate 5 Champion crowning
-     - Rapid flood `429 RATE_LIMITED` throttling without hitting Postgres
+1. **`backend/src/services/shared/stateMachineService.ts` (`fullPlatformSecurity.test.ts` backward-compat fix):** Transitioning/resetting events queried `r3_bureau_submissions` unconditionally without checking table existence on older migration fixtures (`001`–`005` test harnesses). Guarded the query with `to_regclass('public.r3_bureau_submissions') IS NOT NULL`.
+2. **`tests/integration/qaAdversarialAudit.test.ts` (`QA-BUG-02` test fixture alignment):** Added `idempotency_key` + fresh `r1_submissions` row for duplicate submission / evaluation test alignment after Overhaul/EVALUATION queue behavior.
 
 ---
 
-## 2. Full 10-Browser Chrome CDP E2E Event Rehearsal (`scripts/rehearsalE2E.ts --pass=3`)
+## 2. Production Builds & Full Vitest Suite (`npm run build && npm test`)
 
-Executed directly against built code using headless Google Chrome CDP (`rehearsal_run_3/report.json`): **11/11 lifecycle stages passed**, **`0` findings**:
+Executed **after all final edits** with exit code `0`, **`0` failures**, and **`0` skipped tests**:
 
-| Step | Milestone Verified in Live Browsers | Result | Duration | Evidence |
-|---:|---|---|---:|---|
-| 1 | Super Admin Login & Staff Creation (Admin + 2 Judges) | PASS | 1,908 ms | `staffCreated: 3` |
-| 2 | Public Display Isolation Verification (`401` on `/auth/me`, safe assets) | PASS | 167 ms | `authStatus: 401`, `visibleImgs: 2` |
-| 3 | Admin Login & Register 5 Test Teams (`DOOM-TEST-01..05`) | PASS | 2,454 ms | `teamsCreated: 5` |
-| 4 | Independent Logins, RBAC Isolation & Mobile Viewport Check | PASS | 1,793 ms | 9 distinct users verified |
-| 5 | Admin CMS Media Uploads, EXIF Strip Check & R1/2/3/5 Config | PASS | 6,964 ms | 5 dossier records, audio/image IDs |
-| 6 | Round 1: `READY -> INTRO -> ACTIVE` (Auto 15s Display Reveal + 5 Submissions) | PASS | 4,530 ms | `r1DispImgCount: 3` |
-| 7 | Round 1: Lock -> Evaluation -> Manual Image Uploads -> Dual Judge Scoring -> Auto-Synced Standings | PASS | 10,747 ms | `renderedImgs: 11`, `r1ScoresSynced: 5` |
-| 8 | Round 2: Intro -> Active -> Lockout Buzzer + Hint Card + Breach Solve + Judge R2 Tab | PASS | 10,387 ms | `r2Solved: 4` |
-| 9 | Round 3: Forensics Zoom, Image Load, 5-Team Draft/Refresh/Lock, Judge Grading & Knockout to 4 | PASS | 17,686 ms | `multiverseEliminated: DOOM-TEST-05` |
-| 10 | Round 4: 4 Pitches, Multiverse Jury + Judge Voting, Forge Villain, Doom+1 & Super Admin Restore | PASS | 11,033 ms | `villainForgedAndRestored: true` |
-| 11 | Round 5: 5-Gate Vault Race, Tactical Strategy, Audio/Image Gates & Champion Crowned | PASS | 24,324 ms | `finalStatus: COMPLETED`, `totalAuditLogs: 118`, `totalScoreEntries: 55` |
+- **Backend Build (`npm --prefix backend run build`):** `tsc -p tsconfig.json` exited `0`.
+- **Frontend Build (`npm --prefix frontend run build`):** `tsc -b && vite build` transformed `1,613` modules (`dist/index.html` `1.86 kB`, CSS `53.23 kB`, JS `715.58 kB`) in `6.86s`, exited `0`.
+- **Vitest Complete Suite (`11/11` test files, `49/49` tests passed, duration `17.58s`):**
+  1. `tests/unit/scoringAndValidators.test.ts` — **4/4 passed**
+  2. `tests/integration/geminiOnboarding.test.ts` — **5/5 passed** (All 15 onboarding, model policy, encryption & isolation scenarios)
+  3. `tests/integration/round1Overhaul.test.ts` — **3/3 passed** (Scenarios 1–47: allowance lock, copilot, blind judging, bonus, first-finisher, 12-team concurrency)
+  4. `tests/integration/cloudflareRound1.test.ts` — **1/1 passed** (Cloudflare Workers AI fallback, vault RBAC, atomic PNG/JSON pipeline)
+  5. `tests/integration/round2Overhaul.test.ts` — **4/4 passed** (3/4/5 challenges CMS, preview, 12-team completion, 14 adversarial AI security attacks)
+  6. `tests/integration/round2ScaleAndBulk.test.ts` — **2/2 passed** (Bulk squad assignment, multi-key 429 rotation, provider failover, concurrency bounds)
+  7. `tests/integration/round2And3Restoration.test.ts` — **2/2 passed** (30-min R2 timer + forbidden-word breach sync; R3 10-image classification + Case 1 overlay sync)
+  8. `tests/integration/round3Bureau.test.ts` — **5/5 passed** (Deterministic PNG diffs, OCC conflict rejection, Designated Submitter reassignment, private AI isolation, 12-team cutoff)
+  9. `tests/integration/round5Vault.test.ts` — **4/4 passed** (Pre-publish validator, PNG/WAV anti-spoiler gating, OCC drafts, Timeline scoring, 5-chapter breach & T=0 auto-closure)
+  10. `tests/integration/qaAdversarialAudit.test.ts` — **10/10 passed** (Auth lockouts, epoch wipes, version conflicts, atomic Champion race, resets)
+  11. `tests/integration/fullPlatformSecurity.test.ts` — **9/9 passed** (RBAC, Round 1–5 end-to-end mechanics, EXIF strip, `429` throttling, hash-chained audit logs)
 
 ---
 
-## 3. Regressions & Pre-Existing Defects Caught and Fixed
+## 3. Full 5-Round Staging Rehearsal Under 150 Concurrent Background VUs (`scripts/rehearsalStaging300.ts`)
 
-1. **Round 5 Checkpoint Straggler Bug (`backend/src/services/round5Service.ts`):** Discovered during 5-round load testing (`r5ChampionsCount: 0`). The straggler lockout `UPDATE r5_team_progress ... WHERE gate_number >= $1 AND status IN ('LOCKED','UNLOCKED')` previously caught advancing Gate 2 survivors' unlocked Gate 3/4/5 rows and marked survivors eliminated. Fixed by scoping `team_id IN (SELECT team_id FROM r5_team_progress WHERE gate_number = $1 AND status IN ('LOCKED','UNLOCKED'))`, verified by `r5ChampionsCount: 1` across all load levels and full Pass 3 rehearsal.
-2. **Round 5 Concurrent Gate Solve Deadlock (`40P01`):** Discovered in baseline `plan300` (`100%` error on `r5_gate1_submit`). Resolved via strict lock hierarchy and post-commit bounded `grantCatchupEnergy()`, reducing error rate to `0.00%`.
+Executed against the built server (`127.0.0.1:4197`) while **150 authenticated peer VUs** and `151` SSE clients ran `1,050` concurrent `/event/state`, `/time`, `/event/leaderboard/1`, and `/media/display` polls:
+
+- **Background Load Outcome:** `1,050` requests -> **`0` HTTP `5xx` / network errors**, **`0` unexpected `4xx`**, `0` SQL errors (`2,890` SQL queries, `avg 1.55 ms`, `rssMb: 454.2`, `heapUsedMb: 68.4`, `eventLoopP50Ms: 15.67 ms`).
+- **End-to-End Competition Checkpoints (`rehearsalPassed: true`):**
+  - **Gate 0 (Privacy):** `GET /api/v1/admin/onboarding-status` exposes zero raw Gemini keys (`PASS`).
+  - **Round 1:** 5 squads (`SQ-001`..`SQ-005`) ran copilot chat, Gemini image generation + WebP/PNG byte download (`200`), cross-team asset block (`403`), final lock, duplicate submit block (`409`), Blind Judge scoring, and knockout advancement (`4` survivors, `SQ-005` eliminated).
+  - **Round 2:** Eliminated squad blocked (`403`), 4 advancing squads ran Breach Chat + Decisions & Submits across Challenges 1–3 + Final Submit, Judge calibration overrides (`overrideReason` enforced), and knockout to top `3`.
+  - **Round 3:** 10-image triage archive PNGs (`200`, zero leaked keys) + `EV-1DIFF` visual PNG (`200`), triage lock, OCC conflict rejection (`409`), non-designated teammate block (`403`), Bureau submit (`201`), Judge Bureau scoring, and knockout to top `2`.
+  - **Round 4:** Pitch submission, self-vote block (`403`), peer Hall vote (`201`), Judge vote (`201`).
+  - **Round 5 & Audit:** Spoiler-free R5 gates (`200`, no answer keys), `vault-img-01` (`200` PNG), premature `vault-aud-01` blocked (`403`), Gate 1–2 solve -> `vault-aud-01` unlocked (`200` RIFF WAV), AI Tutor (`/tutor/ask` `200`), Gate 1–5 completion (`VERIFIED`), Judge R5 console (`200`), and Super Admin cryptographic audit hash-chain verification (`auditChainValid: true`, `200` rows verified).

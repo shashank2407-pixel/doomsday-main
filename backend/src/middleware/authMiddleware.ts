@@ -46,8 +46,8 @@ export function hashSessionToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
 }
 
-const MAX_SESSION_CACHE = 2000;
-const SESSION_CACHE_TTL_MS = 4000;
+const MAX_SESSION_CACHE = 4000;
+const SESSION_CACHE_TTL_MS = 5000;
 const sessionCache = new Map<string, { auth: AuthContext; expiresAtMs: number; sessionExpMs: number }>();
 const inFlightSessions = new Map<string, Promise<AuthContext | { error: string; message: string }>>();
 let sessionCacheGeneration = 0;

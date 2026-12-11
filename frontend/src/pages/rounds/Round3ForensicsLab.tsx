@@ -239,9 +239,10 @@ export const Round3ForensicsLab: React.FC<{
 
   useEffect(() => {
     void loadWorkspace(true);
+    const jitterMs = Math.floor(Math.random() * 1500);
     const id = window.setInterval(() => {
       if (!document.hidden) void loadWorkspace(false);
-    }, 6000);
+    }, 6000 + jitterMs);
     return () => clearInterval(id);
   }, [loadWorkspace]);
 

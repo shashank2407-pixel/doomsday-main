@@ -57,10 +57,15 @@ round5Router.get('/media/:mediaKey', authMiddleware, async (req, res, next) => {
     const asset = await getRound5NarrativeAsset(key);
     if (!asset) return res.status(404).json({ error: 'MEDIA_NOT_FOUND' });
 
+    const etag = `"${asset.sha256}"`;
+    res.setHeader('ETag', etag);
     res.setHeader('Content-Type', asset.mimeType);
     res.setHeader('Cache-Control', 'private, max-age=300');
     res.setHeader('Content-Disposition', `inline; filename="${asset.opaqueFilename}"`);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (req.headers['if-none-match'] === etag) {
+      return res.status(304).end();
+    }
     return res.send(asset.buffer);
   } catch (err) {
     next(err);

@@ -242,7 +242,12 @@ describe('QA Director — Adversarial, Concurrency, State Machine & Persistence 
       .attach('file', Buffer.from([137, 80, 78, 71]), 'fake.png');
     expect(badUpload.status).toBe(404);
 
-    // Concurrent generate batch must create 1 job per submission, not 2
+    // Auto-enqueue during EVALUATION already queued qa01's submission; verify idempotency and test concurrent /round1/generate lock on a fresh LOCKED submission (qa02)
+    await pg.query(
+      `INSERT INTO r1_submissions (round_id, team_id, prompt_text, prompt_sha256, char_count, status, idempotency_key)
+       VALUES (1, $1, 'Silver armor shield under orbital barrage', 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 41, 'LOCKED', 'qa-bug02-idem-key')`,
+      [team2Id]
+    );
     const [g1, g2] = await Promise.all([
       admin.agent.post('/api/v1/admin/round1/generate').set('X-CSRF-Token', admin.csrf).send({}),
       admin.agent.post('/api/v1/admin/round1/generate').set('X-CSRF-Token', admin.csrf).send({}),
