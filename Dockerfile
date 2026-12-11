@@ -20,6 +20,10 @@ RUN npm --prefix backend run build && \
 
 FROM node:22-bookworm-slim AS runner
 
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends fontconfig fonts-dejavu-core && \
+    rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 ENV NODE_ENV=production \
