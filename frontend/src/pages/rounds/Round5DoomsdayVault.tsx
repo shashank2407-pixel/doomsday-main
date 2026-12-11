@@ -80,6 +80,9 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
   const [tutorBusy, setTutorBusy] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const [submittingQId, setSubmittingQId] = useState<string | null>(null);
+  const [tacticalBusy, setTacticalBusy] = useState(false);
+  const activeSubmitKeysRef = useRef<Record<string, string>>({});
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [audioPlaying, setAudioPlaying] = useState(false);
@@ -111,6 +114,18 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
       });
 
       if (res.drafts) {
+        setAnswers((prev) => {
+          const next = { ...prev };
+          for (const q of res.questions ?? []) {
+            if (q.gate_number !== 4 && q.question_role !== 'OPTIONAL' && next[q.id] === undefined) {
+              const savedAns = res.drafts?.[`gate_${q.gate_number}`]?.payload?.answer;
+              if (typeof savedAns === 'string' && savedAns.length > 0) {
+                next[q.id] = savedAns;
+              }
+            }
+          }
+          return next;
+        });
         const vers: Record<string, number> = {};
         for (const [k, v] of Object.entries<any>(res.drafts)) {
           vers[k] = Number(v.version ?? 1);
@@ -220,8 +235,10 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
     protocol: 'AEGIS_SHIELD' | 'QUANTUM_ORACLE' | 'CHRONO_TAX' | 'DOOMS_GAMBIT',
     questionId?: string
   ) => {
+    if (tacticalBusy) return;
     setError('');
     setFeedback('');
+    setTacticalBusy(true);
     try {
       const res = await apiRequest<{ message: string }>('/round5/tactical', {
         method: 'POST',
@@ -232,23 +249,34 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
       await loadState();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Protocol activation failed.');
+    } finally {
+      setTacticalBusy(false);
     }
   };
 
   const handleSubmit = async (gateNumber: number, question: any) => {
+    const qId = question.id;
+    if (submittingQId === qId) return;
     setError('');
     setFeedback('');
-    const qId = question.id;
     let payload: unknown = gateNumber === 4 && question.question_role !== 'OPTIONAL' ? timelineOrders[qId] : answers[qId] ?? '';
     if (gateNumber === 5 && (!payload || String(payload).trim() === '') && synthesizedVaultVector) {
       payload = synthesizedVaultVector;
     }
 
     const doSubmit = async () => {
+      if (submittingQId === qId) return;
+      setSubmittingQId(qId);
+      const idemKey =
+        activeSubmitKeysRef.current[qId] ??
+        (activeSubmitKeysRef.current[qId] =
+          typeof crypto !== 'undefined' && crypto.randomUUID
+            ? `sub-${gateNumber}-${qId}-${crypto.randomUUID()}`
+            : `sub-${gateNumber}-${qId}-${Date.now()}`);
       try {
         const res = await apiRequest<any>(`/round5/gates/${gateNumber}/submit`, {
           method: 'POST',
-          headers: { 'Idempotency-Key': `sub-${gateNumber}-${qId}-${Date.now()}` },
+          headers: { 'Idempotency-Key': idemKey },
           body: JSON.stringify({ questionId: qId, answer: payload }),
         });
         if (res.isChampion || res.stage1EndingUnlocked) {
@@ -283,6 +311,9 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
         await loadState();
       } catch (err) {
         setError(err instanceof ApiError ? err.message : 'Submission failed.');
+      } finally {
+        delete activeSubmitKeysRef.current[qId];
+        setSubmittingQId(null);
       }
     };
 
@@ -1016,10 +1047,17 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                   {!qSolved && activeChapterProg?.status === 'UNLOCKED' && (
                     <button
                       type="button"
+                      disabled={submittingQId === q.id}
                       onClick={() => void handleSubmit(q.gate_number, q)}
-                      className="rounded-lg bg-avengergold px-5 py-2.5 font-display text-sm font-extrabold uppercase tracking-wider text-[#04060B] shadow-[0_0_20px_rgba(255,194,26,0.25)] transition hover:bg-[#ffd04d]"
+                      className="rounded-lg bg-avengergold px-5 py-2.5 font-display text-sm font-extrabold uppercase tracking-wider text-[#04060B] shadow-[0_0_20px_rgba(255,194,26,0.25)] transition hover:bg-[#ffd04d] disabled:opacity-50"
                     >
-                      {q.gate_number === 5 ? 'Stabilize Vault & Lock Ending' : isOptional ? 'Verify Optional Bonus' : `Verify Chapter 0${q.gate_number}`}
+                      {submittingQId === q.id
+                        ? 'Verifying...'
+                        : q.gate_number === 5
+                        ? 'Stabilize Vault & Lock Ending'
+                        : isOptional
+                        ? 'Verify Optional Bonus'
+                        : `Verify Chapter 0${q.gate_number}`}
                     </button>
                   )}
 

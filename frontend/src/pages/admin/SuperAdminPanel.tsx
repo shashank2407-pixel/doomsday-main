@@ -46,9 +46,11 @@ export const SuperAdminPanel: React.FC = () => {
 
   const createStaff = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (busy) return;
     const form = e.currentTarget;
     setError('');
     setMsg('');
+    setBusy(true);
     const fd = new FormData(form);
     try {
       await apiRequest('/super-admin/staff', {
@@ -65,6 +67,8 @@ export const SuperAdminPanel: React.FC = () => {
       await loadData();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -139,12 +143,17 @@ export const SuperAdminPanel: React.FC = () => {
 
   const overrideScore = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (busy) return;
+    const form = e.currentTarget;
     setError('');
     setMsg('');
-    const fd = new FormData(e.currentTarget);
+    setBusy(true);
+    const fd = new FormData(form);
+    const idempotencyKey = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `ovr-${Date.now()}`;
     try {
       await apiRequest('/super-admin/override-score', {
         method: 'POST',
+        idempotencyKey,
         body: JSON.stringify({
           teamId: fd.get('teamId'),
           roundId: Number(fd.get('roundId')),
@@ -153,17 +162,23 @@ export const SuperAdminPanel: React.FC = () => {
         }),
       });
       setMsg('Audited score override appended.');
+      form.reset();
       await loadData();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Override failed.');
+    } finally {
+      setBusy(false);
     }
   };
 
   const restoreTeam = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (busy) return;
+    const form = e.currentTarget;
     setError('');
     setMsg('');
-    const fd = new FormData(e.currentTarget);
+    setBusy(true);
+    const fd = new FormData(form);
     try {
       await apiRequest('/super-admin/restore-team', {
         method: 'POST',
@@ -174,9 +189,12 @@ export const SuperAdminPanel: React.FC = () => {
         }),
       });
       setMsg('Squad restored via Multiverse Comeback.');
+      form.reset();
       await loadData();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Restore failed.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -227,8 +245,12 @@ export const SuperAdminPanel: React.FC = () => {
               <option value="ADMIN">ADMIN</option>
               <option value="SUPER_ADMIN">SUPER_ADMIN</option>
             </select>
-            <button type="submit" className="w-full rounded-lg bg-avengergold py-2.5 font-mono font-bold uppercase text-[#04060B] hover:bg-[#ffd04d]">
-              Create Staff
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full rounded-lg bg-avengergold py-2.5 font-mono font-bold uppercase text-[#04060B] hover:bg-[#ffd04d] disabled:opacity-45"
+            >
+              {busy ? 'Working...' : 'Create Staff'}
             </button>
           </form>
 
@@ -249,10 +271,10 @@ export const SuperAdminPanel: React.FC = () => {
             <input name="reason" placeholder="Mandatory justification (min 5 chars)" required className="command-inset w-full rounded-lg p-2.5 text-white" />
             <button
               type="submit"
-              disabled={teams.length === 0}
+              disabled={busy || teams.length === 0}
               className="w-full rounded-lg bg-crimson py-2.5 font-mono font-bold uppercase text-white hover:bg-[#f03e52] disabled:opacity-45"
             >
-              Apply Override
+              {busy ? 'Applying...' : 'Apply Override'}
             </button>
           </form>
 
@@ -270,10 +292,10 @@ export const SuperAdminPanel: React.FC = () => {
             <input name="reason" placeholder="Comeback reason (min 5 chars)" required className="command-inset w-full rounded-lg p-2.5 text-white" />
             <button
               type="submit"
-              disabled={teams.length === 0}
+              disabled={busy || teams.length === 0}
               className="w-full rounded-lg bg-multiverse py-2.5 font-mono font-bold uppercase text-[#04060B] disabled:opacity-45"
             >
-              Restore Eligibility
+              {busy ? 'Restoring...' : 'Restore Eligibility'}
             </button>
           </form>
         </div>

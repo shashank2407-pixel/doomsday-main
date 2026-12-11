@@ -114,8 +114,18 @@ const scoreOverrideSchema = z.object({
   reason: z.string().min(5).max(300),
 }).strict();
 
+const scoreOverrideIdemCache = new Map<string, { result: any; expiresAt: number }>();
+
 superAdminRouter.post('/override-score', validateBody(scoreOverrideSchema), async (req, res, next) => {
   try {
+    const rawKey = req.header('Idempotency-Key')?.trim();
+    const scopedKey = rawKey ? `${req.auth!.userId}:${rawKey}` : null;
+    if (scopedKey) {
+      const cached = scoreOverrideIdemCache.get(scopedKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return res.json({ ...cached.result, replayed: true });
+      }
+    }
     const result = await appendScoreEntry({
       teamId: req.body.teamId,
       roundId: req.body.roundId,
@@ -125,6 +135,13 @@ superAdminRouter.post('/override-score', validateBody(scoreOverrideSchema), asyn
       actorUserId: req.auth!.userId,
       reason: req.body.reason,
     });
+    if (scopedKey) {
+      if (scoreOverrideIdemCache.size >= 200) {
+        const oldest = scoreOverrideIdemCache.keys().next().value;
+        if (oldest) scoreOverrideIdemCache.delete(oldest);
+      }
+      scoreOverrideIdemCache.set(scopedKey, { result, expiresAt: Date.now() + 30_000 });
+    }
     res.json(result);
   } catch (err) {
     next(err);

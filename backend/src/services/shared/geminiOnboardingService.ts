@@ -2,6 +2,7 @@ import { env } from '../../config/env';
 import { pool, withTransaction } from '../../db/pool';
 import { clearSessionCache } from '../../middleware/authMiddleware';
 import { writeAuditLog } from './auditService';
+import { resolveCloudflareCredentials } from './cloudflareImageService';
 import { decryptVaultSecret, encryptVaultSecret, scrubProviderSecrets } from './cryptoVault';
 
 export const REQUIRED_GEMINI_MODEL = env.GEMINI_MODEL;
@@ -489,7 +490,7 @@ async function verifyImageModelWithPolicy(cleanKey: string, policy?: Round1Model
 }
 
 export async function getParticipantOnboardingStatus(userId: string) {
-  const policy = await resolveRound1ModelPolicy();
+  const [policy, cfCreds] = await Promise.all([resolveRound1ModelPolicy(), resolveCloudflareCredentials().catch(() => null)]);
   const { rows } = await pool.query(
     `SELECT u.api_onboarding_completed, u.api_key_status, u.api_key_verified_at,
             u.api_key_updated_at, u.api_key_last_error, u.api_key_replacement_count,
@@ -527,6 +528,7 @@ export async function getParticipantOnboardingStatus(userId: string) {
     keyVersion: row.key_version ? Number(row.key_version) : 0,
     imageGenerationVerified: imageVerified,
     imageProvider: policy.imageProvider,
+    cloudflareConfigured: Boolean(cfCreds),
     cloudflareImageModel: policy.cloudflareImageModel,
     requiredImageModel: policy.requiredImageModel,
     imageModelMode: policy.imageModelMode,
@@ -904,7 +906,7 @@ export async function getDecryptedParticipantGeminiContext(userId: string): Prom
  * Admin-only read-only status summary across all participants (never exposes keys).
  */
 export async function listParticipantOnboardingStatuses() {
-  const policy = await resolveRound1ModelPolicy();
+  const [policy, cfCreds] = await Promise.all([resolveRound1ModelPolicy(), resolveCloudflareCredentials().catch(() => null)]);
   const requiredImageModel = policy.requiredImageModel;
   const { rows } = await pool.query(
     `SELECT u.id AS user_id, u.username, u.display_name AS participant_name, u.is_active,
@@ -939,6 +941,7 @@ export async function listParticipantOnboardingStatuses() {
     requiredModel: policy.requiredTextModel,
     textModelMode: policy.textModelMode,
     imageProvider: policy.imageProvider,
+    cloudflareConfigured: Boolean(cfCreds),
     cloudflareImageModel: policy.cloudflareImageModel,
     requiredImageModel,
     imageModelMode: policy.imageModelMode,

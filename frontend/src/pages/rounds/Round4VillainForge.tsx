@@ -10,6 +10,8 @@ export const Round4VillainForge: React.FC<{ isMultiverse: boolean }> = ({ isMult
   const [myVotes, setMyVotes] = useState<Record<string, string>>({});
   const [problemTitle, setProblemTitle] = useState('');
   const [problemDescription, setProblemDescription] = useState('');
+  const [submittingPitch, setSubmittingPitch] = useState(false);
+  const [votingPitchId, setVotingPitchId] = useState<string | null>(null);
   const [msg, setMsg] = useState('');
   const [error, setError] = useState('');
 
@@ -34,8 +36,10 @@ export const Round4VillainForge: React.FC<{ isMultiverse: boolean }> = ({ isMult
 
   const handleSubmitPitch = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingPitch) return;
     setError('');
     setMsg('');
+    setSubmittingPitch(true);
     try {
       await apiRequest('/round4/pitch', {
         method: 'POST',
@@ -45,12 +49,16 @@ export const Round4VillainForge: React.FC<{ isMultiverse: boolean }> = ({ isMult
       await loadArena();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to submit pitch.');
+    } finally {
+      setSubmittingPitch(false);
     }
   };
 
   const handleVote = async (pitchId: string, severityRating: 'SMALL' | 'BIG' | 'DOOM_LEVEL') => {
+    if (votingPitchId) return;
     setError('');
     setMsg('');
+    setVotingPitchId(pitchId);
     try {
       await apiRequest('/round4/vote', {
         method: 'POST',
@@ -60,6 +68,8 @@ export const Round4VillainForge: React.FC<{ isMultiverse: boolean }> = ({ isMult
       setMsg(`Severity vote recorded: ${severityRating.replace('_', '-')}`);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Vote rejected.');
+    } finally {
+      setVotingPitchId(null);
     }
   };
 
@@ -154,9 +164,10 @@ export const Round4VillainForge: React.FC<{ isMultiverse: boolean }> = ({ isMult
 
             <button
               type="submit"
-              className="inline-flex items-center gap-2 rounded-lg bg-latveria px-5 py-2.5 font-display text-sm font-extrabold uppercase tracking-wider text-[#04060B] shadow-[0_0_20px_rgba(39,224,138,0.28)] transition hover:bg-[#49eba0]"
+              disabled={submittingPitch}
+              className="inline-flex items-center gap-2 rounded-lg bg-latveria px-5 py-2.5 font-display text-sm font-extrabold uppercase tracking-wider text-[#04060B] shadow-[0_0_20px_rgba(39,224,138,0.28)] transition hover:bg-[#49eba0] disabled:opacity-50"
             >
-              <Skull className="h-4 w-4" /> Register Pitch for Forge
+              <Skull className="h-4 w-4" /> {submittingPitch ? 'Saving Pitch...' : 'Register Pitch for Forge'}
             </button>
           </form>
         </div>
@@ -232,8 +243,9 @@ export const Round4VillainForge: React.FC<{ isMultiverse: boolean }> = ({ isMult
                         {(['SMALL', 'BIG', 'DOOM_LEVEL'] as const).map((rating) => (
                           <button
                             key={rating}
+                            disabled={votingPitchId === p.id}
                             onClick={() => void handleVote(p.id, rating)}
-                            className={`rounded-lg border px-2 py-2.5 font-mono text-xs font-bold transition ${
+                            className={`rounded-lg border px-2 py-2.5 font-mono text-xs font-bold transition disabled:opacity-50 ${
                               rating === 'DOOM_LEVEL'
                                 ? 'border-crimson/60 bg-crimson/15 text-[#FFE4E6] hover:bg-crimson hover:text-white'
                                 : rating === 'BIG'

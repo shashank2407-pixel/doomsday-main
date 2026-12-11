@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { apiRequest, setCsrfToken } from '../api/httpClient';
+import { apiRequest, ApiError, setCsrfToken } from '../api/httpClient';
 
 export interface AuthUser {
   userId: string;
@@ -40,9 +40,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const data = await apiRequest<{ user: AuthUser; csrfToken: string }>('/auth/me');
       setCsrfToken(data.csrfToken);
       setUser(data.user);
-    } catch {
-      setUser(null);
-      setCsrfToken('');
+    } catch (err) {
+      // Only clear auth state on explicit 401/403 so transient Wi-Fi drops or 5xx blips never kick users out
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        setUser(null);
+        setCsrfToken('');
+      }
     } finally {
       setLoading(false);
     }

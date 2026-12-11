@@ -27,6 +27,16 @@ export async function submitRound4Pitch(params: {
 }) {
   return withTransaction(async (client) => {
     await assertRoundActiveAndUnpaused(client, 4);
+    const existingPitch = await client.query<{ pitch_status: string }>(
+      `SELECT pitch_status FROM r4_pitches WHERE team_id = $1 FOR UPDATE`,
+      [params.teamId]
+    );
+    if (existingPitch.rows.length > 0 && existingPitch.rows[0].pitch_status !== 'QUEUED') {
+      throw Object.assign(new Error('Pitch is locked once voting or forging has started.'), {
+        statusCode: 409,
+        code: 'PITCH_LOCKED_AFTER_VOTING',
+      });
+    }
     const orderRes = await client.query(`SELECT COALESCE(MAX(pitch_order), 0) + 1 AS next_order FROM r4_pitches`);
     const nextOrder = orderRes.rows[0].next_order;
     const res = await client.query(

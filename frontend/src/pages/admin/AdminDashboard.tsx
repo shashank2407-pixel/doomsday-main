@@ -84,8 +84,8 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
     return () => clearInterval(id);
   }, [loadOpsData]);
 
-  const runAction = async (fn: () => Promise<any>, successText: string) => {
-    if (busy) return;
+  const runAction = async (fn: () => Promise<any>, successText: string): Promise<boolean> => {
+    if (busy) return false;
     setBusy(true);
     setError('');
     setMsg('');
@@ -94,10 +94,12 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
       setMsg(successText);
       refreshSnapshot?.();
       await loadOpsData();
+      return true;
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Operation failed.');
       refreshSnapshot?.();
       await loadOpsData();
+      return false;
     } finally {
       setBusy(false);
     }
@@ -130,7 +132,7 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
     e.preventDefault();
     const form = e.currentTarget;
     const fd = new FormData(form);
-    await runAction(
+    const ok = await runAction(
       () =>
         apiRequest('/admin/teams', {
           method: 'POST',
@@ -144,7 +146,7 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
         }),
       'Squad account created.'
     );
-    form.reset();
+    if (ok) form.reset();
   };
 
   const activeRoundNum = snapshot?.event.active_round_number ?? 1;

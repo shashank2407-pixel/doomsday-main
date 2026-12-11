@@ -110,12 +110,49 @@ const AuthedRoutes: React.FC = () => {
   );
 };
 
+class PortalErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Unexpected portal rendering error.' };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="command-grid-bg flex min-h-screen items-center justify-center p-6 text-slate-100">
+          <div className="command-surface max-w-md rounded-2xl border border-crimson p-6 text-center space-y-4">
+            <h1 className="font-display text-2xl font-extrabold uppercase text-crimson">Telemetry Recovering</h1>
+            <p className="text-sm text-slate-200">{this.state.message}</p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="rounded-lg bg-avengergold px-5 py-2.5 font-mono text-xs font-bold uppercase text-[#04060B] hover:bg-[#ffd04d]"
+            >
+              Reload Console Safely
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export function App() {
   return (
     <BrowserRouter>
-      <AuthProvider>
-        <AuthedRoutes />
-      </AuthProvider>
+      <PortalErrorBoundary>
+        <AuthProvider>
+          <AuthedRoutes />
+        </AuthProvider>
+      </PortalErrorBoundary>
     </BrowserRouter>
   );
 }

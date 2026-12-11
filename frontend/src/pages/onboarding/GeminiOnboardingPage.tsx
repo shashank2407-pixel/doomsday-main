@@ -32,6 +32,7 @@ interface OnboardingStatus {
   keyVersion: number;
   imageGenerationVerified?: boolean;
   imageProvider?: 'cloudflare' | 'gemini' | 'auto';
+  cloudflareConfigured?: boolean;
   cloudflareImageModel?: string;
   requiredImageModel?: string;
   imageModelMode?: 'COMPATIBLE' | 'STRICT';
@@ -305,7 +306,11 @@ export const GeminiOnboardingPage: React.FC = () => {
                     {status.imageProvider === 'cloudflare' ? (
                       <span className="font-mono text-[11px]">
                         ROUND 1 IMAGE ENGINE ({status.cloudflareImageModel || '@cf/black-forest-labs/flux-1-schnell'}):{' '}
-                        <strong className="text-latveria">CLOUDFLARE WORKERS AI (READY)</strong>
+                        {status.cloudflareConfigured !== false ? (
+                          <strong className="text-latveria">CLOUDFLARE WORKERS AI (READY)</strong>
+                        ) : (
+                          <strong className="text-amber-300">CLOUDFLARE SETUP PENDING (ADMIN CMS CREDENTIALS NEEDED)</strong>
+                        )}
                       </span>
                     ) : (
                       <>
