@@ -52,9 +52,16 @@ import { ensureDefaultRound3DossierArchive, getRound3CinematicRevealPackage, sco
 import {
   autoSubmitExpiredRound3Workspaces,
   configureAcceleratedTestMode,
+  getOperationFalseHorizonDraftPreview,
   getRound3BureauCmsState,
+  publishOperationFalseHorizonCms,
+  replaceRound3MediaAsset,
   resetRound3Session,
+  restoreOperationFalseHorizonVersion,
+  updateOperationFalseHorizonDraft,
+  updateRound3BureauCase,
   updateRound3BureauCmsConfig,
+  updateRound3BureauEvidence,
 } from '../services/round3BureauService';
 import { applyDoomPlusOneTwist, forgeVillainForPitch, openPitchVoting } from '../services/round4Service';
 import {
@@ -1377,6 +1384,158 @@ adminRouter.post('/round3/bureau/reset-session', validateBody(r3ResetSessionSche
       reopenActive: req.body?.reopenActive ?? true,
     });
     res.json({ ok: true, cms: out });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.get('/round3/bureau/cms/preview', async (_req, res, next) => {
+  try {
+    const preview = await getOperationFalseHorizonDraftPreview();
+    res.json(preview);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r3StoryDraftSchema = z.object({
+  draftDocument: z.object({
+    story: z.any(),
+    characters: z.array(z.any()),
+    dialogues: z.record(z.string(), z.array(z.any())),
+    masterTimeline: z.array(z.any()),
+    case1JudgeRubric: z.any(),
+    privateAnswerKeyMeta: z.record(z.string(), z.any()),
+  }),
+}).strict();
+
+adminRouter.put('/round3/bureau/cms/story', validateBody(r3StoryDraftSchema), async (req, res, next) => {
+  try {
+    const out = await updateOperationFalseHorizonDraft({
+      draftDocument: req.body.draftDocument,
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role,
+    });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r3CasePatchSchema = z.object({
+  title: z.string().min(2).max(160).optional(),
+  category: z.string().min(2).max(80).optional(),
+  suggestedSeconds: z.number().int().min(5).max(1800).optional(),
+  briefing: z.string().min(4).max(3000).optional(),
+  objective: z.string().min(4).max(1200).optional(),
+  publicRubric: z.array(z.any()).optional(),
+  answerKey: z.record(z.string(), z.any()).optional(),
+  isActive: z.boolean().optional(),
+}).strict();
+
+adminRouter.put('/round3/bureau/cms/cases/:caseNumber', validateBody(r3CasePatchSchema), async (req, res, next) => {
+  try {
+    const caseNumber = Number(req.params.caseNumber);
+    if (!Number.isInteger(caseNumber) || caseNumber < 1 || caseNumber > 4) {
+      return res.status(400).json({ error: 'INVALID_CASE_NUMBER', message: 'Case number must be 1 through 4.' });
+    }
+    const updated = await updateRound3BureauCase({
+      caseNumber,
+      ...req.body,
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role,
+    });
+    res.json({ caseRow: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r3EvidencePatchSchema = z.object({
+  title: z.string().min(2).max(200).optional(),
+  subtitle: z.string().max(300).optional(),
+  contentBody: z.string().min(2).max(3000).optional(),
+  metadata: z.record(z.string(), z.any()).optional(),
+  displayOrder: z.number().int().min(1).max(100).optional(),
+  isActive: z.boolean().optional(),
+}).strict();
+
+adminRouter.put('/round3/bureau/cms/evidence/:evidenceCode', validateBody(r3EvidencePatchSchema), async (req, res, next) => {
+  try {
+    const code = String(req.params.evidenceCode || '').trim();
+    if (!code) return res.status(400).json({ error: 'INVALID_EVIDENCE_CODE' });
+    const updated = await updateRound3BureauEvidence({
+      evidenceCode: code,
+      ...req.body,
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role,
+    });
+    res.json({ evidence: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round3/bureau/cms/media/:assetKey/replace', upload.single('file'), async (req, res, next) => {
+  try {
+    const assetKey = String(req.params.assetKey || '').trim();
+    if (!assetKey) return res.status(400).json({ error: 'INVALID_ASSET_KEY' });
+    const updated = await replaceRound3MediaAsset({
+      assetKey,
+      fileBuffer: req.file?.buffer,
+      mimeType: req.file?.mimetype,
+      filename: req.file?.originalname,
+      title: typeof req.body.title === 'string' && req.body.title.trim() ? req.body.title.trim() : undefined,
+      description: typeof req.body.description === 'string' && req.body.description.trim() ? req.body.description.trim() : undefined,
+      authenticityStatus:
+        typeof req.body.authenticityStatus === 'string' && req.body.authenticityStatus.trim()
+          ? req.body.authenticityStatus.trim()
+          : undefined,
+      participantVisible:
+        typeof req.body.participantVisible === 'string'
+          ? req.body.participantVisible === 'true'
+          : undefined,
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role,
+    });
+    res.json({ asset: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r3PublishSchema = z.object({
+  changeSummary: z.string().max(300).optional(),
+}).strict();
+
+adminRouter.post('/round3/bureau/cms/publish', validateBody(r3PublishSchema), async (req, res, next) => {
+  try {
+    const out = await publishOperationFalseHorizonCms({
+      changeSummary: req.body?.changeSummary,
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role,
+    });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r3RestoreVersionSchema = z.object({
+  alsoPublish: z.boolean().optional(),
+}).strict();
+
+adminRouter.post('/round3/bureau/cms/versions/:versionId/restore', validateBody(r3RestoreVersionSchema), async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.versionId);
+    if (!idCheck.success) return res.status(400).json({ error: 'INVALID_VERSION_ID' });
+    const out = await restoreOperationFalseHorizonVersion({
+      versionId: idCheck.data,
+      alsoPublish: req.body?.alsoPublish ?? false,
+      actorUserId: req.auth!.userId,
+      actorRole: req.auth!.role,
+    });
+    res.json(out);
   } catch (err) {
     next(err);
   }

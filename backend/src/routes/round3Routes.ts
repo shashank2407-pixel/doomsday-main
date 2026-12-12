@@ -181,7 +181,7 @@ round3Router.get(
   async (req, res, next) => {
     try {
       const code = String(req.params.evidenceCode || '').trim();
-      const asset = await getForensicVisualAsset(code);
+      const asset = await getForensicVisualAsset(code, { requesterRole: req.auth?.role });
       const etag = `"${asset.sha256}"`;
       res.setHeader('ETag', etag);
       res.setHeader('Content-Type', asset.mimeType);

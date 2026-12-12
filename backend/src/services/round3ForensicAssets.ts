@@ -196,20 +196,90 @@ async function generateCanonicalBundles(): Promise<{
   return bundlesInFlight;
 }
 
-export async function getForensicVisualAsset(evidenceCode: string): Promise<ForensicAssetBundle> {
+export async function getForensicVisualAsset(
+  evidenceCode: string,
+  options?: { requesterRole?: string }
+): Promise<ForensicAssetBundle> {
   const key = evidenceCode.trim().toUpperCase();
+  const isPrivileged = ['ADMIN', 'SUPER_ADMIN', 'JUDGE'].includes(String(options?.requesterRole || ''));
+  const cacheKey = `${isPrivileged ? 'PRIV' : 'PUB'}:${key}`;
   const now = Date.now();
-  const hit = forensicAssetCache.get(key);
+  const hit = forensicAssetCache.get(cacheKey);
   if (hit && now < hit.expiresAtMs) {
     return hit.bundle;
   }
-  const pending = forensicAssetInFlight.get(key);
+  const pending = forensicAssetInFlight.get(cacheKey);
   if (pending) {
     return pending;
   }
 
   const gen = forensicCacheGen;
   const loader = (async () => {
+    // 1. Check Managed Media Manifest (handles uploaded replacements & supplemental Satellite Recon assets)
+    const manifestRow = await pool
+      .query(
+        `SELECT m.*, a.storage_rel_path AS up_rel_path, a.mime_type AS up_mime
+           FROM r3_bureau_media_assets m
+           LEFT JOIN uploaded_assets a ON a.id = m.uploaded_asset_id
+          WHERE UPPER(m.asset_key) = UPPER($1)`,
+        [evidenceCode]
+      )
+      .then((r) => r.rows[0])
+      .catch(() => null);
+
+    if (manifestRow) {
+      if (!isPrivileged && manifestRow.participant_visible === false) {
+        throw Object.assign(new Error('This classified media asset is currently restricted by Command.'), {
+          statusCode: 403,
+          code: 'ASSET_RESTRICTED',
+        });
+      }
+      if (manifestRow.uploaded_asset_id && manifestRow.up_rel_path) {
+        const abs = path.resolve(env.UPLOAD_ROOT, manifestRow.up_rel_path);
+        if (abs.startsWith(path.resolve(env.UPLOAD_ROOT)) && fs.existsSync(abs)) {
+          const buf = await fs.promises.readFile(abs);
+          const meta = await sharp(buf).metadata();
+          const b: ForensicAssetBundle = {
+            variant: (manifestRow.evidence_code === 'EV-1B' ? 'ALTERED' : manifestRow.evidence_code === 'EV-1DIFF' ? 'DIFF' : 'ORIGINAL') as any,
+            buffer: buf,
+            mimeType: manifestRow.up_mime || 'image/png',
+            sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+            width: meta.width ?? 0,
+            height: meta.height ?? 0,
+            metadata: { source: 'cms_manifest_upload', version: manifestRow.current_version ?? 1 },
+          };
+          if (forensicCacheGen === gen) {
+            forensicAssetCache.set(cacheKey, { bundle: b, expiresAtMs: Date.now() + 30_000 });
+          }
+          return b;
+        }
+      }
+      if (
+        manifestRow.fallback_rel_path &&
+        !['EV-1A', 'EV-1B', 'EV-1DIFF'].includes(key)
+      ) {
+        const backendRoot = path.resolve(__dirname, '../..');
+        const abs = path.resolve(backendRoot, String(manifestRow.fallback_rel_path));
+        if (abs.startsWith(backendRoot) && fs.existsSync(abs)) {
+          const buf = await fs.promises.readFile(abs);
+          const meta = await sharp(buf).metadata();
+          const b: ForensicAssetBundle = {
+            variant: 'ORIGINAL',
+            buffer: buf,
+            mimeType: manifestRow.file_type || 'image/jpeg',
+            sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+            width: meta.width ?? 0,
+            height: meta.height ?? 0,
+            metadata: { source: 'competition_manifest_asset', assetKey: manifestRow.asset_key },
+          };
+          if (forensicCacheGen === gen) {
+            forensicAssetCache.set(cacheKey, { bundle: b, expiresAtMs: Date.now() + 30_000 });
+          }
+          return b;
+        }
+      }
+    }
+
     const row = (
       await pool.query(
         `SELECT e.evidence_code, e.programmatic_variant, e.asset_id, a.storage_rel_path, a.mime_type
@@ -253,14 +323,14 @@ export async function getForensicVisualAsset(evidenceCode: string): Promise<Fore
     }
 
     if (forensicCacheGen === gen) {
-      forensicAssetCache.set(key, { bundle: resolvedBundle, expiresAtMs: Date.now() + 30_000 });
+      forensicAssetCache.set(cacheKey, { bundle: resolvedBundle, expiresAtMs: Date.now() + 30_000 });
     }
     return resolvedBundle;
   })().finally(() => {
-    if (forensicAssetInFlight.get(key) === loader) forensicAssetInFlight.delete(key);
+    if (forensicAssetInFlight.get(cacheKey) === loader) forensicAssetInFlight.delete(cacheKey);
   });
 
-  forensicAssetInFlight.set(key, loader);
+  forensicAssetInFlight.set(cacheKey, loader);
   return loader;
 }
 

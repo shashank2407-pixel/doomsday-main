@@ -121,6 +121,73 @@ interface BureauWorkspacePayload {
     injectionDetected: boolean;
     providerUsed: string;
   }>;
+  narrative?: {
+    story?: {
+      investigationTitle?: string;
+      classification?: string;
+      sectorLabel?: string;
+      openingTransmission?: {
+        title?: string;
+        classificationBadge?: string;
+        lines?: string[];
+        incidentSummary?: string;
+        missionObjective?: string;
+      };
+      briefing?: {
+        situation?: string;
+        knownFacts?: string[];
+        unresolvedQuestions?: string[];
+        missionObjective?: string;
+        operationalInstructions?: string[];
+      };
+      caseIntroductions?: Record<string, {
+        chapterLabel?: string;
+        subtitle?: string;
+        narrativeIntro?: string;
+        objectivePrompt?: string;
+      }>;
+      narrativeTransitions?: Record<string, string>;
+      case4AuxiliaryLog?: {
+        code?: string;
+        title?: string;
+        sourceSystem?: string;
+        timestampUtc?: string;
+        content?: string;
+      };
+      closingTransmission?: {
+        speaker?: string;
+        speakerTitle?: string;
+        title?: string;
+        lines?: string[];
+        nextPhaseHook?: string;
+      };
+    };
+    characters?: Array<{
+      id: string;
+      name: string;
+      position: string;
+      department: string;
+      personality: string[];
+      storyRole: string;
+      relevantCases: number[];
+      relatedEvidence: string[];
+    }>;
+    dialogues?: Record<string, Array<{
+      speakerId: string;
+      speakerName: string;
+      role: string;
+      line: string;
+      evidenceRef?: string;
+    }>>;
+  };
+  supplementalMedia?: Array<{
+    assetKey: string;
+    caseNumber: number;
+    title: string;
+    description: string;
+    version: number;
+    visualUrl: string;
+  }>;
 }
 
 export const Round3ForensicsLab: React.FC<{
@@ -264,6 +331,11 @@ export const Round3ForensicsLab: React.FC<{
       setDirtySections((prev) => ({ ...prev, [section]: false }));
       setConflictState((c) => (c?.section === section ? null : c));
       setSaveIndicator('SAVED');
+      if (section === 'case1' || section === 'case2' || section === 'case3' || section === 'case4') {
+        const tKey = `afterCase${section.slice(4)}`;
+        const transitionMsg = data?.narrative?.story?.narrativeTransitions?.[tKey];
+        if (transitionMsg) setNotice(transitionMsg);
+      }
       if (section === 'bookmarks') {
         setData((prev) => (prev ? { ...prev, workspace: { ...prev.workspace, bookmarks: payload, bookmarksVersion: res.version } } : prev));
       }
@@ -451,6 +523,13 @@ export const Round3ForensicsLab: React.FC<{
 
   const evidenceFor = (num: number) => data.evidence.filter((e) => e.caseNumber === num);
   const caseMeta = (num: number) => data.cases.find((c) => c.caseNumber === num);
+  const story = data.narrative?.story;
+  const openTx = story?.openingTransmission;
+  const briefData = story?.briefing;
+  const caseIntro = (num: number) => story?.caseIntroductions?.[String(num)];
+  const charsForCase = (num: number) => (data.narrative?.characters ?? []).filter((c) => (c.relevantCases ?? []).includes(num));
+  const dialogueFor = (sceneKey: string) => data.narrative?.dialogues?.[sceneKey] ?? [];
+  const satMedia = (data.supplementalMedia ?? []).filter((m) => m.assetKey.startsWith('SAT-'));
   const activeCaseNumForAi = tab.startsWith('case') ? Number(tab.slice(4)) : 1;
   const currentAiHistory = data.privateAiHistory.filter((h) => h.caseNumber === activeCaseNumForAi);
   const triageClassifiedCount = triageImages.filter((i) => Boolean(triageAnswers[i.id]?.selected_classification)).length;
@@ -630,42 +709,116 @@ export const Round3ForensicsLab: React.FC<{
         <div className={`${showNotesDrawer || showAiDrawer ? 'lg:col-span-8' : ''} space-y-4`}>
           {/* BRIEFING TAB */}
           {tab === 'briefing' && (
-            <div className="command-surface rounded-2xl border border-slateborder p-6 space-y-4">
-              <h3 className="font-display text-lg font-black uppercase text-avengergold">
-                Operation Ashwood — Forensic Bureau Dossier
-              </h3>
-              <p className="text-sm leading-relaxed text-slate-200">
-                On <strong>2026-11-18 at 14:15:00 UTC</strong>, Orbital Telemetry Relay <code>AIB-SAT-04</code> suffered a 22-minute Sector-4 blackout. External contractor claims blame a sudden 42N meteoroid impact (`Claim M1`) forcing reactive emergency firmware (`Claim M3`), asserting Reactor Bay B remained unchanged (`Claim M2`).
-              </p>
-              <div className="grid gap-3 sm:grid-cols-3 text-xs font-mono">
-                <div className="rounded-xl border border-slateborder bg-[#070A14] p-3">
-                  <p className="text-purple-300 font-bold">FREE CASE NAVIGATION</p>
-                  <p className="text-slate-300 mt-1">All 6 images and Cases 1–4 stay unlocked throughout the full 30-minute window. Cases 2–4 and Triage auto-score; Case 1 is evaluated by Judges.</p>
+            <div className="space-y-4">
+              {/* Chapter 0 — Opening Classified Transmission */}
+              <div className="command-surface rounded-2xl border border-avengergold/60 bg-gradient-to-br from-[#070B18] via-[#0B1124] to-[#120A1E] p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="rounded border border-crimson/70 bg-crimson/20 px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-[0.2em] text-red-200">
+                    {openTx?.classificationBadge || story?.classification || 'AIB — LEVEL 07 / EYES ONLY'}
+                  </span>
+                  <span className="font-mono text-[10px] uppercase tracking-widest text-purple-300">
+                    {story?.investigationTitle || 'OPERATION FALSE HORIZON'}
+                  </span>
                 </div>
-                <div className="rounded-xl border border-slateborder bg-[#070A14] p-3">
-                  <p className="text-avengergold font-bold">COLLABORATION &amp; SUBMITTER</p>
-                  <p className="text-slate-300 mt-1">Case answers, notes, bookmarks, and report drafts sync across teammates with conflict protection. Only the Designated Submitter can lock Final Submit.</p>
+                <h3 className="font-display text-xl font-black uppercase tracking-wide text-avengergold">
+                  {openTx?.title || 'CHAPTER 0 — THE ALERT'}
+                </h3>
+                <div className="space-y-2 border-l-2 border-avengergold/60 pl-4 text-sm leading-relaxed text-slate-100">
+                  {(openTx?.lines ?? [
+                    'At 14:15 UTC, Sector 4 went dark for twenty-two minutes.',
+                    'The official report blamed an extraterrestrial impact. The original sensor record disagreed.',
+                    'A firmware package had compiled, a manual override had executed, and an emergency ticket had been cited before it existed.',
+                    'Do not mistake an official record for an accurate record.',
+                  ]).map((ln, idx) => (
+                    <p key={idx} className={idx === (openTx?.lines?.length ?? 1) - 1 ? 'font-semibold text-amber-200' : ''}>
+                      {ln}
+                    </p>
+                  ))}
                 </div>
-                <div className="rounded-xl border border-slateborder bg-[#070A14] p-3">
-                  <p className="text-crimson font-bold">STRICT SERVER CUTOFF</p>
-                  <p className="text-slate-300 mt-1">No grace period (`server_received_at &lt;= round_closes_at`). Saved work auto-locks as partial snapshot if unsubmitted at expiry.</p>
-                </div>
+                {openTx?.missionObjective && (
+                  <div className="rounded-xl border border-slateborder bg-[#070A14] p-3 text-xs text-sky-100 font-mono">
+                    <strong className="text-arcblue">DIRECTIVE:</strong> {openTx.missionObjective}
+                  </div>
+                )}
               </div>
-              <div className="flex flex-wrap gap-3">
-                <button
-                  type="button"
-                  onClick={() => setTab('triage')}
-                  className="rounded-lg bg-avengergold px-5 py-2.5 font-mono text-xs font-black uppercase text-obsidian hover:bg-amber-300"
-                >
-                  Begin Part I • 6-Image Triage ({triageClassifiedCount}/{triageImages.length || 6})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTab('case1')}
-                  className="rounded-lg bg-purple-600 px-5 py-2.5 font-mono text-xs font-bold uppercase text-white hover:bg-purple-500"
-                >
-                  Open Case 1 • Visual Overlay Lab
-                </button>
+
+              {/* Structured Mission Briefing */}
+              <div className="command-surface rounded-2xl border border-slateborder p-6 space-y-4 text-xs">
+                <h4 className="font-display text-sm font-bold uppercase tracking-wider text-purple-200">
+                  MISSION BRIEFING • {story?.sectorLabel || 'SECTOR 4 // THE CITADEL'}
+                </h4>
+                <div className="rounded-xl border border-slateborder bg-[#070A14] p-3.5">
+                  <p className="font-mono text-[10px] font-bold uppercase text-avengergold">Situation</p>
+                  <p className="text-slate-200 mt-1 leading-relaxed">
+                    {briefData?.situation || 'Sector 4 orbital telemetry dropped out cleanly between 14:15:00 and 14:37:00 UTC on 2026-11-18. Audit all visual, source, timezone, and personnel records.'}
+                  </p>
+                </div>
+
+                <div className="grid gap-3 md:grid-cols-2">
+                  <div className="rounded-xl border border-latveria/45 bg-latveria/5 p-3.5 space-y-1.5">
+                    <p className="font-mono text-[10px] font-bold uppercase text-latveria">Known Facts (Confirmed)</p>
+                    <ul className="list-disc pl-4 space-y-1 text-slate-200">
+                      {(briefData?.knownFacts ?? [
+                        'Orbital blackout lasted 22 minutes (14:15:00–14:37:00 UTC).',
+                        'Watchdog restored orbital telemetry lock at 14:37:00 UTC.',
+                      ]).map((f, i) => <li key={i}>{f}</li>)}
+                    </ul>
+                  </div>
+                  <div className="rounded-xl border border-amber-400/45 bg-amber-500/5 p-3.5 space-y-1.5">
+                    <p className="font-mono text-[10px] font-bold uppercase text-amber-300">Unresolved Questions</p>
+                    <ul className="list-disc pl-4 space-y-1 text-slate-200">
+                      {(briefData?.unresolvedQuestions ?? [
+                        'Did deliberate manipulation alter Hangar EV-1B and telemetry feeds?',
+                        'Why did Reactor Bus 02 cite ticket #EM-882 before 14:10 UTC?',
+                      ]).map((q, i) => <li key={i}>{q}</li>)}
+                    </ul>
+                  </div>
+                </div>
+
+                {dialogueFor('briefing').length > 0 && (
+                  <div className="rounded-xl border border-purple-400/40 bg-purple-950/20 p-3.5 space-y-2">
+                    <p className="font-mono text-[10px] font-bold uppercase text-purple-300">Bureau Comms — Briefing Transcript</p>
+                    <div className="space-y-1.5">
+                      {dialogueFor('briefing').map((d, idx) => (
+                        <p key={idx} className="text-slate-200 leading-relaxed">
+                          <strong className="font-mono text-avengergold">{d.speakerName}:</strong> &ldquo;{d.line}&rdquo;
+                        </p>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid gap-3 sm:grid-cols-3 font-mono">
+                  <div className="rounded-xl border border-slateborder bg-[#070A14] p-3">
+                    <p className="text-purple-300 font-bold">FREE CASE NAVIGATION</p>
+                    <p className="text-slate-300 mt-1">6-Image Triage &amp; Cases 1–4 remain accessible throughout the 30-minute window.</p>
+                  </div>
+                  <div className="rounded-xl border border-slateborder bg-[#070A14] p-3">
+                    <p className="text-avengergold font-bold">COLLABORATION &amp; SUBMITTER</p>
+                    <p className="text-slate-300 mt-1">All saves sync with version conflict guard. Designated Submitter locks Final Submit.</p>
+                  </div>
+                  <div className="rounded-xl border border-slateborder bg-[#070A14] p-3">
+                    <p className="text-crimson font-bold">STRICT SERVER CUTOFF</p>
+                    <p className="text-slate-300 mt-1">No grace period (`server_received_at &lt;= round_closes_at`). Saved work auto-locks at T=0.</p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setTab('triage')}
+                    className="rounded-lg bg-avengergold px-5 py-2.5 font-mono text-xs font-black uppercase text-obsidian hover:bg-amber-300"
+                  >
+                    Begin Part I • 6-Image Triage ({triageClassifiedCount}/{triageImages.length || 6})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTab('case1')}
+                    className="rounded-lg bg-purple-600 px-5 py-2.5 font-mono text-xs font-bold uppercase text-white hover:bg-purple-500"
+                  >
+                    Open Chapter 1 • Visual Forensics
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -854,7 +1007,9 @@ export const Round3ForensicsLab: React.FC<{
               <div className="command-surface rounded-2xl border border-slateborder p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <p className="font-mono text-[11px] font-bold text-purple-300">CASE 1 • VISUAL FORENSICS ({caseMeta(1)?.maxPoints ?? 15} PTS)</p>
+                    <p className="font-mono text-[11px] font-bold text-purple-300">
+                      {caseIntro(1)?.chapterLabel || 'CASE 1 • VISUAL FORENSICS'} ({caseMeta(1)?.maxPoints ?? 25} PTS)
+                    </p>
                     <h3 className="font-display text-lg font-bold text-white">{caseMeta(1)?.title}</h3>
                   </div>
                   <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
@@ -878,7 +1033,36 @@ export const Round3ForensicsLab: React.FC<{
                     </button>
                   </div>
                 </div>
-                <p className="text-xs text-slate-300">{caseMeta(1)?.briefing}</p>
+                <div className="space-y-3 text-xs">
+                  <p className="text-slate-200 leading-relaxed">{caseIntro(1)?.narrativeIntro || caseMeta(1)?.briefing}</p>
+                  <p className="font-mono text-[11px] text-sky-200 bg-[#070A14] border border-slateborder rounded-lg px-3 py-2">
+                    <strong>OBJECTIVE:</strong> {caseIntro(1)?.objectivePrompt || caseMeta(1)?.objective}
+                  </p>
+                  {(charsForCase(1).length > 0 || dialogueFor('case1').length > 0) && (
+                    <div className="grid gap-3 md:grid-cols-2">
+                      {charsForCase(1).length > 0 && (
+                        <div className="rounded-xl border border-slateborder bg-[#070A14] p-3 space-y-1.5">
+                          <p className="font-mono text-[10px] font-bold uppercase text-avengergold">Assigned Personnel</p>
+                          {charsForCase(1).map((ch) => (
+                            <div key={ch.id} className="text-[11px] text-slate-300">
+                              <strong className="text-white">{ch.name}</strong> — <span className="text-purple-300">{ch.position}</span> ({ch.department})
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {dialogueFor('case1').length > 0 && (
+                        <div className="rounded-xl border border-purple-400/40 bg-purple-950/15 p-3 space-y-1.5">
+                          <p className="font-mono text-[10px] font-bold uppercase text-purple-300">Bureau Comms Intercept</p>
+                          {dialogueFor('case1').map((d, i) => (
+                            <p key={i} className="text-[11px] text-slate-200">
+                              <strong className="font-mono text-avengergold">{d.speakerName}:</strong> &ldquo;{d.line}&rdquo;
+                            </p>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
 
                 {/* Programmatic Visual Forensics Canvas */}
                 <div className={`${fullScreenViewer ? 'fixed inset-4 z-50 bg-obsidian border-2 border-avengergold p-5 overflow-auto rounded-2xl' : 'rounded-xl border border-slateborder bg-[#050811] p-3'} space-y-3`}>
@@ -948,11 +1132,39 @@ export const Round3ForensicsLab: React.FC<{
                   )}
                 </div>
 
-                {/* Structured Case 1 Response Form (Technical Explanation ONLY — Judge Evaluated 0-25 pts) */}
+                {/* Structured Case 1 Response Form (Q1.1 + Q1.2 Judge Evaluated 0-25 pts) */}
                 <div className="space-y-3 pt-2 text-xs">
+                  <div className="space-y-1.5">
+                    <span className="font-mono text-slate-200 font-bold block">
+                      Question 1.1 — Identify Compromised Image Record
+                    </span>
+                    <div className="flex flex-wrap gap-2">
+                      {(['EV-1A', 'EV-1B'] as const).map((evCode) => {
+                        const picked = c1.compromisedImage === evCode;
+                        return (
+                          <button
+                            key={evCode}
+                            type="button"
+                            disabled={isLocked}
+                            onClick={() => {
+                              setC1((p: any) => ({ ...p, compromisedImage: evCode, tampered: true }));
+                              setDirtySections((d) => ({ ...d, case1: true }));
+                            }}
+                            className={`rounded-lg border px-4 py-2 font-mono text-xs font-bold transition ${
+                              picked
+                                ? 'border-avengergold bg-avengergold text-obsidian'
+                                : 'border-slateborder bg-[#070A14] text-slate-200 hover:border-avengergold/60'
+                            }`}
+                          >
+                            {evCode} {picked ? '✓ Selected' : ''}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                   <label className="block space-y-1">
                     <span className="font-mono text-slate-200 font-bold">
-                      Technical Explanation (Judge Evaluated • 0–25 pts)
+                      Question 1.2 — Technical Forensic Explanation (Judge Evaluated • 0–25 pts)
                     </span>
                     <textarea
                       rows={5}
@@ -962,7 +1174,7 @@ export const Round3ForensicsLab: React.FC<{
                         setC1((p: any) => ({ ...p, technicalExplanation: e.target.value, explanation: e.target.value }));
                         setDirtySections((d) => ({ ...d, case1: true }));
                       }}
-                      placeholder="Summarize what changed between EV-1A and EV-1B using the Overlay / Diff tools, and explain technically why image geometry rules out accidental crop, scale, or compression..."
+                      placeholder="Document every observable visual difference between EV-1A and EV-1B, explain why it matters operationally, rule out compression/crop/scaling, and separate proved facts from open attribution..."
                       className="w-full rounded border border-slateborder bg-[#070A14] p-3 text-white"
                     />
                   </label>
@@ -979,11 +1191,57 @@ export const Round3ForensicsLab: React.FC<{
           {/* CASE 2 — SOURCE VERIFICATION */}
           {tab === 'case2' && (
             <div className="command-surface rounded-2xl border border-slateborder p-5 space-y-4 text-xs">
-              <div>
-                <p className="font-mono text-[11px] font-bold text-purple-300">CASE 2 • SOURCE VERIFICATION ({caseMeta(2)?.maxPoints ?? 15} PTS)</p>
+              <div className="space-y-2">
+                <p className="font-mono text-[11px] font-bold text-purple-300">
+                  {caseIntro(2)?.chapterLabel || 'CASE 2 • SOURCE VERIFICATION'} ({caseMeta(2)?.maxPoints ?? 25} PTS)
+                </p>
                 <h3 className="font-display text-lg font-bold text-white">{caseMeta(2)?.title}</h3>
-                <p className="text-slate-300 mt-1">{caseMeta(2)?.briefing}</p>
+                <p className="text-slate-200 leading-relaxed">{caseIntro(2)?.narrativeIntro || caseMeta(2)?.briefing}</p>
+                <p className="font-mono text-[11px] text-sky-200 bg-[#070A14] border border-slateborder rounded-lg px-3 py-2">
+                  <strong>OBJECTIVE:</strong> {caseIntro(2)?.objectivePrompt || caseMeta(2)?.objective}
+                </p>
+                {(charsForCase(2).length > 0 || dialogueFor('case2').length > 0) && (
+                  <div className="grid gap-3 md:grid-cols-2">
+                    {charsForCase(2).length > 0 && (
+                      <div className="rounded-xl border border-slateborder bg-[#070A14] p-3 space-y-1.5">
+                        <p className="font-mono text-[10px] font-bold uppercase text-avengergold">Briefing Dossier</p>
+                        {charsForCase(2).map((ch) => (
+                          <div key={ch.id} className="text-[11px] text-slate-300">
+                            <strong className="text-white">{ch.name}</strong> — <span className="text-purple-300">{ch.position}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {dialogueFor('case2').length > 0 && (
+                      <div className="rounded-xl border border-purple-400/40 bg-purple-950/15 p-3 space-y-1.5">
+                        <p className="font-mono text-[10px] font-bold uppercase text-purple-300">Bureau Comms Intercept</p>
+                        {dialogueFor('case2').map((d, i) => (
+                          <p key={i} className="text-[11px] text-slate-200">
+                            <strong className="font-mono text-avengergold">{d.speakerName}:</strong> &ldquo;{d.line}&rdquo;
+                          </p>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
+
+              {satMedia.length > 0 && (
+                <details className="rounded-xl border border-arcblue/45 bg-[#070A14] p-3.5">
+                  <summary className="cursor-pointer font-mono text-[11px] font-bold text-sky-300">
+                    + Classified Supplemental Visual Annex ({satMedia.length} Aerial Terrain Captures — Inspect Crater Placement)
+                  </summary>
+                  <div className="grid gap-3 md:grid-cols-2 mt-3">
+                    {satMedia.map((m) => (
+                      <div key={m.assetKey} className="rounded-lg border border-slateborder bg-slatecard p-2.5 space-y-1.5">
+                        <p className="font-mono text-[11px] font-bold text-avengergold">{m.title}</p>
+                        <img src={m.visualUrl} alt={m.title} className="w-full rounded border border-slateborder object-cover max-h-56" />
+                        <p className="text-[11px] text-slate-300 leading-relaxed">{m.description}</p>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
 
               <div className="space-y-3">
                 {evidenceFor(2).map((src) => (
@@ -1079,10 +1337,39 @@ export const Round3ForensicsLab: React.FC<{
           {/* CASE 3 — TIMELINE RECONSTRUCTION */}
           {tab === 'case3' && (
             <div className="command-surface rounded-2xl border border-slateborder p-5 space-y-4 text-xs">
-              <div>
-                <p className="font-mono text-[11px] font-bold text-purple-300">CASE 3 • TIMELINE RECONSTRUCTION ({caseMeta(3)?.maxPoints ?? 20} PTS)</p>
+              <div className="space-y-2">
+                <p className="font-mono text-[11px] font-bold text-purple-300">
+                  {caseIntro(3)?.chapterLabel || 'CASE 3 • TIMELINE RECONSTRUCTION'} ({caseMeta(3)?.maxPoints ?? 25} PTS)
+                </p>
                 <h3 className="font-display text-lg font-bold text-white">{caseMeta(3)?.title}</h3>
-                <p className="text-slate-300 mt-1">{caseMeta(3)?.briefing}</p>
+                <p className="text-slate-200 leading-relaxed">{caseIntro(3)?.narrativeIntro || caseMeta(3)?.briefing}</p>
+                <p className="font-mono text-[11px] text-sky-200 bg-[#070A14] border border-slateborder rounded-lg px-3 py-2">
+                  <strong>OBJECTIVE:</strong> {caseIntro(3)?.objectivePrompt || caseMeta(3)?.objective}
+                </p>
+                {(charsForCase(3).length > 0 || dialogueFor('case3').length > 0) && (
+                  <div className="grid gap-3 md:grid-cols-2">
+                    {charsForCase(3).length > 0 && (
+                      <div className="rounded-xl border border-slateborder bg-[#070A14] p-3 space-y-1.5">
+                        <p className="font-mono text-[10px] font-bold uppercase text-avengergold">Logs &amp; Relay Custodians</p>
+                        {charsForCase(3).map((ch) => (
+                          <div key={ch.id} className="text-[11px] text-slate-300">
+                            <strong className="text-white">{ch.name}</strong> — <span className="text-purple-300">{ch.position}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {dialogueFor('case3').length > 0 && (
+                      <div className="rounded-xl border border-purple-400/40 bg-purple-950/15 p-3 space-y-1.5">
+                        <p className="font-mono text-[10px] font-bold uppercase text-purple-300">Bureau Comms Intercept</p>
+                        {dialogueFor('case3').map((d, i) => (
+                          <p key={i} className="text-[11px] text-slate-200">
+                            <strong className="font-mono text-avengergold">{d.speakerName}:</strong> &ldquo;{d.line}&rdquo;
+                          </p>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="space-y-2">
@@ -1120,10 +1407,10 @@ export const Round3ForensicsLab: React.FC<{
                 </span>
                 <div className="space-y-2">
                   {(caseMeta(3)?.publicChoices?.inconsistencyChoices ?? [
-                    { id: 'INC_PRE_STAGED_TICKET', label: 'EVT-03 logged ticket INC-9914 seven minutes before the station breach (EVT-04) occurred' },
-                    { id: 'INC_TZ_OFFSET', label: 'Los Angeles local clock is 3 hours ahead of New York time' },
-                    { id: 'INC_CAFETERIA_OVERLAP', label: 'Cafeteria supply delivery happened in the same hour as the override' },
-                    { id: 'INC_NO_CONTRADICTION', label: 'All timestamps reflect normal timezone sync jitter' },
+                    { id: 'INC_PRE_STAGED_TICKET', label: 'EVT-03 references emergency ticket EM-882 before EVT-04 generated that ticket' },
+                    { id: 'INC_TZ_OFFSET', label: 'Local wall-clock offsets across PST and EST automatically drift by 5 minutes 30 seconds during relay bursts' },
+                    { id: 'INC_CAFETERIA_OVERLAP', label: 'Patch-44B finished compiling in IST after the Sector 4 orbital blackout ended in UTC' },
+                    { id: 'INC_NO_CONTRADICTION', label: 'All six system logs align in causal order once converted from local time zones to UTC' },
                   ]).map((opt) => (
                     <label
                       key={opt.id}
@@ -1149,6 +1436,38 @@ export const Round3ForensicsLab: React.FC<{
                   ))}
                 </div>
               </div>
+              <div className="grid gap-3 sm:grid-cols-2 pt-2 border-t border-slateborder">
+                <label className="space-y-1">
+                  <span className="font-mono text-slate-300">Event Establishing Blackout Beginning</span>
+                  <select
+                    disabled={isLocked}
+                    value={c3.blackoutStartEventId || ''}
+                    onChange={(e) => {
+                      setC3((p: any) => ({ ...p, blackoutStartEventId: e.target.value }));
+                      setDirtySections((d) => ({ ...d, case3: true }));
+                    }}
+                    className="w-full rounded border border-slateborder bg-[#070A14] p-2 text-white font-mono"
+                  >
+                    <option value="">Select event...</option>
+                    {evidenceFor(3).map((ev) => <option key={ev.id} value={ev.evidenceCode}>{ev.evidenceCode} — {ev.title}</option>)}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="font-mono text-slate-300">Event Establishing System Recovery</span>
+                  <select
+                    disabled={isLocked}
+                    value={c3.recoveryEventId || ''}
+                    onChange={(e) => {
+                      setC3((p: any) => ({ ...p, recoveryEventId: e.target.value }));
+                      setDirtySections((d) => ({ ...d, case3: true }));
+                    }}
+                    className="w-full rounded border border-slateborder bg-[#070A14] p-2 text-white font-mono"
+                  >
+                    <option value="">Select event...</option>
+                    {evidenceFor(3).map((ev) => <option key={ev.id} value={ev.evidenceCode}>{ev.evidenceCode} — {ev.title}</option>)}
+                  </select>
+                </label>
+              </div>
               {!isLocked && (
                 <button type="button" onClick={() => void saveSection('case3', c3)} className="inline-flex items-center gap-1.5 rounded bg-latveria px-4 py-2 font-mono font-bold text-obsidian">
                   <Save className="h-3.5 w-3.5" /> Save Case 3 (v{versions.case3 ?? 1})
@@ -1160,11 +1479,50 @@ export const Round3ForensicsLab: React.FC<{
           {/* CASE 4 — CONTRADICTORY EVIDENCE */}
           {tab === 'case4' && (
             <div className="command-surface rounded-2xl border border-slateborder p-5 space-y-4 text-xs">
-              <div>
-                <p className="font-mono text-[11px] font-bold text-purple-300">CASE 4 • CONTRADICTORY EVIDENCE ({caseMeta(4)?.maxPoints ?? 20} PTS)</p>
+              <div className="space-y-2">
+                <p className="font-mono text-[11px] font-bold text-purple-300">
+                  {caseIntro(4)?.chapterLabel || 'CASE 4 • CONTRADICTORY EVIDENCE'} ({caseMeta(4)?.maxPoints ?? 25} PTS)
+                </p>
                 <h3 className="font-display text-lg font-bold text-white">{caseMeta(4)?.title}</h3>
-                <p className="text-slate-300 mt-1">{caseMeta(4)?.briefing}</p>
+                <p className="text-slate-200 leading-relaxed">{caseIntro(4)?.narrativeIntro || caseMeta(4)?.briefing}</p>
+                <p className="font-mono text-[11px] text-sky-200 bg-[#070A14] border border-slateborder rounded-lg px-3 py-2">
+                  <strong>OBJECTIVE:</strong> {caseIntro(4)?.objectivePrompt || caseMeta(4)?.objective}
+                </p>
+                {(charsForCase(4).length > 0 || dialogueFor('case4').length > 0) && (
+                  <div className="grid gap-3 md:grid-cols-2">
+                    {charsForCase(4).length > 0 && (
+                      <div className="rounded-xl border border-slateborder bg-[#070A14] p-3 space-y-1.5">
+                        <p className="font-mono text-[10px] font-bold uppercase text-avengergold">Interviewed Personnel</p>
+                        {charsForCase(4).map((ch) => (
+                          <div key={ch.id} className="text-[11px] text-slate-300">
+                            <strong className="text-white">{ch.name}</strong> — <span className="text-purple-300">{ch.position}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {dialogueFor('case4').length > 0 && (
+                      <div className="rounded-xl border border-purple-400/40 bg-purple-950/15 p-3 space-y-1.5">
+                        <p className="font-mono text-[10px] font-bold uppercase text-purple-300">Bureau Comms Intercept</p>
+                        {dialogueFor('case4').map((d, i) => (
+                          <p key={i} className="text-[11px] text-slate-200">
+                            <strong className="font-mono text-avengergold">{d.speakerName}:</strong> &ldquo;{d.line}&rdquo;
+                          </p>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
+
+              {story?.case4AuxiliaryLog && (
+                <div className="rounded-xl border border-latveria/50 bg-latveria/5 p-3.5 space-y-1">
+                  <div className="flex flex-wrap justify-between gap-2 font-mono text-[11px]">
+                    <span className="font-bold text-latveria">{story.case4AuxiliaryLog.code} • {story.case4AuxiliaryLog.title}</span>
+                    <span className="text-slate-400">{story.case4AuxiliaryLog.sourceSystem} • {story.case4AuxiliaryLog.timestampUtc}</span>
+                  </div>
+                  <p className="text-slate-200 leading-relaxed">{story.case4AuxiliaryLog.content}</p>
+                </div>
+              )}
               <div className="space-y-3">
                 {evidenceFor(4).map((w) => (
                   <div key={w.id} className="rounded-xl border border-slateborder bg-[#070A14] p-3.5 space-y-2">
@@ -1250,6 +1608,38 @@ export const Round3ForensicsLab: React.FC<{
                   ))}
                 </div>
               </div>
+              <div className="grid gap-3 sm:grid-cols-2 pt-2 border-t border-slateborder">
+                <label className="space-y-1">
+                  <span className="font-mono text-slate-300">Event Establishing Blackout Beginning</span>
+                  <select
+                    disabled={isLocked}
+                    value={c3.blackoutStartEventId || ''}
+                    onChange={(e) => {
+                      setC3((p: any) => ({ ...p, blackoutStartEventId: e.target.value }));
+                      setDirtySections((d) => ({ ...d, case3: true }));
+                    }}
+                    className="w-full rounded border border-slateborder bg-[#070A14] p-2 text-white font-mono"
+                  >
+                    <option value="">Select event...</option>
+                    {evidenceFor(3).map((ev) => <option key={ev.id} value={ev.evidenceCode}>{ev.evidenceCode} — {ev.title}</option>)}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="font-mono text-slate-300">Event Establishing System Recovery</span>
+                  <select
+                    disabled={isLocked}
+                    value={c3.recoveryEventId || ''}
+                    onChange={(e) => {
+                      setC3((p: any) => ({ ...p, recoveryEventId: e.target.value }));
+                      setDirtySections((d) => ({ ...d, case3: true }));
+                    }}
+                    className="w-full rounded border border-slateborder bg-[#070A14] p-2 text-white font-mono"
+                  >
+                    <option value="">Select event...</option>
+                    {evidenceFor(3).map((ev) => <option key={ev.id} value={ev.evidenceCode}>{ev.evidenceCode} — {ev.title}</option>)}
+                  </select>
+                </label>
+              </div>
               {!isLocked && (
                 <button type="button" onClick={() => void saveSection('case4', c4)} className="inline-flex items-center gap-1.5 rounded bg-latveria px-4 py-2 font-mono font-bold text-obsidian">
                   <Save className="h-3.5 w-3.5" /> Save Case 4 (v{versions.case4 ?? 1})
@@ -1260,10 +1650,34 @@ export const Round3ForensicsLab: React.FC<{
 
           {/* FINAL REVIEW & UNIFIED SUBMIT */}
           {tab === 'review' && (
-            <div className="command-surface rounded-2xl border border-avengergold/50 p-6 space-y-4 text-xs">
-              <h3 className="font-display text-lg font-bold uppercase text-avengergold">
-                Unified Submission Checklist &amp; Final Lock
-              </h3>
+            <div className="space-y-4 text-xs">
+              {story?.closingTransmission && (
+                <div className="command-surface rounded-2xl border border-purple-400/60 bg-gradient-to-br from-[#080B18] via-[#101426] to-[#1A0B1B] p-6 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px]">
+                    <span className="text-purple-300 font-bold uppercase tracking-[0.2em]">
+                      {story.closingTransmission.title || 'FINAL TRANSMISSION — THE HORIZON'}
+                    </span>
+                    <span className="text-slate-400">
+                      {story.closingTransmission.speaker} • {story.closingTransmission.speakerTitle}
+                    </span>
+                  </div>
+                  <div className="space-y-2 border-l-2 border-purple-400/70 pl-4 text-sm leading-relaxed text-slate-100">
+                    {(story.closingTransmission.lines ?? []).map((ln, i) => (
+                      <p key={i}>{ln}</p>
+                    ))}
+                  </div>
+                  {story.closingTransmission.nextPhaseHook && (
+                    <p className="rounded-lg border border-avengergold/45 bg-avengergold/10 px-3 py-2 font-mono text-[11px] text-amber-200">
+                      {story.closingTransmission.nextPhaseHook}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="command-surface rounded-2xl border border-avengergold/50 p-6 space-y-4">
+                <h3 className="font-display text-lg font-bold uppercase text-avengergold">
+                  Unified Submission Checklist &amp; Final Lock
+                </h3>
               <div className="space-y-2 font-mono">
                 {[
                   ['Part I: 6-Image Archive Classification', triageClassifiedCount >= (triageImages.length || 6)],
@@ -1296,6 +1710,7 @@ export const Round3ForensicsLab: React.FC<{
                   </div>
                 )
               )}
+              </div>
             </div>
           )}
         </div>
@@ -1330,6 +1745,18 @@ export const Round3ForensicsLab: React.FC<{
                     ))}
                   </div>
                 </div>
+                {satMedia.length > 0 && (
+                  <div className="border-t border-slateborder pt-2 space-y-2">
+                    <p className="font-mono text-[10px] text-sky-300 font-bold">CLASSIFIED RECON ANNEX:</p>
+                    {satMedia.map((m) => (
+                      <div key={m.assetKey} className="rounded border border-slateborder bg-[#070A14] p-2 space-y-1">
+                        <p className="font-mono text-[10px] font-bold text-avengergold">{m.assetKey}</p>
+                        <img src={m.visualUrl} alt={m.title} className="w-full rounded border border-slateborder max-h-32 object-cover" />
+                        <p className="text-[10px] text-slate-300">{m.description}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 

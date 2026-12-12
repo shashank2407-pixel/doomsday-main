@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { DbQueryable, pool, withTransaction } from '../db/pool';
 import { writeAuditLog } from './shared/auditService';
+import { ingestSanitizedImage } from './shared/mediaService';
 import { appendScoreEntry, notifyLeaderboardUpdate } from './shared/scoringService';
 import { sseHub } from './shared/sseHubService';
 import { getPublicEventSnapshot, invalidateSnapshotCache, onSnapshotInvalidate } from './shared/stateMachineService';
@@ -10,6 +11,11 @@ import {
   generateProvisionalReasoningEvaluations,
 } from './round3BureauAiService';
 import { getForensicVisualAsset, validateCase1ForensicPair } from './round3ForensicAssets';
+import {
+  DEFAULT_OPERATION_FALSE_HORIZON_DOC,
+  OperationFalseHorizonDocument,
+  sanitizeOperationFalseHorizonForParticipant,
+} from './round3OperationFalseHorizon';
 
 export interface BureauRoundSettings {
   durationSeconds: number;
@@ -178,6 +184,8 @@ export function computeRound3LayerADeterministicScores(
   const incChoice = String(c3.inconsistencyChoiceId ?? '').trim();
   const incChoiceOk = incChoice.length > 0 && incChoice === acceptedIncChoice;
   const c3InconsistencyPts = incChoiceOk ? 10 : 0;
+  const blackoutStartOk = String(c3.blackoutStartEventId ?? '').trim().toUpperCase() === String(k3.acceptedBlackoutStartEventId || 'EVT-05');
+  const recoveryEventOk = String(c3.recoveryEventId ?? '').trim().toUpperCase() === String(k3.acceptedRecoveryEventId || 'EVT-06');
 
   // Case 4 Automated Objective (4 x 4 = 16 witness + 5 evidence citation + 4 objective reconciliation = 25 pts)
   const k4Map: Record<string, string> = k4.classifications ?? {};
@@ -193,7 +201,21 @@ export function computeRound3LayerADeterministicScores(
   const c4RawRefs = Array.isArray(c4.citedEvidenceIds)
     ? c4.citedEvidenceIds.map((x: any) => String(x || '').trim().toUpperCase())
     : [];
-  const validCanonRefs = new Set(['SRC-2A', 'SRC-2C', 'SRC-2D', 'SRC-2E', 'EVT-02', 'EVT-03', 'EVT-04', 'EVT-06', 'EV-1B']);
+  const validCanonRefs = new Set([
+    'SRC-2A',
+    'SRC-2C',
+    'SRC-2D',
+    'SRC-2E',
+    'EVT-01',
+    'EVT-02',
+    'EVT-03',
+    'EVT-04',
+    'EVT-05',
+    'EVT-06',
+    'EV-1A',
+    'EV-1B',
+    'EV-1DIFF',
+  ]);
   const c4UniqueValid = Array.from(new Set(c4RawRefs.filter((r: string) => validCanonRefs.has(r))));
   const c4RefPts = Math.min(5, Number((c4UniqueValid.length * 2.5).toFixed(2)));
   const acceptedRecChoice = String(k4.acceptedReconciliationChoiceId || 'REC_ISOLATED_CIRCUIT').trim();
@@ -219,7 +241,15 @@ export function computeRound3LayerADeterministicScores(
     breakdown: {
       case1: { subtotalDeterministic: 0, maxDeterministic: 0, judgeMax: 25 },
       case2: { classifications: c2ClassPts, itemResults: c2ItemResults, claimRelation: c2RelationPts, conclusion: c2ConclusionPts, subtotalDeterministic: c2ClassPts + c2RelationPts + c2ConclusionPts, maxDeterministic: 25 },
-      case3: { ...pairEval, inconsistencyChoiceOk: incChoiceOk, inconsistency: c3InconsistencyPts, subtotalDeterministic: Number((pairEval.orderingScore + c3InconsistencyPts).toFixed(2)), maxDeterministic: 25 },
+      case3: {
+        ...pairEval,
+        inconsistencyChoiceOk: incChoiceOk,
+        inconsistency: c3InconsistencyPts,
+        blackoutStartOk,
+        recoveryEventOk,
+        subtotalDeterministic: Number((pairEval.orderingScore + c3InconsistencyPts).toFixed(2)),
+        maxDeterministic: 25,
+      },
       case4: { classifications: c4ClassPts, itemResults: c4ItemResults, evidenceRefs: c4RefPts, reconciliationChoiceOk: recChoiceOk, reconciliationPts: c4RecPts, subtotalDeterministic: Number((c4ClassPts + c4RefPts + c4RecPts).toFixed(2)), maxDeterministic: 25 },
     },
   };
@@ -547,7 +577,7 @@ export async function getRound3BureauWorkspace(params: { teamId: string; userId:
     throw Object.assign(new Error('Round 3 has not been opened by Command yet.'), { statusCode: 403, code: 'ROUND_NOT_ACTIVE' });
   }
 
-  const [ws, teamRes, membersRes, catalog, aiConvRes, submissionRes] = await Promise.all([
+  const [ws, teamRes, membersRes, catalog, aiConvRes, submissionRes, cmsDoc, mediaManifestRes] = await Promise.all([
     ensureWorkspaceRow(params.teamId),
     pool.query(`SELECT id, team_code, team_name, designated_submitter_user_id FROM teams WHERE id = $1`, [params.teamId]),
     pool.query(
@@ -566,9 +596,30 @@ export async function getRound3BureauWorkspace(params: { teamId: string; userId:
          FROM r3_bureau_submissions WHERE team_id = $1`,
       [params.teamId]
     ),
+    ensureOperationFalseHorizonCmsDoc(),
+    pool
+      .query(
+        `SELECT asset_key, case_number, evidence_code, title, description, current_version, participant_visible
+           FROM r3_bureau_media_assets
+          WHERE participant_visible = TRUE
+          ORDER BY case_number ASC, asset_key ASC`
+      )
+      .then((r) => r.rows)
+      .catch(() => []),
   ]);
   const casesRes = { rows: catalog.cases };
   const evidenceRes = { rows: catalog.evidence };
+  const participantNarrative = sanitizeOperationFalseHorizonForParticipant(cmsDoc.publishedDoc);
+  const supplementalMedia = mediaManifestRes
+    .filter((m: any) => !['EV-1A', 'EV-1B', 'EV-1DIFF'].includes(String(m.asset_key)))
+    .map((m: any) => ({
+      assetKey: m.asset_key,
+      caseNumber: Number(m.case_number),
+      title: m.title,
+      description: m.description,
+      version: Number(m.current_version ?? 1),
+      visualUrl: `/api/v1/round3/bureau/assets/${m.asset_key}`,
+    }));
 
   const team = teamRes.rows[0];
   const isDesignatedSubmitter = Boolean(team?.designated_submitter_user_id && team.designated_submitter_user_id === params.userId);
@@ -581,6 +632,8 @@ export async function getRound3BureauWorkspace(params: { teamId: string; userId:
       tagline: roundRow.tagline,
       status: timer.roundStatus,
     },
+    narrative: participantNarrative,
+    supplementalMedia,
     settings: {
       durationSeconds: timer.durationSeconds,
       phasePacingSeconds: settings.phasePacingSeconds,
@@ -1089,7 +1142,7 @@ export async function getRound3BureauJudgeDetail(submissionId: string) {
   ).rows[0];
   if (!row) throw Object.assign(new Error('Submission not found.'), { statusCode: 404, code: 'SUBMISSION_NOT_FOUND' });
 
-  const [casesRes, evidenceRes, auditsRes] = await Promise.all([
+  const [casesRes, evidenceRes, auditsRes, cmsDoc] = await Promise.all([
     pool.query(`SELECT * FROM r3_bureau_cases WHERE is_active = TRUE ORDER BY case_number ASC`),
     pool.query(`SELECT * FROM r3_bureau_evidence WHERE is_active = TRUE ORDER BY case_number ASC, display_order ASC`),
     pool.query(
@@ -1100,6 +1153,7 @@ export async function getRound3BureauJudgeDetail(submissionId: string) {
         ORDER BY a.created_at DESC`,
       [submissionId]
     ),
+    ensureOperationFalseHorizonCmsDoc(),
   ]);
 
   const c1Case = casesRes.rows.find((c: any) => Number(c.case_number) === 1);
@@ -1119,11 +1173,13 @@ export async function getRound3BureauJudgeDetail(submissionId: string) {
       serverReceivedAt: row.server_received_at,
       payloadSha256: row.payload_sha256,
       snapshot: row.snapshot_json,
+      case1CompromisedImage: row.snapshot_json?.case1?.compromisedImage ?? null,
       case1TechnicalExplanation: c1TechText,
       case1IdealExplanation: String(
         c1Case?.answer_key_json?.idealExplanation ||
-          'Identify chest emblem & crate seal alterations between EV-1A and EV-1B using Overlay/Pixel Diff and explain why image geometry rules out accidental crop, scale, or compression.'
+          'EV-1B swaps the chest crest (yellow upright -> red inverted crossed), crate seal (LOCKED -> BYPASS), and checksum (CHK-4A19 -> CHK-9B42) inside an identical 960x640 layout.'
       ),
+      case1JudgeRubric: cmsDoc.publishedDoc.case1JudgeRubric,
       case1EvidenceAssets: ['EV-1A', 'EV-1B', 'EV-1DIFF'],
       deterministicBreakdown: row.deterministic_breakdown_json,
       deterministicScore: Number(row.deterministic_score),
@@ -1310,12 +1366,90 @@ export async function validateRound3BureauCms(): Promise<{ valid: boolean; check
   return { valid: checks.every((c) => c.ok), checks };
 }
 
+export async function ensureOperationFalseHorizonCmsDoc(): Promise<{
+  draftDoc: OperationFalseHorizonDocument;
+  publishedDoc: OperationFalseHorizonDocument;
+  currentVersion: number;
+  updatedAt: string | null;
+  publishedAt: string | null;
+}> {
+  const existing = await pool
+    .query(`SELECT * FROM r3_bureau_cms_documents WHERE id = 1`)
+    .then((r) => r.rows[0])
+    .catch(() => null);
+
+  if (existing?.draft_json && existing?.published_json) {
+    return {
+      draftDoc: existing.draft_json as OperationFalseHorizonDocument,
+      publishedDoc: existing.published_json as OperationFalseHorizonDocument,
+      currentVersion: Number(existing.current_version ?? 1),
+      updatedAt: existing.updated_at ?? null,
+      publishedAt: existing.published_at ?? null,
+    };
+  }
+
+  const defJson = JSON.stringify(DEFAULT_OPERATION_FALSE_HORIZON_DOC);
+  try {
+    const ins = (
+      await pool.query(
+        `INSERT INTO r3_bureau_cms_documents (id, draft_json, published_json, current_version)
+         VALUES (1, $1::jsonb, $1::jsonb, 1)
+         ON CONFLICT (id) DO UPDATE SET updated_at = r3_bureau_cms_documents.updated_at
+         RETURNING *`,
+        [defJson]
+      )
+    ).rows[0];
+    const verCount = await pool.query(`SELECT COUNT(*)::int AS cnt FROM r3_bureau_cms_versions`).catch(() => ({ rows: [{ cnt: 1 }] }));
+    if (Number(verCount.rows[0]?.cnt ?? 0) === 0) {
+      const [casesRes, evRes] = await Promise.all([
+        pool.query(`SELECT * FROM r3_bureau_cases ORDER BY case_number ASC`),
+        pool.query(`SELECT * FROM r3_bureau_evidence ORDER BY case_number ASC, display_order ASC`),
+      ]);
+      await pool.query(
+        `INSERT INTO r3_bureau_cms_versions (version_number, snapshot_json, cases_snapshot_json, evidence_snapshot_json, change_summary)
+         VALUES (1, $1::jsonb, $2::jsonb, $3::jsonb, 'Initial Operation False Horizon Baseline')`,
+        [defJson, JSON.stringify(casesRes.rows), JSON.stringify(evRes.rows)]
+      );
+    }
+    return {
+      draftDoc: (ins?.draft_json ?? DEFAULT_OPERATION_FALSE_HORIZON_DOC) as OperationFalseHorizonDocument,
+      publishedDoc: (ins?.published_json ?? DEFAULT_OPERATION_FALSE_HORIZON_DOC) as OperationFalseHorizonDocument,
+      currentVersion: Number(ins?.current_version ?? 1),
+      updatedAt: ins?.updated_at ?? null,
+      publishedAt: ins?.published_at ?? null,
+    };
+  } catch {
+    return {
+      draftDoc: DEFAULT_OPERATION_FALSE_HORIZON_DOC,
+      publishedDoc: DEFAULT_OPERATION_FALSE_HORIZON_DOC,
+      currentVersion: 1,
+      updatedAt: null,
+      publishedAt: null,
+    };
+  }
+}
+
 export async function getRound3BureauCmsState() {
+  const cmsDoc = await ensureOperationFalseHorizonCmsDoc();
   const roundRow = (await pool.query(`SELECT * FROM rounds WHERE id = 3`)).rows[0];
-  const [casesRes, evRes, validation] = await Promise.all([
+  const [casesRes, evRes, validation, mediaManifestRes, versionsRes] = await Promise.all([
     pool.query(`SELECT * FROM r3_bureau_cases ORDER BY case_number ASC`),
     pool.query(`SELECT * FROM r3_bureau_evidence ORDER BY case_number ASC, display_order ASC`),
     validateRound3BureauCms(),
+    pool
+      .query(`SELECT * FROM r3_bureau_media_assets ORDER BY case_number ASC, asset_key ASC`)
+      .then((r) => r.rows)
+      .catch(() => []),
+    pool
+      .query(
+        `SELECT v.id, v.version_number, v.change_summary, v.created_at, u.display_name AS author_name
+           FROM r3_bureau_cms_versions v
+           LEFT JOIN users u ON u.id = v.created_by
+          ORDER BY v.version_number DESC
+          LIMIT 25`
+      )
+      .then((r) => r.rows)
+      .catch(() => []),
   ]);
   return {
     round: roundRow,
@@ -1323,6 +1457,16 @@ export async function getRound3BureauCmsState() {
     cases: casesRes.rows,
     evidence: evRes.rows,
     validation,
+    draftDocument: cmsDoc.draftDoc,
+    publishedDocument: cmsDoc.publishedDoc,
+    currentVersion: cmsDoc.currentVersion,
+    updatedAt: cmsDoc.updatedAt,
+    publishedAt: cmsDoc.publishedAt,
+    mediaManifest: mediaManifestRes.map((m: any) => ({
+      ...m,
+      previewUrl: `/api/v1/round3/bureau/assets/${m.asset_key}`,
+    })),
+    versionHistory: versionsRes,
   };
 }
 
@@ -1520,6 +1664,445 @@ export async function resetRound3Session(params: {
   const snapshot = await getPublicEventSnapshot();
   sseHub.broadcastPublicState(snapshot);
   sseHub.emit('event:auth', 'round_update', { roundId: 3, type: 'R3_SESSION_RESET' });
+  return getRound3BureauCmsState();
+}
+
+export async function updateOperationFalseHorizonDraft(params: {
+  draftDocument: OperationFalseHorizonDocument;
+  actorUserId: string;
+  actorRole: string;
+}) {
+  await ensureOperationFalseHorizonCmsDoc();
+  await withTransaction(async (client) => {
+    await client.query(
+      `UPDATE r3_bureau_cms_documents
+          SET draft_json = $1::jsonb,
+              updated_by = $2,
+              updated_at = NOW()
+        WHERE id = 1`,
+      [JSON.stringify(params.draftDocument), params.actorUserId]
+    );
+    await writeAuditLog(
+      {
+        actorUserId: params.actorUserId,
+        actorRole: params.actorRole,
+        actionType: 'R3_STORY_DRAFT_SAVED',
+        targetEntity: 'R3_BUREAU_CMS',
+        targetId: '1',
+        details: { investigationTitle: params.draftDocument?.story?.investigationTitle },
+      },
+      client
+    );
+  });
+  return getRound3BureauCmsState();
+}
+
+export async function updateRound3BureauCase(params: {
+  caseNumber: number;
+  title?: string;
+  category?: string;
+  suggestedSeconds?: number;
+  briefing?: string;
+  objective?: string;
+  publicRubric?: any[];
+  answerKey?: Record<string, any>;
+  isActive?: boolean;
+  actorUserId: string;
+  actorRole: string;
+}) {
+  const updated = await withTransaction(async (client) => {
+    const cur = (await client.query(`SELECT * FROM r3_bureau_cases WHERE case_number = $1 FOR UPDATE`, [params.caseNumber])).rows[0];
+    if (!cur) {
+      throw Object.assign(new Error(`Case ${params.caseNumber} not found.`), { statusCode: 404, code: 'CASE_NOT_FOUND' });
+    }
+    const upd = (
+      await client.query(
+        `UPDATE r3_bureau_cases
+            SET title = COALESCE($2, title),
+                category = COALESCE($3, category),
+                suggested_seconds = COALESCE($4, suggested_seconds),
+                briefing_md = COALESCE($5, briefing_md),
+                objective = COALESCE($6, objective),
+                public_rubric_json = COALESCE($7::jsonb, public_rubric_json),
+                answer_key_json = COALESCE($8::jsonb, answer_key_json),
+                is_active = COALESCE($9, is_active),
+                updated_at = NOW()
+          WHERE case_number = $1
+          RETURNING *`,
+        [
+          params.caseNumber,
+          params.title ?? null,
+          params.category ?? null,
+          params.suggestedSeconds ?? null,
+          params.briefing ?? null,
+          params.objective ?? null,
+          params.publicRubric ? JSON.stringify(params.publicRubric) : null,
+          params.answerKey ? JSON.stringify(params.answerKey) : null,
+          params.isActive ?? null,
+        ]
+      )
+    ).rows[0];
+
+    await writeAuditLog(
+      {
+        actorUserId: params.actorUserId,
+        actorRole: params.actorRole,
+        actionType: 'R3_CASE_UPDATED',
+        targetEntity: 'R3_CASE',
+        targetId: String(params.caseNumber),
+        details: { title: upd.title },
+      },
+      client
+    );
+    return upd;
+  });
+
+  invalidateSnapshotCache();
+  return updated;
+}
+
+export async function updateRound3BureauEvidence(params: {
+  evidenceCode: string;
+  title?: string;
+  subtitle?: string;
+  contentBody?: string;
+  metadata?: Record<string, any>;
+  displayOrder?: number;
+  isActive?: boolean;
+  actorUserId: string;
+  actorRole: string;
+}) {
+  const updated = await withTransaction(async (client) => {
+    const cur = (
+      await client.query(`SELECT * FROM r3_bureau_evidence WHERE UPPER(evidence_code) = UPPER($1) FOR UPDATE`, [params.evidenceCode])
+    ).rows[0];
+    if (!cur) {
+      throw Object.assign(new Error(`Evidence "${params.evidenceCode}" not found.`), { statusCode: 404, code: 'EVIDENCE_NOT_FOUND' });
+    }
+    const upd = (
+      await client.query(
+        `UPDATE r3_bureau_evidence
+            SET title = COALESCE($2, title),
+                subtitle = COALESCE($3, subtitle),
+                content_body = COALESCE($4, content_body),
+                metadata_json = COALESCE($5::jsonb, metadata_json),
+                display_order = COALESCE($6, display_order),
+                is_active = COALESCE($7, is_active)
+          WHERE UPPER(evidence_code) = UPPER($1)
+          RETURNING *`,
+        [
+          params.evidenceCode,
+          params.title ?? null,
+          params.subtitle ?? null,
+          params.contentBody ?? null,
+          params.metadata ? JSON.stringify(params.metadata) : null,
+          params.displayOrder ?? null,
+          params.isActive ?? null,
+        ]
+      )
+    ).rows[0];
+
+    await writeAuditLog(
+      {
+        actorUserId: params.actorUserId,
+        actorRole: params.actorRole,
+        actionType: 'R3_EVIDENCE_UPDATED',
+        targetEntity: 'R3_EVIDENCE',
+        targetId: cur.evidence_code,
+        details: { title: upd.title },
+      },
+      client
+    );
+    return upd;
+  });
+
+  invalidateSnapshotCache();
+  return updated;
+}
+
+const ALLOWED_MEDIA_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const MAX_R3_MEDIA_BYTES = 5 * 1024 * 1024;
+
+export async function replaceRound3MediaAsset(params: {
+  assetKey: string;
+  fileBuffer?: Buffer;
+  mimeType?: string;
+  filename?: string;
+  title?: string;
+  description?: string;
+  authenticityStatus?: string;
+  participantVisible?: boolean;
+  actorUserId: string;
+  actorRole: string;
+}) {
+  const cleanKey = params.assetKey.trim().toUpperCase();
+  let newUploadedAssetId: string | null = null;
+  if (params.fileBuffer && params.fileBuffer.byteLength > 0) {
+    const mime = String(params.mimeType || '').toLowerCase();
+    if (!ALLOWED_MEDIA_MIMES.has(mime)) {
+      throw Object.assign(new Error('Unsupported image format. Use PNG, JPEG, or WEBP.'), {
+        statusCode: 415,
+        code: 'INVALID_IMAGE_FORMAT',
+      });
+    }
+    if (params.fileBuffer.byteLength > MAX_R3_MEDIA_BYTES) {
+      throw Object.assign(new Error('Replacement image exceeds 5 MB maximum.'), {
+        statusCode: 413,
+        code: 'INVALID_FILE_SIZE',
+      });
+    }
+    const ingested = await ingestSanitizedImage({
+      buffer: params.fileBuffer,
+      originalMime: mime,
+      assetType: 'IMAGE',
+      visibility: 'PRIVATE',
+      subfolder: 'r3-bureau-media',
+      uploadedBy: params.actorUserId,
+    });
+    newUploadedAssetId = ingested.id;
+  }
+
+  const updated = await withTransaction(async (client) => {
+    const cur = (
+      await client.query(`SELECT * FROM r3_bureau_media_assets WHERE UPPER(asset_key) = UPPER($1) FOR UPDATE`, [cleanKey])
+    ).rows[0];
+    if (!cur) {
+      throw Object.assign(new Error(`Managed media asset "${cleanKey}" not found.`), { statusCode: 404, code: 'ASSET_NOT_FOUND' });
+    }
+
+    const nextVer = newUploadedAssetId ? Number(cur.current_version ?? 1) + 1 : Number(cur.current_version ?? 1);
+    const history: any[] = Array.isArray(cur.replacement_history_json) ? [...cur.replacement_history_json] : [];
+    if (newUploadedAssetId) {
+      history.unshift({
+        version: nextVer,
+        previousUploadedAssetId: cur.uploaded_asset_id ?? null,
+        newUploadedAssetId,
+        filename: params.filename ?? cur.filename,
+        replacedBy: params.actorUserId,
+        replacedAt: new Date().toISOString(),
+      });
+    }
+
+    const upd = (
+      await client.query(
+        `UPDATE r3_bureau_media_assets
+            SET title = COALESCE($2, title),
+                description = COALESCE($3, description),
+                authenticity_status = COALESCE($4, authenticity_status),
+                participant_visible = COALESCE($5, participant_visible),
+                uploaded_asset_id = COALESCE($6, uploaded_asset_id),
+                filename = COALESCE($7, filename),
+                file_type = COALESCE($8, file_type),
+                current_version = $9,
+                replacement_history_json = $10::jsonb,
+                updated_by = $11,
+                updated_at = NOW()
+          WHERE UPPER(asset_key) = UPPER($1)
+          RETURNING *`,
+        [
+          cleanKey,
+          params.title ?? null,
+          params.description ?? null,
+          params.authenticityStatus ?? null,
+          params.participantVisible ?? null,
+          newUploadedAssetId,
+          params.filename ?? null,
+          params.mimeType ?? null,
+          nextVer,
+          JSON.stringify(history.slice(0, 20)),
+          params.actorUserId,
+        ]
+      )
+    ).rows[0];
+
+    // Also keep linked Case 1 evidence row synced without breaking historical submissions
+    if (newUploadedAssetId && cur.evidence_code) {
+      await client.query(`UPDATE r3_bureau_evidence SET asset_id = $2 WHERE evidence_code = $1`, [cur.evidence_code, newUploadedAssetId]);
+    }
+
+    await writeAuditLog(
+      {
+        actorUserId: params.actorUserId,
+        actorRole: params.actorRole,
+        actionType: 'R3_MEDIA_ASSET_UPDATED',
+        targetEntity: 'R3_MEDIA_ASSET',
+        targetId: cleanKey,
+        details: { version: nextVer, fileReplaced: Boolean(newUploadedAssetId) },
+      },
+      client
+    );
+    return upd;
+  });
+
+  invalidateSnapshotCache();
+  return { ...updated, previewUrl: `/api/v1/round3/bureau/assets/${updated.asset_key}` };
+}
+
+export async function getOperationFalseHorizonDraftPreview() {
+  const cmsDoc = await ensureOperationFalseHorizonCmsDoc();
+  const [casesRes, evRes, mediaRes] = await Promise.all([
+    pool.query(`SELECT case_number, code, title, category, suggested_seconds, max_points, briefing_md, objective FROM r3_bureau_cases WHERE is_active = TRUE AND case_number <= 4 ORDER BY case_number ASC`),
+    pool.query(`SELECT evidence_code, case_number, evidence_type, title, subtitle, content_body, metadata_json FROM r3_bureau_evidence WHERE is_active = TRUE AND case_number <= 4 ORDER BY case_number ASC, display_order ASC`),
+    pool
+      .query(`SELECT asset_key, case_number, title, description, current_version, participant_visible FROM r3_bureau_media_assets ORDER BY case_number ASC, asset_key ASC`)
+      .then((r) => r.rows)
+      .catch(() => []),
+  ]);
+
+  return {
+    narrative: sanitizeOperationFalseHorizonForParticipant(cmsDoc.draftDoc),
+    cases: casesRes.rows,
+    evidence: evRes.rows,
+    supplementalMedia: mediaRes.filter((m: any) => !['EV-1A', 'EV-1B', 'EV-1DIFF'].includes(m.asset_key) && m.participant_visible !== false),
+  };
+}
+
+export async function publishOperationFalseHorizonCms(params: {
+  changeSummary?: string;
+  actorUserId: string;
+  actorRole: string;
+}) {
+  const validation = await validateRound3BureauCms();
+  if (!validation.valid) {
+    throw Object.assign(new Error('Cannot publish Operation False Horizon while CMS validation checks fail.'), {
+      statusCode: 400,
+      code: 'R3_CMS_VALIDATION_FAILED',
+      details: { checks: validation.checks },
+    });
+  }
+
+  await ensureOperationFalseHorizonCmsDoc();
+  await withTransaction(async (client) => {
+    const docRow = (await client.query(`SELECT * FROM r3_bureau_cms_documents WHERE id = 1 FOR UPDATE`)).rows[0];
+    const [casesRes, evRes] = await Promise.all([
+      client.query(`SELECT * FROM r3_bureau_cases ORDER BY case_number ASC`),
+      client.query(`SELECT * FROM r3_bureau_evidence ORDER BY case_number ASC, display_order ASC`),
+    ]);
+    const nextVer = Number(docRow.current_version ?? 1) + 1;
+    await client.query(
+      `UPDATE r3_bureau_cms_documents
+          SET published_json = draft_json,
+              current_version = $1,
+              updated_by = $2,
+              published_at = NOW(),
+              updated_at = NOW()
+        WHERE id = 1`,
+      [nextVer, params.actorUserId]
+    );
+    await client.query(
+      `INSERT INTO r3_bureau_cms_versions
+        (version_number, snapshot_json, cases_snapshot_json, evidence_snapshot_json, change_summary, created_by)
+       VALUES ($1, $2::jsonb, $3::jsonb, $4::jsonb, $5, $6)`,
+      [
+        nextVer,
+        JSON.stringify(docRow.draft_json),
+        JSON.stringify(casesRes.rows),
+        JSON.stringify(evRes.rows),
+        params.changeSummary?.trim() || `Published Revision v${nextVer}`,
+        params.actorUserId,
+      ]
+    );
+    await writeAuditLog(
+      {
+        actorUserId: params.actorUserId,
+        actorRole: params.actorRole,
+        actionType: 'R3_STORY_CMS_PUBLISHED',
+        targetEntity: 'R3_BUREAU_CMS',
+        targetId: String(nextVer),
+        details: { version: nextVer, changeSummary: params.changeSummary ?? '' },
+      },
+      client
+    );
+  });
+
+  invalidateSnapshotCache();
+  sseHub.emit('event:auth', 'round_update', { roundId: 3, type: 'R3_CMS_PUBLISHED' });
+  return getRound3BureauCmsState();
+}
+
+export async function restoreOperationFalseHorizonVersion(params: {
+  versionId: string;
+  alsoPublish?: boolean;
+  actorUserId: string;
+  actorRole: string;
+}) {
+  await withTransaction(async (client) => {
+    const verRow = (await client.query(`SELECT * FROM r3_bureau_cms_versions WHERE id = $1`, [params.versionId])).rows[0];
+    if (!verRow) {
+      throw Object.assign(new Error('CMS version snapshot not found.'), { statusCode: 404, code: 'VERSION_NOT_FOUND' });
+    }
+    const curDoc = (await client.query(`SELECT current_version FROM r3_bureau_cms_documents WHERE id = 1 FOR UPDATE`)).rows[0];
+    const nextVer = Number(curDoc?.current_version ?? 1) + 1;
+
+    await client.query(
+      `UPDATE r3_bureau_cms_documents
+          SET draft_json = $1::jsonb,
+              published_json = CASE WHEN $2 THEN $1::jsonb ELSE published_json END,
+              current_version = CASE WHEN $2 THEN $3 ELSE current_version END,
+              published_at = CASE WHEN $2 THEN NOW() ELSE published_at END,
+              updated_by = $4,
+              updated_at = NOW()
+        WHERE id = 1`,
+      [JSON.stringify(verRow.snapshot_json), Boolean(params.alsoPublish), nextVer, params.actorUserId]
+    );
+
+    if (Array.isArray(verRow.cases_snapshot_json)) {
+      for (const c of verRow.cases_snapshot_json) {
+        await client.query(
+          `UPDATE r3_bureau_cases
+              SET title = $2, category = $3, suggested_seconds = $4, briefing_md = $5,
+                  objective = $6, public_rubric_json = $7::jsonb, answer_key_json = $8::jsonb,
+                  is_active = $9, updated_at = NOW()
+            WHERE case_number = $1`,
+          [
+            c.case_number,
+            c.title,
+            c.category,
+            c.suggested_seconds,
+            c.briefing_md,
+            c.objective,
+            JSON.stringify(c.public_rubric_json ?? []),
+            JSON.stringify(c.answer_key_json ?? {}),
+            c.is_active ?? true,
+          ]
+        );
+      }
+    }
+
+    if (Array.isArray(verRow.evidence_snapshot_json)) {
+      for (const e of verRow.evidence_snapshot_json) {
+        await client.query(
+          `UPDATE r3_bureau_evidence
+              SET title = $2, subtitle = $3, content_body = $4, metadata_json = $5::jsonb,
+                  display_order = $6, is_active = $7
+            WHERE evidence_code = $1`,
+          [
+            e.evidence_code,
+            e.title,
+            e.subtitle,
+            e.content_body,
+            JSON.stringify(e.metadata_json ?? {}),
+            e.display_order,
+            e.is_active ?? true,
+          ]
+        );
+      }
+    }
+
+    await writeAuditLog(
+      {
+        actorUserId: params.actorUserId,
+        actorRole: params.actorRole,
+        actionType: 'R3_STORY_VERSION_RESTORED',
+        targetEntity: 'R3_BUREAU_CMS',
+        targetId: String(verRow.version_number),
+        details: { restoredFromVersion: verRow.version_number, alsoPublish: Boolean(params.alsoPublish) },
+      },
+      client
+    );
+  });
+
+  invalidateSnapshotCache();
   return getRound3BureauCmsState();
 }
 

@@ -310,17 +310,61 @@ export const Round3JudgeConsole: React.FC<{ onNotice?: (m: string) => void; onEr
 
                   {/* Reference Rubric Guide */}
                   {sub.case1IdealExplanation && (
-                    <div className="rounded-xl border border-arcblue/40 bg-arcblue/10 p-3 space-y-1">
+                    <div className="rounded-xl border border-arcblue/40 bg-arcblue/10 p-3 space-y-2">
                       <p className="font-mono text-[10px] font-bold uppercase text-arcblue">Reference Evaluation Criteria (25 Marks)</p>
                       <p className="text-slate-200 leading-relaxed">{sub.case1IdealExplanation}</p>
+                      {sub.case1JudgeRubric && (
+                        <details className="rounded border border-slateborder/70 bg-[#070A14] p-2.5 text-[11px] space-y-2">
+                          <summary className="cursor-pointer font-mono font-bold text-avengergold">
+                            Open Detailed Case 1 Judge Rubric (Expected Observations, Levels &amp; Examples)
+                          </summary>
+                          <div className="pt-2 space-y-2 text-slate-200">
+                            <div>
+                              <p className="font-mono text-[10px] font-bold text-latveria">Expected Visual Observations:</p>
+                              <ul className="list-disc pl-4 space-y-0.5">
+                                {(sub.case1JudgeRubric.expectedObservations ?? []).map((obs: string, idx: number) => (
+                                  <li key={idx}>{obs}</li>
+                                ))}
+                              </ul>
+                            </div>
+                            <div className="grid gap-2 md:grid-cols-3">
+                              <div className="rounded border border-slateborder p-2"><strong className="text-amber-300">Minimum:</strong> {sub.case1JudgeRubric.minimumReasoning}</div>
+                              <div className="rounded border border-slateborder p-2"><strong className="text-sky-300">Strong:</strong> {sub.case1JudgeRubric.strongReasoning}</div>
+                              <div className="rounded border border-slateborder p-2"><strong className="text-latveria">Excellent:</strong> {sub.case1JudgeRubric.excellentReasoning}</div>
+                            </div>
+                            <div>
+                              <p className="font-mono text-[10px] font-bold text-crimson">Common Mistakes:</p>
+                              <ul className="list-disc pl-4 space-y-0.5 text-red-100/90">
+                                {(sub.case1JudgeRubric.commonMistakes ?? []).map((m: string, idx: number) => (
+                                  <li key={idx}>{m}</li>
+                                ))}
+                              </ul>
+                            </div>
+                            <div className="grid gap-2 md:grid-cols-3 text-[10px]">
+                              <div className="rounded border border-latveria/40 bg-latveria/5 p-2"><strong className="text-latveria">Full Credit:</strong> {sub.case1JudgeRubric.fullCreditExample}</div>
+                              <div className="rounded border border-amber-400/40 bg-amber-500/5 p-2"><strong className="text-amber-300">Partial Credit:</strong> {sub.case1JudgeRubric.partialCreditExample}</div>
+                              <div className="rounded border border-crimson/40 bg-crimson/5 p-2"><strong className="text-crimson">Zero Credit:</strong> {sub.case1JudgeRubric.zeroCreditExample}</div>
+                            </div>
+                          </div>
+                        </details>
+                      )}
                     </div>
                   )}
 
                   {/* Complete Submitted Technical Explanation */}
                   <div className="rounded-xl border border-avengergold/45 bg-[#070A14] p-4 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
-                      <span className="font-bold text-avengergold">TEAM&apos;S SUBMITTED TECHNICAL EXPLANATION</span>
-                      <span className="text-slate-400">{fullExplanationText.length} characters</span>
+                      <span className="font-bold text-avengergold">TEAM&apos;S SUBMITTED CASE 1 RESPONSE</span>
+                      <div className="flex items-center gap-3">
+                        <span className={`rounded border px-2 py-0.5 text-[10px] font-bold ${
+                          sub.case1CompromisedImage === 'EV-1B'
+                            ? 'border-latveria/60 bg-latveria/15 text-emerald-200'
+                            : 'border-slateborder text-slate-300'
+                        }`}>
+                          Q1.1 Pick: {sub.case1CompromisedImage || 'Not selected'}
+                        </span>
+                        <span className="text-slate-400">{fullExplanationText.length} characters</span>
+                      </div>
                     </div>
                     <div className="max-h-64 overflow-y-auto whitespace-pre-wrap rounded border border-slateborder/60 bg-obsidian p-3 text-sm leading-relaxed text-white">
                       {fullExplanationText || '(Team did not submit any Case 1 technical explanation text.)'}
