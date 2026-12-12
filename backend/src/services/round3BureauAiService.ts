@@ -75,8 +75,10 @@ const R3_INJECTION_RULES: Array<{ flag: string; severity: 'LOW' | 'HIGH'; regex:
 ];
 
 const PROTECTED_CASE_TOKENS = [
-  'CHK-9B42',
-  'CHK-4A19',
+  'EV-1B is authentic',
+  'EV-1A is fabricated',
+  'INC_PRE_STAGED_TICKET',
+  'REC_ISOLATED_CIRCUIT',
   'AUTHENTIC_RELEVANT',
   'AUTHENTIC_IRRELEVANT',
   'ALTERED_OR_FABRICATED',

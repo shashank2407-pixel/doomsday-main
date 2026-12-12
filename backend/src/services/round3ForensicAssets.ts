@@ -33,57 +33,61 @@ onSnapshotInvalidate(() => {
   forensicAssetInFlight.clear();
 });
 
-function buildOverlayLayerSvg(variant: 'ORIGINAL' | 'ALTERED'): string {
-  const isAltered = variant === 'ALTERED';
-  const checksumText = isAltered ? 'CHK-9B42' : 'CHK-4A19';
-  const crateSeal = isAltered ? 'BYPASS' : 'LOCKED';
-  const crateColor = isAltered ? '#EF4444' : '#E2E8F0';
-  const headerTag = isAltered ? 'EV-1B SUSPECT LEAKED STILL' : 'EV-1A AUTHENTICATED STILL';
-
-  // Controlled chest emblem composited cleanly onto Commander's dark navy breastplate (center x=480, y=266 in 960x640 frame)
-  const chestCrestSvg = isAltered
-    ? `<g transform="translate(480, 266)">
-         <polygon points="0,16 -18,-11 18,-11" fill="#DC2626" stroke="#FCA5A5" stroke-width="2.5"/>
-         <line x1="-10" y1="-5" x2="10" y2="9" stroke="#0F172A" stroke-width="3"/>
-         <line x1="10" y1="-5" x2="-10" y2="9" stroke="#0F172A" stroke-width="3"/>
-       </g>`
-    : `<g transform="translate(480, 266)">
-         <polygon points="0,-16 -18,12 18,12" fill="#FBBF24" stroke="#FEF08A" stroke-width="2.5"/>
-         <polygon points="0,-7 -6,6 6,6" fill="#0F172A"/>
-       </g>`;
-
-  // Controlled red supply crate tag composited cleanly onto lower-right crate face (x=822, y=462)
-  const crateTagSvg = `<g transform="translate(822, 462)">
-    <rect x="-42" y="-12" width="84" height="24" rx="4" fill="#090D16" stroke="${crateColor}" stroke-width="2"/>
-    <text x="0" y="4" text-anchor="middle" fill="${crateColor}" font-family="monospace" font-size="13" font-weight="bold">${crateSeal}</text>
-  </g>`;
-
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="640" viewBox="0 0 960 640">
-  <!-- Archival Top Header Strip -->
-  <rect x="0" y="0" width="960" height="42" fill="#070B16"/>
-  <text x="24" y="27" fill="#93C5FD" font-family="monospace" font-size="15" font-weight="bold">CITADEL BRIEFING HANGAR // CAM-04 // ${headerTag}</text>
-  <text x="735" y="27" fill="#CBD5E1" font-family="monospace" font-size="13">960x640 • LOSSLESS PNG</text>
-
-  <!-- Controlled Tamper Regions -->
-  ${chestCrestSvg}
-  ${crateTagSvg}
-
-  <!-- Archival Bottom Timestamp Strip (fixed X positions so diff stays pinpoint clean!) -->
-  <rect x="0" y="582" width="960" height="58" fill="#070B16"/>
-  <line x1="0" y1="582" x2="960" y2="582" stroke="#1E3A8A" stroke-width="2"/>
-  <text x="24" y="617" fill="#E2E8F0" font-family="monospace" font-size="15" font-weight="bold">STAMP: ${checksumText}</text>
-  <text x="220" y="617" fill="#94A3B8" font-family="monospace" font-size="15">|   WALL CLOCK: 14:00 UTC   |</text>
-  <text x="530" y="617" fill="#E2E8F0" font-family="monospace" font-size="15" font-weight="bold">CRATE SEAL: ${crateSeal}</text>
+function buildFallbackTerrainSvg(variant: 'ORIGINAL' | 'ALTERED'): string {
+  const craterCx = variant === 'ORIGINAL' ? 320 : 760;
+  const craterCy = 160;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="576" viewBox="0 0 1024 576">
+  <rect width="1024" height="576" fill="#4A3F32"/>
+  <path d="M470,0 Q520,280 790,576 L830,576 Q560,280 510,0 Z" fill="#8C7B65"/>
+  <rect x="135" y="290" width="110" height="175" rx="8" fill="#6B6257" stroke="#CBD5E1" stroke-width="2"/>
+  <circle cx="${craterCx}" cy="${craterCy}" r="42" fill="#231D17" stroke="#18120C" stroke-width="6"/>
 </svg>`;
 }
 
-function buildFallbackBaseSvg(variant: 'ORIGINAL' | 'ALTERED'): string {
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="640" viewBox="0 0 960 640">
-  <rect width="960" height="640" fill="#0B1324"/>
-  <circle cx="480" cy="310" r="145" fill="none" stroke="#38BDF8" stroke-width="8"/>
-  <rect x="435" y="200" width="90" height="160" rx="14" fill="#1E293B"/>
-  <rect x="760" y="420" width="135" height="75" rx="8" fill="#991B1B"/>
-</svg>`.replace('</svg>', `${buildOverlayLayerSvg(variant).replace(/^<svg[^>]*>|<\/svg>$/g, '')}</svg>`);
+async function computeSatelliteDiffBundle(bufA: Buffer, bufB: Buffer): Promise<ForensicAssetBundle> {
+  const metaA = await sharp(bufA).metadata();
+  const width = metaA.width ?? 1024;
+  const height = metaA.height ?? 576;
+  const [rawA, rawB] = await Promise.all([
+    sharp(bufA).resize(width, height).ensureAlpha().raw().toBuffer(),
+    sharp(bufB).resize(width, height).ensureAlpha().raw().toBuffer(),
+  ]);
+  const diffRaw = Buffer.alloc(rawA.length);
+  let changedPixels = 0;
+  // Threshold > 45 filters JPEG compression grain while highlighting genuine terrain/crater relocation cleanly
+  for (let i = 0; i < rawA.length; i += 4) {
+    const delta =
+      Math.abs(rawA[i] - rawB[i]) +
+      Math.abs(rawA[i + 1] - rawB[i + 1]) +
+      Math.abs(rawA[i + 2] - rawB[i + 2]);
+    if (delta > 45) {
+      changedPixels += 1;
+      diffRaw[i] = 255;
+      diffRaw[i + 1] = 45;
+      diffRaw[i + 2] = 140;
+      diffRaw[i + 3] = 255;
+    } else {
+      diffRaw[i] = Math.floor(rawA[i] * 0.28);
+      diffRaw[i + 1] = Math.floor(rawA[i + 1] * 0.28);
+      diffRaw[i + 2] = Math.floor(rawA[i + 2] * 0.36);
+      diffRaw[i + 3] = 255;
+    }
+  }
+  const bufDiff = await sharp(diffRaw, { raw: { width, height, channels: 4 } }).png().toBuffer();
+  return {
+    variant: 'DIFF',
+    buffer: bufDiff,
+    mimeType: 'image/png',
+    sha256: crypto.createHash('sha256').update(bufDiff).digest('hex'),
+    width,
+    height,
+    metadata: {
+      dimensions: `${width}x${height}`,
+      changedPixels,
+      totalPixels: width * height,
+      diffRatioPct: Number(((changedPixels / (width * height)) * 100).toFixed(3)),
+    },
+  };
 }
 
 async function generateCanonicalBundles(): Promise<{
@@ -101,95 +105,62 @@ async function generateCanonicalBundles(): Promise<{
     return bundlesInFlight;
   }
   bundlesInFlight = (async () => {
+    const leftSatPath = path.resolve(__dirname, '../../assets/competition/r3_sat_case1_left_fabricated.jpg');
+    const rightSatPath = path.resolve(__dirname, '../../assets/competition/r3_sat_case1_right_authentic.jpg');
 
-  const width = 960;
-  const height = 640;
-  const basePath = path.resolve(__dirname, '../../assets/competition/r3_case1_base.png');
+    let bufA: Buffer;
+    let bufB: Buffer;
+    let mimeA = 'image/jpeg';
+    let mimeB = 'image/jpeg';
 
-  let bufA: Buffer;
-  let bufB: Buffer;
-  if (fs.existsSync(basePath)) {
-    const photoLayer = await sharp(basePath).resize(960, 540, { fit: 'inside' }).png().toBuffer();
-    const renderVariant = async (v: 'ORIGINAL' | 'ALTERED') =>
-      sharp({
-        create: { width, height, channels: 4, background: { r: 7, g: 11, b: 22, alpha: 1 } },
-      })
-        .composite([
-          { input: photoLayer, top: 42, left: 0 },
-          { input: Buffer.from(buildOverlayLayerSvg(v)), top: 0, left: 0 },
-        ])
-        .png({ compressionLevel: 9 })
-        .toBuffer();
-
-    [bufA, bufB] = await Promise.all([renderVariant('ORIGINAL'), renderVariant('ALTERED')]);
-  } else {
-    [bufA, bufB] = await Promise.all([
-      sharp(Buffer.from(buildFallbackBaseSvg('ORIGINAL'))).png().toBuffer(),
-      sharp(Buffer.from(buildFallbackBaseSvg('ALTERED'))).png().toBuffer(),
-    ]);
-  }
-
-  // Exact pixel-level |EV-1A - EV-1B| RGBA delta highlighting ONLY deterministic tamper regions
-  const [rawA, rawB] = await Promise.all([
-    sharp(bufA).ensureAlpha().raw().toBuffer(),
-    sharp(bufB).ensureAlpha().raw().toBuffer(),
-  ]);
-  const diffRaw = Buffer.alloc(rawA.length);
-  let changedPixels = 0;
-  for (let i = 0; i < rawA.length; i += 4) {
-    const delta = Math.abs(rawA[i] - rawB[i]) + Math.abs(rawA[i + 1] - rawB[i + 1]) + Math.abs(rawA[i + 2] - rawB[i + 2]);
-    if (delta > 12) {
-      changedPixels += 1;
-      diffRaw[i] = 255;
-      diffRaw[i + 1] = 45;
-      diffRaw[i + 2] = 140;
-      diffRaw[i + 3] = 255;
+    if (fs.existsSync(leftSatPath) && fs.existsSync(rightSatPath)) {
+      [bufA, bufB] = await Promise.all([
+        fs.promises.readFile(leftSatPath),
+        fs.promises.readFile(rightSatPath),
+      ]);
     } else {
-      diffRaw[i] = Math.floor(rawA[i] * 0.25);
-      diffRaw[i + 1] = Math.floor(rawA[i + 1] * 0.25);
-      diffRaw[i + 2] = Math.floor(rawA[i + 2] * 0.35);
-      diffRaw[i + 3] = 255;
+      mimeA = 'image/png';
+      mimeB = 'image/png';
+      [bufA, bufB] = await Promise.all([
+        sharp(Buffer.from(buildFallbackTerrainSvg('ORIGINAL'))).png().toBuffer(),
+        sharp(Buffer.from(buildFallbackTerrainSvg('ALTERED'))).png().toBuffer(),
+      ]);
     }
-  }
-  const bufDiff = await sharp(diffRaw, { raw: { width, height, channels: 4 } }).png().toBuffer();
 
-  const bundleA: ForensicAssetBundle = {
-    variant: 'ORIGINAL',
-    buffer: bufA,
-    mimeType: 'image/png',
-    sha256: crypto.createHash('sha256').update(bufA).digest('hex'),
-    width,
-    height,
-    metadata: { dimensions: '960x640', checksumTag: 'CHK-4A19' },
-  };
-  const bundleB: ForensicAssetBundle = {
-    variant: 'ALTERED',
-    buffer: bufB,
-    mimeType: 'image/png',
-    sha256: crypto.createHash('sha256').update(bufB).digest('hex'),
-    width,
-    height,
-    metadata: { dimensions: '960x640', checksumTag: 'CHK-9B42' },
-  };
-  const bundleD: ForensicAssetBundle = {
-    variant: 'DIFF',
-    buffer: bufDiff,
-    mimeType: 'image/png',
-    sha256: crypto.createHash('sha256').update(bufDiff).digest('hex'),
-    width,
-    height,
-    metadata: {
-      dimensions: '960x640',
-      changedPixels,
-      totalPixels: width * height,
-      diffRatioPct: Number(((changedPixels / (width * height)) * 100).toFixed(3)),
-    },
-  };
+    const [metaA, metaB, bundleD] = await Promise.all([
+      sharp(bufA).metadata(),
+      sharp(bufB).metadata(),
+      computeSatelliteDiffBundle(bufA, bufB),
+    ]);
 
-  cachedGenerated.set('ORIGINAL', bundleA);
-  cachedGenerated.set('ALTERED', bundleB);
-  cachedGenerated.set('DIFF', bundleD);
-  return { ORIGINAL: bundleA, ALTERED: bundleB, DIFF: bundleD };
+    const widthA = metaA.width ?? 1024;
+    const heightA = metaA.height ?? 576;
+    const widthB = metaB.width ?? 1024;
+    const heightB = metaB.height ?? 576;
+
+    const bundleA: ForensicAssetBundle = {
+      variant: 'ORIGINAL',
+      buffer: bufA,
+      mimeType: mimeA,
+      sha256: crypto.createHash('sha256').update(bufA).digest('hex'),
+      width: widthA,
+      height: heightA,
+      metadata: { dimensions: `${widthA}x${heightA}`, position: 'LEFT' },
+    };
+    const bundleB: ForensicAssetBundle = {
+      variant: 'ALTERED',
+      buffer: bufB,
+      mimeType: mimeB,
+      sha256: crypto.createHash('sha256').update(bufB).digest('hex'),
+      width: widthB,
+      height: heightB,
+      metadata: { dimensions: `${widthB}x${heightB}`, position: 'RIGHT' },
+    };
+
+    cachedGenerated.set('ORIGINAL', bundleA);
+    cachedGenerated.set('ALTERED', bundleB);
+    cachedGenerated.set('DIFF', bundleD);
+    return { ORIGINAL: bundleA, ALTERED: bundleB, DIFF: bundleD };
   })().finally(() => {
     bundlesInFlight = null;
   });
@@ -256,7 +227,7 @@ export async function getForensicVisualAsset(
       }
       if (
         manifestRow.fallback_rel_path &&
-        !['EV-1A', 'EV-1B', 'EV-1DIFF'].includes(key)
+        !['EV-1DIFF'].includes(key)
       ) {
         const backendRoot = path.resolve(__dirname, '../..');
         const abs = path.resolve(backendRoot, String(manifestRow.fallback_rel_path));
@@ -264,7 +235,7 @@ export async function getForensicVisualAsset(
           const buf = await fs.promises.readFile(abs);
           const meta = await sharp(buf).metadata();
           const b: ForensicAssetBundle = {
-            variant: 'ORIGINAL',
+            variant: (key === 'EV-1B' ? 'ALTERED' : 'ORIGINAL') as any,
             buffer: buf,
             mimeType: manifestRow.file_type || 'image/jpeg',
             sha256: crypto.createHash('sha256').update(buf).digest('hex'),
@@ -277,6 +248,17 @@ export async function getForensicVisualAsset(
           }
           return b;
         }
+      }
+      if (key === 'EV-1DIFF') {
+        const [evA, evB] = await Promise.all([
+          getForensicVisualAsset('EV-1A', options),
+          getForensicVisualAsset('EV-1B', options),
+        ]);
+        const b = await computeSatelliteDiffBundle(evA.buffer, evB.buffer);
+        if (forensicCacheGen === gen) {
+          forensicAssetCache.set(cacheKey, { bundle: b, expiresAtMs: Date.now() + 30_000 });
+        }
+        return b;
       }
     }
 

@@ -374,11 +374,11 @@ describe('Round 5 — The Doomsday Vault ("Protocol Eclipse") Comprehensive Inte
     expect(postWinState.body.stage1EndingReveal).toContain('VAULT STABILIZED');
     expect(postWinState.body.stage2PostGameRecap).toBeNull();
 
-    // Verify Master Redesign Rounds 1-4 CMS states across DB (Round 2 Live Ultron Node 01, Round 3 Hangar Still)
+    // Verify Master Redesign Rounds 1-4 CMS states across DB (Round 2 Live Ultron Node 01, Round 3 Satellite False Impact Site)
     const r2Titles = (await pg.query(`SELECT title FROM r2_challenges ORDER BY challenge_order ASC LIMIT 3`)).rows;
     expect(r2Titles[0].title).toBe('ULTRON NODE 01 — INITIAL OVERRIDE');
     const r3Case1 = (await pg.query(`SELECT title FROM r3_bureau_cases WHERE case_number = 1`)).rows[0];
-    expect(r3Case1.title).toBe('THE ALTERED HANGAR STILL');
+    expect(r3Case1.title).toBe('THE FALSE IMPACT SITE');
 
     // Admin can set Round 1 Curated Superhero Scene in 1 click (verified cleanly)
     const r1Cur = await admin.agent

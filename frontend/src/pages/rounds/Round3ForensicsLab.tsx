@@ -212,6 +212,7 @@ export const Round3ForensicsLab: React.FC<{
   const [imgMode, setImgMode] = useState<'SIDE_BY_SIDE' | 'OVERLAY' | 'DIFF'>('SIDE_BY_SIDE');
   const [overlayAlpha, setOverlayAlpha] = useState<number>(50);
   const [fullScreenViewer, setFullScreenViewer] = useState<boolean>(false);
+  const [dragEventIdx, setDragEventIdx] = useState<number | null>(null);
 
   // Side drawers (Shared Notes + Evidence Locker, Private AI Assistant)
   const [showNotesDrawer, setShowNotesDrawer] = useState<boolean>(false);
@@ -386,6 +387,16 @@ export const Round3ForensicsLab: React.FC<{
     setDirtySections((prev) => ({ ...prev, case3: true }));
   };
 
+  const moveTimelineCardTo = (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx) return;
+    const arr = Array.isArray(c3.orderedEventIds) ? [...c3.orderedEventIds] : [];
+    if (fromIdx < 0 || fromIdx >= arr.length || toIdx < 0 || toIdx >= arr.length) return;
+    const [moved] = arr.splice(fromIdx, 1);
+    arr.splice(toIdx, 0, moved);
+    setC3((prev: any) => ({ ...prev, orderedEventIds: arr }));
+    setDirtySections((prev) => ({ ...prev, case3: true }));
+  };
+
   const handleAskAssistant = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!aiQuestion.trim() || aiBusy || isLocked) return;
@@ -529,7 +540,6 @@ export const Round3ForensicsLab: React.FC<{
   const caseIntro = (num: number) => story?.caseIntroductions?.[String(num)];
   const charsForCase = (num: number) => (data.narrative?.characters ?? []).filter((c) => (c.relevantCases ?? []).includes(num));
   const dialogueFor = (sceneKey: string) => data.narrative?.dialogues?.[sceneKey] ?? [];
-  const satMedia = (data.supplementalMedia ?? []).filter((m) => m.assetKey.startsWith('SAT-'));
   const activeCaseNumForAi = tab.startsWith('case') ? Number(tab.slice(4)) : 1;
   const currentAiHistory = data.privateAiHistory.filter((h) => h.caseNumber === activeCaseNumForAi);
   const triageClassifiedCount = triageImages.filter((i) => Boolean(triageAnswers[i.id]?.selected_classification)).length;
@@ -745,7 +755,7 @@ export const Round3ForensicsLab: React.FC<{
               {/* Structured Mission Briefing */}
               <div className="command-surface rounded-2xl border border-slateborder p-6 space-y-4 text-xs">
                 <h4 className="font-display text-sm font-bold uppercase tracking-wider text-purple-200">
-                  MISSION BRIEFING • {story?.sectorLabel || 'SECTOR 4 // THE CITADEL'}
+                  MISSION BRIEFING • {story?.sectorLabel || 'SECTOR 4 // MOUNTAIN OUTPOST'}
                 </h4>
                 <div className="rounded-xl border border-slateborder bg-[#070A14] p-3.5">
                   <p className="font-mono text-[10px] font-bold uppercase text-avengergold">Situation</p>
@@ -1082,8 +1092,8 @@ export const Round3ForensicsLab: React.FC<{
                       <TransformWrapper>
                         <TransformComponent wrapperStyle={{ width: '100%' }}>
                           <div className="relative w-full max-w-[960px] mx-auto">
-                            <img src="/api/v1/round3/bureau/assets/EV-1A" alt="EV-1A Baseline" className="w-full rounded border border-slateborder" />
-                            <img src="/api/v1/round3/bureau/assets/EV-1B" alt="EV-1B Suspect" style={{ opacity: overlayAlpha / 100 }} className="absolute inset-0 w-full rounded" />
+                            <img src="/api/v1/round3/bureau/assets/EV-1A" alt="EV-1A Left Satellite Image" className="w-full rounded border border-slateborder" />
+                            <img src="/api/v1/round3/bureau/assets/EV-1B" alt="EV-1B Right Satellite Image" style={{ opacity: overlayAlpha / 100 }} className="absolute inset-0 w-full rounded" />
                           </div>
                         </TransformComponent>
                       </TransformWrapper>
@@ -1132,39 +1142,17 @@ export const Round3ForensicsLab: React.FC<{
                   )}
                 </div>
 
-                {/* Structured Case 1 Response Form (Q1.1 + Q1.2 Judge Evaluated 0-25 pts) */}
+                {/* Single Case 1 Response Field (Judge Evaluated 0-25 pts) */}
                 <div className="space-y-3 pt-2 text-xs">
-                  <div className="space-y-1.5">
+                  <p className="text-slate-200 leading-relaxed">
+                    Compare the two satellite images. Which image shows the authentic meteorite impact site, and which image was manipulated to mislead the investigation?
+                  </p>
+                  <label className="block space-y-1.5">
                     <span className="font-mono text-slate-200 font-bold block">
-                      Question 1.1 — Identify Compromised Image Record
+                      Technical Explanation (Judge Evaluated • 0–25 pts)
                     </span>
-                    <div className="flex flex-wrap gap-2">
-                      {(['EV-1A', 'EV-1B'] as const).map((evCode) => {
-                        const picked = c1.compromisedImage === evCode;
-                        return (
-                          <button
-                            key={evCode}
-                            type="button"
-                            disabled={isLocked}
-                            onClick={() => {
-                              setC1((p: any) => ({ ...p, compromisedImage: evCode, tampered: true }));
-                              setDirtySections((d) => ({ ...d, case1: true }));
-                            }}
-                            className={`rounded-lg border px-4 py-2 font-mono text-xs font-bold transition ${
-                              picked
-                                ? 'border-avengergold bg-avengergold text-obsidian'
-                                : 'border-slateborder bg-[#070A14] text-slate-200 hover:border-avengergold/60'
-                            }`}
-                          >
-                            {evCode} {picked ? '✓ Selected' : ''}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                  <label className="block space-y-1">
-                    <span className="font-mono text-slate-200 font-bold">
-                      Question 1.2 — Technical Forensic Explanation (Judge Evaluated • 0–25 pts)
+                    <span className="block text-[11px] text-slate-300">
+                      Explain the visual evidence that helped you distinguish the fabricated image from the authentic image. Describe the important difference you observed and why it suggests that one image was manipulated.
                     </span>
                     <textarea
                       rows={5}
@@ -1174,7 +1162,7 @@ export const Round3ForensicsLab: React.FC<{
                         setC1((p: any) => ({ ...p, technicalExplanation: e.target.value, explanation: e.target.value }));
                         setDirtySections((d) => ({ ...d, case1: true }));
                       }}
-                      placeholder="Document every observable visual difference between EV-1A and EV-1B, explain why it matters operationally, rule out compression/crop/scaling, and separate proved facts from open attribution..."
+                      placeholder="Explain the visual evidence that helped you distinguish the fabricated image from the authentic image. Describe the important difference you observed and why it suggests that one image was manipulated."
                       className="w-full rounded border border-slateborder bg-[#070A14] p-3 text-white"
                     />
                   </label>
@@ -1226,23 +1214,6 @@ export const Round3ForensicsLab: React.FC<{
                 )}
               </div>
 
-              {satMedia.length > 0 && (
-                <details className="rounded-xl border border-arcblue/45 bg-[#070A14] p-3.5">
-                  <summary className="cursor-pointer font-mono text-[11px] font-bold text-sky-300">
-                    + Classified Supplemental Visual Annex ({satMedia.length} Aerial Terrain Captures — Inspect Crater Placement)
-                  </summary>
-                  <div className="grid gap-3 md:grid-cols-2 mt-3">
-                    {satMedia.map((m) => (
-                      <div key={m.assetKey} className="rounded-lg border border-slateborder bg-slatecard p-2.5 space-y-1.5">
-                        <p className="font-mono text-[11px] font-bold text-avengergold">{m.title}</p>
-                        <img src={m.visualUrl} alt={m.title} className="w-full rounded border border-slateborder object-cover max-h-56" />
-                        <p className="text-[11px] text-slate-300 leading-relaxed">{m.description}</p>
-                      </div>
-                    ))}
-                  </div>
-                </details>
-              )}
-
               <div className="space-y-3">
                 {evidenceFor(2).map((src) => (
                   <div key={src.id} className="rounded-xl border border-slateborder bg-[#070A14] p-3.5 space-y-2">
@@ -1266,11 +1237,11 @@ export const Round3ForensicsLab: React.FC<{
                         }}
                         className="w-full sm:w-80 rounded border border-slateborder bg-slatecard p-2 text-white font-mono text-[11px]"
                       >
-                        <option value="">Classify Source...</option>
-                        <option value="AUTHENTIC_RELEVANT">AUTHENTIC_RELEVANT</option>
-                        <option value="AUTHENTIC_IRRELEVANT">AUTHENTIC_IRRELEVANT</option>
-                        <option value="ALTERED_OR_FABRICATED">ALTERED_OR_FABRICATED</option>
-                        <option value="INSUFFICIENT_TO_VERIFY">INSUFFICIENT_TO_VERIFY</option>
+                        <option value="">Classify Record...</option>
+                        <option value="AUTHENTIC_RELEVANT">Authentic and Relevant</option>
+                        <option value="AUTHENTIC_IRRELEVANT">Authentic but Irrelevant</option>
+                        <option value="ALTERED_OR_FABRICATED">Altered or Fabricated</option>
+                        <option value="INSUFFICIENT_TO_VERIFY">Insufficient Evidence</option>
                       </select>
                     </div>
                   </div>
@@ -1373,12 +1344,29 @@ export const Round3ForensicsLab: React.FC<{
               </div>
 
               <div className="space-y-2">
-                <p className="font-mono font-bold text-avengergold">Arrange Events Chronologically (Earliest #1 → Latest #6):</p>
+                <p className="font-mono font-bold text-avengergold">Arrange Events Chronologically (Drag &amp; Drop or Up/Down — Earliest #1 → Latest #6):</p>
                 {(Array.isArray(c3.orderedEventIds) ? c3.orderedEventIds : []).map((code: string, idx: number) => {
                   const ev = evidenceFor(3).find((x) => x.evidenceCode === code);
                   if (!ev) return null;
                   return (
-                    <div key={code} className="rounded-xl border border-slateborder bg-[#070A14] p-3 flex items-start justify-between gap-3">
+                    <div
+                      key={code}
+                      draggable={!isLocked}
+                      onDragStart={() => setDragEventIdx(idx)}
+                      onDragOver={(e) => {
+                        if (!isLocked) e.preventDefault();
+                      }}
+                      onDrop={() => {
+                        if (!isLocked && dragEventIdx !== null) {
+                          moveTimelineCardTo(dragEventIdx, idx);
+                        }
+                        setDragEventIdx(null);
+                      }}
+                      onDragEnd={() => setDragEventIdx(null)}
+                      className={`rounded-xl border bg-[#070A14] p-3 flex items-start justify-between gap-3 transition ${
+                        dragEventIdx === idx ? 'border-avengergold/80 opacity-60' : 'border-slateborder'
+                      } ${!isLocked ? 'cursor-grab active:cursor-grabbing' : ''}`}
+                    >
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2 font-mono">
                           <span className="rounded bg-purple-600/30 px-2 py-0.5 font-bold text-purple-200">#{idx + 1}</span>
@@ -1387,7 +1375,7 @@ export const Round3ForensicsLab: React.FC<{
                         </div>
                         <p className="text-slate-300">{ev.contentBody}</p>
                         <p className="font-mono text-[10px] text-sky-300">
-                          Displayed Time: {ev.metadata?.occurredAtDisplay} | Tz: {ev.metadata?.timezone} | Source: {ev.metadata?.sourceSystem} | Meaning: {ev.metadata?.timestampMeaning}
+                          Displayed Time: {ev.metadata?.occurredAtDisplay} | Time Zone: {ev.metadata?.timezone} | Source: {ev.metadata?.sourceSystem} | Meaning: {ev.metadata?.timestampMeaning}
                         </p>
                       </div>
                       {!isLocked && (
@@ -1435,38 +1423,6 @@ export const Round3ForensicsLab: React.FC<{
                     </label>
                   ))}
                 </div>
-              </div>
-              <div className="grid gap-3 sm:grid-cols-2 pt-2 border-t border-slateborder">
-                <label className="space-y-1">
-                  <span className="font-mono text-slate-300">Event Establishing Blackout Beginning</span>
-                  <select
-                    disabled={isLocked}
-                    value={c3.blackoutStartEventId || ''}
-                    onChange={(e) => {
-                      setC3((p: any) => ({ ...p, blackoutStartEventId: e.target.value }));
-                      setDirtySections((d) => ({ ...d, case3: true }));
-                    }}
-                    className="w-full rounded border border-slateborder bg-[#070A14] p-2 text-white font-mono"
-                  >
-                    <option value="">Select event...</option>
-                    {evidenceFor(3).map((ev) => <option key={ev.id} value={ev.evidenceCode}>{ev.evidenceCode} — {ev.title}</option>)}
-                  </select>
-                </label>
-                <label className="space-y-1">
-                  <span className="font-mono text-slate-300">Event Establishing System Recovery</span>
-                  <select
-                    disabled={isLocked}
-                    value={c3.recoveryEventId || ''}
-                    onChange={(e) => {
-                      setC3((p: any) => ({ ...p, recoveryEventId: e.target.value }));
-                      setDirtySections((d) => ({ ...d, case3: true }));
-                    }}
-                    className="w-full rounded border border-slateborder bg-[#070A14] p-2 text-white font-mono"
-                  >
-                    <option value="">Select event...</option>
-                    {evidenceFor(3).map((ev) => <option key={ev.id} value={ev.evidenceCode}>{ev.evidenceCode} — {ev.title}</option>)}
-                  </select>
-                </label>
               </div>
               {!isLocked && (
                 <button type="button" onClick={() => void saveSection('case3', c3)} className="inline-flex items-center gap-1.5 rounded bg-latveria px-4 py-2 font-mono font-bold text-obsidian">
@@ -1541,10 +1497,10 @@ export const Round3ForensicsLab: React.FC<{
                       className="rounded border border-slateborder bg-slatecard p-2 text-white font-mono text-[11px]"
                     >
                       <option value="">Classify Statement...</option>
-                      <option value="SUPPORTED">SUPPORTED</option>
-                      <option value="CONTRADICTED">CONTRADICTED</option>
-                      <option value="INSUFFICIENT_EVIDENCE">INSUFFICIENT_EVIDENCE</option>
-                      <option value="NOT_RELEVANT">NOT_RELEVANT</option>
+                      <option value="SUPPORTED">Supported</option>
+                      <option value="CONTRADICTED">Contradicted</option>
+                      <option value="INSUFFICIENT_EVIDENCE">Insufficient Evidence</option>
+                      <option value="NOT_RELEVANT">Not Relevant</option>
                     </select>
                   </div>
                 ))}
@@ -1607,38 +1563,6 @@ export const Round3ForensicsLab: React.FC<{
                     </label>
                   ))}
                 </div>
-              </div>
-              <div className="grid gap-3 sm:grid-cols-2 pt-2 border-t border-slateborder">
-                <label className="space-y-1">
-                  <span className="font-mono text-slate-300">Event Establishing Blackout Beginning</span>
-                  <select
-                    disabled={isLocked}
-                    value={c3.blackoutStartEventId || ''}
-                    onChange={(e) => {
-                      setC3((p: any) => ({ ...p, blackoutStartEventId: e.target.value }));
-                      setDirtySections((d) => ({ ...d, case3: true }));
-                    }}
-                    className="w-full rounded border border-slateborder bg-[#070A14] p-2 text-white font-mono"
-                  >
-                    <option value="">Select event...</option>
-                    {evidenceFor(3).map((ev) => <option key={ev.id} value={ev.evidenceCode}>{ev.evidenceCode} — {ev.title}</option>)}
-                  </select>
-                </label>
-                <label className="space-y-1">
-                  <span className="font-mono text-slate-300">Event Establishing System Recovery</span>
-                  <select
-                    disabled={isLocked}
-                    value={c3.recoveryEventId || ''}
-                    onChange={(e) => {
-                      setC3((p: any) => ({ ...p, recoveryEventId: e.target.value }));
-                      setDirtySections((d) => ({ ...d, case3: true }));
-                    }}
-                    className="w-full rounded border border-slateborder bg-[#070A14] p-2 text-white font-mono"
-                  >
-                    <option value="">Select event...</option>
-                    {evidenceFor(3).map((ev) => <option key={ev.id} value={ev.evidenceCode}>{ev.evidenceCode} — {ev.title}</option>)}
-                  </select>
-                </label>
               </div>
               {!isLocked && (
                 <button type="button" onClick={() => void saveSection('case4', c4)} className="inline-flex items-center gap-1.5 rounded bg-latveria px-4 py-2 font-mono font-bold text-obsidian">
@@ -1745,18 +1669,6 @@ export const Round3ForensicsLab: React.FC<{
                     ))}
                   </div>
                 </div>
-                {satMedia.length > 0 && (
-                  <div className="border-t border-slateborder pt-2 space-y-2">
-                    <p className="font-mono text-[10px] text-sky-300 font-bold">CLASSIFIED RECON ANNEX:</p>
-                    {satMedia.map((m) => (
-                      <div key={m.assetKey} className="rounded border border-slateborder bg-[#070A14] p-2 space-y-1">
-                        <p className="font-mono text-[10px] font-bold text-avengergold">{m.assetKey}</p>
-                        <img src={m.visualUrl} alt={m.title} className="w-full rounded border border-slateborder max-h-32 object-cover" />
-                        <p className="text-[10px] text-slate-300">{m.description}</p>
-                      </div>
-                    ))}
-                  </div>
-                )}
               </div>
             )}
 

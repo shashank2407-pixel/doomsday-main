@@ -198,8 +198,8 @@ describe('Round 3 — Avengers Intelligence Bureau Full Competition, OCC, Securi
     expect(imgD.status).toBe(200);
     const metaA = await sharp(imgA.body).metadata();
     const metaB = await sharp(imgB.body).metadata();
-    expect(metaA.width).toBe(960);
-    expect(metaB.width).toBe(960);
+    expect(metaA.width).toBe(1024);
+    expect(metaB.width).toBe(1024);
     expect(imgA.headers['x-evidence-sha256']).not.toBe(imgB.headers['x-evidence-sha256']);
 
     // Unauthenticated asset access rejected cleanly

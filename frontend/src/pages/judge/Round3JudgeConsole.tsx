@@ -297,7 +297,7 @@ export const Round3JudgeConsole: React.FC<{ onNotice?: (m: string) => void; onEr
                     {(['EV-1A', 'EV-1B', 'EV-1DIFF'] as const).map((code) => (
                       <div key={code} className="rounded-lg border border-slateborder bg-[#070A14] p-2 space-y-1">
                         <p className="font-mono text-[10px] font-bold text-arcblue flex items-center gap-1">
-                          <Eye className="h-3 w-3" /> {code === 'EV-1A' ? 'EV-1A (Baseline)' : code === 'EV-1B' ? 'EV-1B (Suspect)' : 'EV-1DIFF (Pixel Delta)'}
+                          <Eye className="h-3 w-3" /> {code === 'EV-1A' ? 'EV-1A (Left Satellite)' : code === 'EV-1B' ? 'EV-1B (Right Satellite)' : 'EV-1DIFF (Pixel Delta)'}
                         </p>
                         <img
                           src={`/api/v1/round3/bureau/assets/${code}`}
@@ -355,16 +355,7 @@ export const Round3JudgeConsole: React.FC<{ onNotice?: (m: string) => void; onEr
                   <div className="rounded-xl border border-avengergold/45 bg-[#070A14] p-4 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
                       <span className="font-bold text-avengergold">TEAM&apos;S SUBMITTED CASE 1 RESPONSE</span>
-                      <div className="flex items-center gap-3">
-                        <span className={`rounded border px-2 py-0.5 text-[10px] font-bold ${
-                          sub.case1CompromisedImage === 'EV-1B'
-                            ? 'border-latveria/60 bg-latveria/15 text-emerald-200'
-                            : 'border-slateborder text-slate-300'
-                        }`}>
-                          Q1.1 Pick: {sub.case1CompromisedImage || 'Not selected'}
-                        </span>
-                        <span className="text-slate-400">{fullExplanationText.length} characters</span>
-                      </div>
+                      <span className="text-slate-400">{fullExplanationText.length} characters</span>
                     </div>
                     <div className="max-h-64 overflow-y-auto whitespace-pre-wrap rounded border border-slateborder/60 bg-obsidian p-3 text-sm leading-relaxed text-white">
                       {fullExplanationText || '(Team did not submit any Case 1 technical explanation text.)'}

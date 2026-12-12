@@ -184,8 +184,6 @@ export function computeRound3LayerADeterministicScores(
   const incChoice = String(c3.inconsistencyChoiceId ?? '').trim();
   const incChoiceOk = incChoice.length > 0 && incChoice === acceptedIncChoice;
   const c3InconsistencyPts = incChoiceOk ? 10 : 0;
-  const blackoutStartOk = String(c3.blackoutStartEventId ?? '').trim().toUpperCase() === String(k3.acceptedBlackoutStartEventId || 'EVT-05');
-  const recoveryEventOk = String(c3.recoveryEventId ?? '').trim().toUpperCase() === String(k3.acceptedRecoveryEventId || 'EVT-06');
 
   // Case 4 Automated Objective (4 x 4 = 16 witness + 5 evidence citation + 4 objective reconciliation = 25 pts)
   const k4Map: Record<string, string> = k4.classifications ?? {};
@@ -245,8 +243,6 @@ export function computeRound3LayerADeterministicScores(
         ...pairEval,
         inconsistencyChoiceOk: incChoiceOk,
         inconsistency: c3InconsistencyPts,
-        blackoutStartOk,
-        recoveryEventOk,
         subtotalDeterministic: Number((pairEval.orderingScore + c3InconsistencyPts).toFixed(2)),
         maxDeterministic: 25,
       },
@@ -1173,11 +1169,10 @@ export async function getRound3BureauJudgeDetail(submissionId: string) {
       serverReceivedAt: row.server_received_at,
       payloadSha256: row.payload_sha256,
       snapshot: row.snapshot_json,
-      case1CompromisedImage: row.snapshot_json?.case1?.compromisedImage ?? null,
       case1TechnicalExplanation: c1TechText,
       case1IdealExplanation: String(
         c1Case?.answer_key_json?.idealExplanation ||
-          'EV-1B swaps the chest crest (yellow upright -> red inverted crossed), crate seal (LOCKED -> BYPASS), and checksum (CHK-4A19 -> CHK-9B42) inside an identical 960x640 layout.'
+          'Right satellite image (EV-1B) is authentic (crater sits across the dry riverbed on the right); Left satellite image (EV-1A) is fabricated (crater relocated beside compound access roads on the left inside identical 1024x576 terrain).'
       ),
       case1JudgeRubric: cmsDoc.publishedDoc.case1JudgeRubric,
       case1EvidenceAssets: ['EV-1A', 'EV-1B', 'EV-1DIFF'],
