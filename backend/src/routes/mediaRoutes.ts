@@ -147,12 +147,17 @@ mediaRouter.get('/display/:assetId', async (req, res, next) => {
     const isSlotRefAsset =
       Array.isArray(snapshot.round1Slots) &&
       snapshot.round1Slots.some((s: any) => s.reference_asset_id === assetId);
+    const r1RefWindowOpen =
+      ['OBSERVATION', 'REVEAL', 'FINALIZED'].includes(r1?.status) ||
+      Boolean(snapshot.round1Schedule?.isReferenceVisibleNow);
     const isAllowedR1Ref =
+      r1RefWindowOpen &&
       (r1?.reference_asset_id === assetId ||
         activeSlotRef === assetId ||
         (['REVEAL', 'FINALIZED'].includes(r1?.status) && isSlotRefAsset)) &&
       (['R1_REFERENCE_15S', 'R1_GENERATED_GALLERY'].includes(state?.projector_scene) ||
-        ['OBSERVATION', 'ACTIVE', 'REVEAL', 'FINALIZED'].includes(r1?.status));
+        ['OBSERVATION', 'REVEAL', 'FINALIZED'].includes(r1?.status) ||
+        (r1?.status === 'ACTIVE' && Boolean(snapshot.round1Schedule?.isReferenceVisibleNow)));
 
     let isAllowedR3Reveal = false;
     if (
@@ -175,7 +180,21 @@ mediaRouter.get('/display/:assetId', async (req, res, next) => {
         `SELECT 1 FROM r4_pitches WHERE portrait_asset_id = $1 AND admin_approved = TRUE LIMIT 1`,
         [assetId]
       );
-      isAllowedR4Portrait = r4Match.rows.length > 0;
+      if (r4Match.rows.length > 0) {
+        isAllowedR4Portrait = true;
+      } else {
+        const r4AssignMatch = await pool
+          .query(
+            `SELECT 1
+               FROM r4_team_villain_assignments asn
+               JOIN r4_villain_portraits p ON p.id = asn.portrait_id
+              WHERE p.asset_id = $1 AND asn.is_revealed = TRUE
+              LIMIT 1`,
+            [assetId]
+          )
+          .catch(() => ({ rows: [] as any[] }));
+        isAllowedR4Portrait = r4AssignMatch.rows.length > 0;
+      }
     }
 
     if (!isAllowedR1Ref && !isAllowedR3Reveal && !isAllowedR4Portrait) {
@@ -199,6 +218,26 @@ mediaRouter.get('/private/:assetId', authMiddleware, requireApiOnboarding(), asy
     const meta = await loadAssetMeta(assetId);
     if (!meta) {
       return res.status(404).json({ error: 'ASSET_NOT_FOUND' });
+    }
+
+    // Never leak unrevealed Round 4 villain portraits to participants or judges
+    if (req.auth!.role === 'TEAM' || req.auth!.role === 'JUDGE') {
+      const portraitCheck = await pool
+        .query(
+          `SELECT p.id,
+                  EXISTS (
+                    SELECT 1 FROM r4_team_villain_assignments asn
+                     WHERE asn.portrait_id = p.id AND asn.is_revealed = TRUE
+                  ) AS revealed
+             FROM r4_villain_portraits p
+            WHERE p.asset_id = $1
+            LIMIT 1`,
+          [assetId]
+        )
+        .catch(() => ({ rows: [] as any[] }));
+      if (portraitCheck.rows.length > 0 && !portraitCheck.rows[0].revealed) {
+        return res.status(403).json({ error: 'VILLAIN_PORTRAIT_LOCKED' });
+      }
     }
 
     if (req.auth!.role === 'TEAM') {

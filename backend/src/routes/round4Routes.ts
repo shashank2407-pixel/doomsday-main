@@ -5,6 +5,7 @@ import { authMiddleware } from '../middleware/authMiddleware';
 import { requireActiveTeam, requireApiOnboarding } from '../middleware/rbacMiddleware';
 import { validateBody } from '../middleware/validateMiddleware';
 import { castRound4Vote, submitRound4Pitch } from '../services/round4Service';
+import { getRound4RevealedAssignmentsForConsumer } from '../services/round4VillainAssignmentService';
 
 export const round4Router = Router();
 
@@ -51,7 +52,15 @@ round4Router.get('/arena', authMiddleware, requireApiOnboarding(), async (req, r
     for (const v of myVotesRes.rows) {
       myVotes[v.pitch_id] = v.severity_rating;
     }
-    res.json({ pitches: pitches.rows, tiers: tiers.rows, myVotes });
+    const villainAssignments = await getRound4RevealedAssignmentsForConsumer(req.auth!.teamId);
+    res.json({
+      pitches: pitches.rows,
+      tiers: tiers.rows,
+      myVotes,
+      villainAssignmentsRevealed: villainAssignments.villainAssignmentsRevealed,
+      myAssignedVillain: villainAssignments.myAssignedVillain,
+      assignedVillains: villainAssignments.assignedVillains,
+    });
   } catch (err) {
     next(err);
   }

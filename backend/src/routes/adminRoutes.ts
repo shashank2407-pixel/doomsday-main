@@ -57,6 +57,14 @@ import {
   updateRound3BureauCmsConfig,
 } from '../services/round3BureauService';
 import { applyDoomPlusOneTwist, forgeVillainForPitch, openPitchVoting } from '../services/round4Service';
+import {
+  assignRound4VillainsToTeams,
+  deleteRound4VillainPortrait,
+  getRound4VillainAdminOverview,
+  reopenRound4VillainAssignments,
+  revealRound4Villains,
+  uploadRound4VillainPortrait,
+} from '../services/round4VillainAssignmentService';
 import { activateDoomDecree } from '../services/round5Service';
 import {
   autoFinalizeExpiredRound5Runs,
@@ -1568,6 +1576,93 @@ adminRouter.post('/round4/pitches/:id/approve', async (req, res, next) => {
   }
 });
 
+// Round 4 Villain Assignment System (Team Count Detection, Portraits, Mapping & Reveal)
+adminRouter.get('/round4/villains', async (_req, res, next) => {
+  try {
+    const overview = await getRound4VillainAdminOverview();
+    res.json(overview);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round4/villains/portraits', upload.single('file'), async (req, res, next) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'FILE_REQUIRED', message: 'Portrait image file is required.' });
+    const replacePortraitId =
+      typeof req.body.replacePortraitId === 'string' && req.body.replacePortraitId.trim()
+        ? req.body.replacePortraitId.trim()
+        : undefined;
+    if (replacePortraitId && !z.string().uuid().safeParse(replacePortraitId).success) {
+      return res.status(400).json({ error: 'INVALID_PORTRAIT_ID' });
+    }
+    const out = await uploadRound4VillainPortrait({
+      fileBuffer: req.file.buffer,
+      mimeType: req.file.mimetype,
+      villainName: String(req.body.villainName ?? ''),
+      villainTitle: typeof req.body.villainTitle === 'string' ? req.body.villainTitle : '',
+      actorUserId: req.auth!.userId,
+      replacePortraitId,
+    });
+    res.status(replacePortraitId ? 200 : 201).json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.delete('/round4/villains/portraits/:portraitId', async (req, res, next) => {
+  try {
+    const idCheck = z.string().uuid().safeParse(req.params.portraitId);
+    if (!idCheck.success) return res.status(400).json({ error: 'INVALID_PORTRAIT_ID' });
+    const overview = await deleteRound4VillainPortrait(idCheck.data, req.auth!.userId);
+    res.json(overview);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const r4AssignSchema = z.object({
+  mode: z.enum(['RANDOM', 'MANUAL']).default('RANDOM'),
+  assignments: z
+    .array(z.object({ teamId: z.string().uuid(), portraitId: z.string().uuid() }))
+    .optional(),
+  allowDuplicates: z.boolean().default(false),
+  finalize: z.boolean().default(true),
+}).strict();
+
+adminRouter.post('/round4/villains/assign', validateBody(r4AssignSchema), async (req, res, next) => {
+  try {
+    const overview = await assignRound4VillainsToTeams({
+      mode: req.body.mode,
+      assignments: req.body.assignments,
+      allowDuplicates: req.body.allowDuplicates,
+      finalize: req.body.finalize,
+      actorUserId: req.auth!.userId,
+    });
+    res.json(overview);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round4/villains/reopen', async (req, res, next) => {
+  try {
+    const overview = await reopenRound4VillainAssignments(req.auth!.userId);
+    res.json(overview);
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/round4/villains/reveal', async (req, res, next) => {
+  try {
+    const overview = await revealRound4Villains(req.auth!.userId);
+    res.json(overview);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // 9. Round 5 CMS & Doom Decrees
 adminRouter.get('/round5/cms', async (_req, res, next) => {
   try {
@@ -1658,8 +1753,6 @@ const r5PolicySchema = z.object({
   durationSeconds: z.number().int().min(30).max(7200).optional(),
   freeAttemptsBeforeCooldown: z.number().int().min(0).max(10).optional(),
   escalationCooldownsSeconds: z.array(z.number().int().min(1).max(300)).min(1).max(5).optional(),
-  bypassAttemptThreshold: z.number().int().min(1).max(25).optional(),
-  bypassTimeThresholdSeconds: z.number().int().min(5).max(3600).optional(),
   checkpointLockoutsEnabled: z.boolean().optional(),
   aiTutorEnabled: z.boolean().optional(),
 }).strict();
@@ -1674,8 +1767,6 @@ adminRouter.patch('/round5/overhaul/policy', validateBody(r5PolicySchema), async
     if (req.body.durationSeconds !== undefined) patchCfg.duration_seconds = req.body.durationSeconds;
     if (req.body.freeAttemptsBeforeCooldown !== undefined) patchCfg.free_attempts_before_cooldown = req.body.freeAttemptsBeforeCooldown;
     if (req.body.escalationCooldownsSeconds !== undefined) patchCfg.escalation_cooldowns_seconds = req.body.escalationCooldownsSeconds;
-    if (req.body.bypassAttemptThreshold !== undefined) patchCfg.bypass_attempt_threshold = req.body.bypassAttemptThreshold;
-    if (req.body.bypassTimeThresholdSeconds !== undefined) patchCfg.bypass_time_threshold_seconds = req.body.bypassTimeThresholdSeconds;
     if (req.body.checkpointLockoutsEnabled !== undefined) patchCfg.checkpoint_lockouts_enabled = req.body.checkpointLockoutsEnabled;
     if (req.body.aiTutorEnabled !== undefined) patchCfg.ai_tutor_enabled = req.body.aiTutorEnabled;
 
@@ -1853,7 +1944,6 @@ adminRouter.post(
     z.object({
       multiplier: z.number().min(1).max(360),
       durationSeconds: z.number().int().min(15).max(3600).optional(),
-      bypassTimeThresholdSeconds: z.number().int().min(2).max(3600).optional(),
     }).strict()
   ),
   async (req, res, next) => {

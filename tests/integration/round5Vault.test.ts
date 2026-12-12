@@ -134,11 +134,11 @@ describe('Round 5 — The Doomsday Vault ("Protocol Eclipse") Comprehensive Inte
     expect(prodClock.body.error).toBe('TEST_MODE_DISABLED_IN_PRODUCTION');
     (env as any).NODE_ENV = origEnv;
 
-    // Activate Round 5 in accelerated test mode (60s window, 2s bypass threshold for rapid E2E test)
+    // Activate Round 5 in accelerated test mode (60s window for rapid E2E test)
     const testClock = await admin.agent
       .post('/api/v1/admin/round5/overhaul/test-clock')
       .set('X-CSRF-Token', admin.csrf)
-      .send({ multiplier: 60, durationSeconds: 180, bypassTimeThresholdSeconds: 2 });
+      .send({ multiplier: 60, durationSeconds: 180 });
     expect(testClock.status).toBe(200);
 
     const sa = await loginAs('r5_super', 'SuperR5#2026!');
@@ -219,7 +219,7 @@ describe('Round 5 — The Doomsday Vault ("Protocol Eclipse") Comprehensive Inte
     expect(o2.status).toBe(200);
   });
 
-  it('R5V-04 & R5V-05: Tests pairwise Timeline scoring, escalating throttling, 3-tier hints, AI Tutor isolation & Bypass + Fallback Decryption', async () => {
+  it('R5V-04 & R5V-05: Tests pairwise Timeline scoring, escalating throttling, 3-tier hints, AI Tutor isolation & Bypass removal', async () => {
     const sq2 = await loginAs('r5sq2', 'SquadR5#2026!');
     const sq1a = await loginAs('r5sq1a', 'SquadR5#2026!');
     const q1CoreId = questionByGateRole.get('1:CORE')!;
@@ -282,15 +282,25 @@ describe('Round 5 — The Doomsday Vault ("Protocol Eclipse") Comprehensive Inte
     expect(throttled.status).toBe(429);
     expect(throttled.body.error).toBe('COOLDOWN_ACTIVE');
 
-    // Clear cooldown on Gate 1 for Squad 2 and simulate 5 wrong attempts threshold -> Penalized Bypass unlocks Gate 2 without FRAG-01!
-    await pg.query(`UPDATE r5_team_progress SET wrong_attempts = 5, cooldown_until = NULL WHERE team_id = $1 AND gate_number = 1`, [teamIds[1]]);
-    const bypassG1 = await sq2.agent
+    // Bypass & Fallback Decryption endpoints were permanently removed (must return 404)
+    const removedBypass = await sq2.agent
       .post('/api/v1/round5/gates/1/bypass')
       .set('X-CSRF-Token', sq2.csrf)
       .send({ confirmBypass: true });
-    expect(bypassG1.status).toBe(200);
-    expect(bypassG1.body.unlockedGate).toBe(2);
-    expect(bypassG1.body.forfeitedFragment).toBe('FRAG-01');
+    expect(removedBypass.status).toBe(404);
+    const removedFallback = await sq2.agent
+      .post('/api/v1/round5/fallback/decrypt')
+      .set('X-CSRF-Token', sq2.csrf)
+      .send({ fragmentId: 'FRAG-01', deductionInput: 'CRIMSON' });
+    expect(removedFallback.status).toBe(404);
+
+    // Clear cooldown on Gate 1 for Squad 2 and solve Chapter 1..4 normally!
+    await pg.query(`UPDATE r5_team_progress SET cooldown_until = NULL WHERE team_id = $1 AND gate_number = 1`, [teamIds[1]]);
+    const g1Sq2 = await sq2.agent.post('/api/v1/round5/gates/1/submit').set('X-CSRF-Token', sq2.csrf).send({
+      questionId: q1CoreId, answer: 'CRIMSON',
+    });
+    expect(g1Sq2.status).toBe(200);
+    expect(g1Sq2.body.gateSolved).toBe(true);
 
     // Squad 2 solves Gates 2 (single word ORLOV unlocks hidden clue!), 3 (6-digit keypad 417925), 4 normally
     const g2Sq2 = await sq2.agent.post('/api/v1/round5/gates/2/submit').set('X-CSRF-Token', sq2.csrf).send({
@@ -312,19 +322,6 @@ describe('Round 5 — The Doomsday Vault ("Protocol Eclipse") Comprehensive Inte
     await sq2.agent.post('/api/v1/round5/gates/4/submit').set('X-CSRF-Token', sq2.csrf).send({
       questionId: questionByGateRole.get('4:CORE')!, answer: ['EVT-5A', 'EVT-5B', 'EVT-5C', 'EVT-5D', 'EVT-5E', 'EVT-5F'],
     });
-
-    // Gate 5 Vault blocks until missing FRAG-01 is reconstructed on Fallback Decryption Terminal!
-    const blockedVault = await sq2.agent.post('/api/v1/round5/gates/5/submit').set('X-CSRF-Token', sq2.csrf).send({
-      questionId: questionByGateRole.get('5:CORE')!, answer: 'char_orlov',
-    });
-    expect(blockedVault.status).toBe(409);
-    expect(blockedVault.body.error).toBe('FALLBACK_DECRYPTION_REQUIRED');
-
-    const fbOk = await sq2.agent.post('/api/v1/round5/fallback/decrypt').set('X-CSRF-Token', sq2.csrf).send({
-      fragmentId: 'FRAG-01', deductionInput: 'CRIMSON',
-    });
-    expect(fbOk.status).toBe(200);
-    expect(fbOk.body.ok).toBe(true);
   });
 
   it('R5V-06: Runs Full 5-Chapter Breach (Stage 1 Reveal), Judge Console + Capped Bonus, T=0 Partial Auto-Closure, Global Stage 2 Recap & Spoiler-Free /display', async () => {

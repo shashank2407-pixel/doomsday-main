@@ -203,7 +203,7 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
       overhaul
         ? `SELECT gate_number, status, unlocked_at, solved_at, wrong_attempts, cooldown_until,
                   solved_question_ids_json, collected_clues_json, unlocked_hints_json,
-                  bypass_used, best_partial_score, core_attempts, state_version
+                  best_partial_score, core_attempts, state_version
              FROM r5_team_progress WHERE team_id = $1 ORDER BY gate_number ASC`
         : `SELECT gate_number, status, unlocked_at, solved_at, wrong_attempts, cooldown_until,
                   solved_question_ids_json, collected_clues_json
@@ -284,7 +284,7 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
   let overhaulData: Record<string, unknown> = {};
   if (overhaul) {
     const unlockedNums = Array.from(unlockedGates);
-    const [evRes, draftRes, tutorRes, bibleRes] = await Promise.all([
+    const [evRes, draftRes, tutorRes, bibleRes, evStateRes] = await Promise.all([
       unlockedNums.length > 0
         ? pool.query(
             `SELECT evidence_id, chapter_number, title, category, is_primary_clue, authenticity_status,
@@ -308,6 +308,7 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
         `SELECT title, opening_briefing, stage1_ending_reveal, stage2_postgame_recap_json, characters_json
            FROM r5_narrative_versions ORDER BY version_number DESC LIMIT 1`
       ),
+      pool.query(`SELECT projector_payload_json FROM event_state WHERE id = 1`),
     ]);
 
     const bible = bibleRes.rows[0];
@@ -315,28 +316,7 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
     const vaultCompleted = tactical?.final_closure_status === 'VAULT_COMPLETED' || g5Solved;
     const recapReleased = Boolean(roundCfg.post_game_recap_released) && ['SUBMISSION_CLOSED', 'FINALIZED'].includes(roundMeta.status);
 
-    const bypassAttemptThreshold = Number(roundCfg.bypass_attempt_threshold ?? 5);
-    const clockScale = Number(roundCfg.test_clock_multiplier ?? 1) > 1 ? Number(roundCfg.test_clock_multiplier) : 1;
-    const bypassTimeThresholdSec = Math.max(5, Math.floor(Number(roundCfg.bypass_time_threshold_seconds ?? 480) / clockScale));
-    const bypassEligibility: Record<number, { eligible: boolean; attempts: number; attemptThreshold: number; elapsedSec: number; timeThresholdSec: number }> = {};
-    for (const p of progressRes.rows) {
-      if (p.gate_number >= 1 && p.gate_number <= 4 && p.status === 'UNLOCKED') {
-        const elapsedSec = p.unlocked_at ? Math.max(0, Math.floor((Date.now() - new Date(p.unlocked_at).getTime()) / 1000)) : 0;
-        const attempts = Number(p.wrong_attempts ?? 0);
-        bypassEligibility[p.gate_number] = {
-          eligible: attempts >= bypassAttemptThreshold || elapsedSec >= bypassTimeThresholdSec,
-          attempts,
-          attemptThreshold: bypassAttemptThreshold,
-          elapsedSec,
-          timeThresholdSec: bypassTimeThresholdSec,
-        };
-      }
-    }
-
-    const bypassedGates = progressRes.rows.filter((p) => p.bypass_used && p.gate_number >= 1 && p.gate_number <= 4).map((p) => `FRAG-0${p.gate_number}`);
     const collectedFragments: string[] = Array.isArray(tactical?.collected_fragments_json) ? tactical.collected_fragments_json : [];
-    const fallbackDecrypted: string[] = Array.isArray(tactical?.fallback_decrypted_json) ? tactical.fallback_decrypted_json : [];
-    const pendingFallbackFragments = bypassedGates.filter((fid) => !collectedFragments.includes(fid) && !fallbackDecrypted.includes(fid));
 
     overhaulData = {
       storyTitle: bible?.title ?? 'Protocol Eclipse',
@@ -351,11 +331,9 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
       progressiveHints,
       drafts: Object.fromEntries(draftRes.rows.map((d) => [d.draft_key, { payload: d.payload_json, version: Number(d.version), updatedAt: d.updated_at }])),
       collectedFragments,
-      fallbackDecrypted,
-      pendingFallbackFragments,
-      bypassEligibility,
       closureStatus: tactical?.final_closure_status ?? 'ACTIVE',
       finalSubmittedAt: tactical?.final_submitted_at ?? null,
+      imposterReveal: vaultCompleted ? evStateRes.rows[0]?.projector_payload_json?.r5ImposterReveal ?? null : null,
       stage1EndingReveal: vaultCompleted ? bible?.stage1_ending_reveal ?? null : null,
       stage2PostGameRecap: recapReleased ? bible?.stage2_postgame_recap_json ?? null : null,
       recapReleased,
@@ -771,21 +749,6 @@ export async function evaluateRound5Submission(params: {
       };
     }
 
-    // Check Gate 5 Fallback Decryption requirement before breaching Final Vault cleanly
-    if (overhaul && params.gateNumber === 5 && questionRole === 'CORE') {
-      const allProg = (await client.query(`SELECT gate_number, bypass_used FROM r5_team_progress WHERE team_id = $1`, [params.teamId])).rows;
-      const bypassedFrags = allProg.filter((p) => p.bypass_used && p.gate_number >= 1 && p.gate_number <= 4).map((p) => `FRAG-0${p.gate_number}`);
-      const collectedFrags: string[] = Array.isArray(tacRow.collected_fragments_json) ? tacRow.collected_fragments_json : [];
-      const fallbackDone: string[] = Array.isArray(tacRow.fallback_decrypted_json) ? tacRow.fallback_decrypted_json : [];
-      const missingFrags = bypassedFrags.filter((fid) => !collectedFrags.includes(fid) && !fallbackDone.includes(fid));
-      if (missingFrags.length > 0) {
-        throw Object.assign(
-          new Error(`Fallback Decryption required for bypassed fragments (${missingFrags.join(', ')}) before stabilizing Vault B.`),
-          { statusCode: 409, code: 'FALLBACK_DECRYPTION_REQUIRED', details: { missingFragments: missingFrags } }
-        );
-      }
-    }
-
     // Correct Answer! Separate OPTIONAL bonus discovery from CORE completion progression.
     const allGateQRes = await client.query(
       overhaul
@@ -960,15 +923,54 @@ export async function evaluateRound5Submission(params: {
       );
     }
 
-    // Atomic Gate 5 Champion Check
+    // Atomic Gate 5 Champion & Final Imposter Reveal Check
     let isChampion = false;
-    if (params.gateNumber === 5) {
-      const stateLock = await client.query(`SELECT global_status FROM event_state WHERE id = 1 FOR UPDATE`);
+    let imposterReveal: Record<string, any> | null = null;
+    if (params.gateNumber === 5 && questionRole === 'CORE') {
+      const stateLock = await client.query(`SELECT global_status, projector_payload_json FROM event_state WHERE id = 1 FOR UPDATE`);
       if (stateLock.rows[0].global_status !== 'COMPLETED') {
         isChampion = true;
+        const champTeamRow = (await client.query(`SELECT team_code, team_name FROM teams WHERE id = $1`, [params.teamId])).rows[0];
+        const bibleRes = overhaul
+          ? await client.query(`SELECT characters_json, stage1_ending_reveal FROM r5_narrative_versions ORDER BY version_number DESC LIMIT 1`)
+          : { rows: [] as any[] };
+        const bibleRow = bibleRes.rows[0];
+        const rawAnswerVal = Array.isArray(question.correct_answer_json)
+          ? String(question.correct_answer_json[0] ?? '')
+          : String(question.correct_answer_json ?? '');
+        const matchedChar = Array.isArray(bibleRow?.characters_json)
+          ? bibleRow.characters_json.find(
+              (c: any) =>
+                String(c?.id ?? '').toLowerCase() === rawAnswerVal.toLowerCase() ||
+                String(c?.name ?? '').toLowerCase() === rawAnswerVal.toLowerCase()
+            )
+          : null;
+        const imposterName = String(matchedChar?.name ?? (rawAnswerVal || 'The Vault Mastermind'));
+        const unlockedAtMs = Date.now();
+        imposterReveal = {
+          revealId: crypto.randomUUID(),
+          unlockedAtMs,
+          championTeamCode: champTeamRow?.team_code ?? 'CHAMPION',
+          championTeamName: champTeamRow?.team_name ?? 'Vault Survivor',
+          imposterId: matchedChar?.id ?? rawAnswerVal,
+          imposterName,
+          revealHeadline: 'VAULT B MASTERMIND UNMASKED',
+          revealSummary: String(
+            bibleRow?.stage1_ending_reveal ??
+              `${imposterName} has been conclusively identified as the Vault B sabotage mastermind.`
+          ),
+        };
+
         await client.query(`UPDATE teams SET status = 'CHAMPION', updated_at = NOW() WHERE id = $1`, [params.teamId]);
         await client.query(
-          `UPDATE event_state SET global_status = 'COMPLETED', projector_scene = 'CHAMPION_REVEAL', version = version + 1, updated_at = NOW() WHERE id = 1`
+          `UPDATE event_state
+              SET global_status = 'COMPLETED',
+                  projector_scene = 'CHAMPION_REVEAL',
+                  projector_payload_json = COALESCE(projector_payload_json, '{}'::jsonb) || jsonb_build_object('r5ImposterReveal', $1::jsonb),
+                  version = version + 1,
+                  updated_at = NOW()
+            WHERE id = 1`,
+          [JSON.stringify(imposterReveal)]
         );
         await client.query(`UPDATE rounds SET status = 'FINALIZED', results_published = TRUE, updated_at = NOW() WHERE id = 5`);
         await writeAuditLog({
@@ -977,7 +979,10 @@ export async function evaluateRound5Submission(params: {
           actionType: 'DOOMSDAY_VAULT_CHAMPION_CROWNED',
           targetEntity: 'TEAM',
           targetId: params.teamId,
+          details: { imposterName, revealId: imposterReveal.revealId },
         }, client);
+      } else {
+        imposterReveal = stateLock.rows[0]?.projector_payload_json?.r5ImposterReveal ?? null;
       }
     }
 
@@ -986,6 +991,7 @@ export async function evaluateRound5Submission(params: {
       gateSolved: true,
       lockedOutTeams,
       isChampion,
+      imposterReveal,
       clues,
       gambitPenaltyPts: 0,
       eclipseBonusPts,

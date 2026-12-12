@@ -8,6 +8,9 @@ export const Round4VillainForge: React.FC<{ isMultiverse: boolean }> = ({ isMult
   const [pitches, setPitches] = useState<any[]>([]);
   const [tiers, setTiers] = useState<any[]>([]);
   const [myVotes, setMyVotes] = useState<Record<string, string>>({});
+  const [villainAssignmentsRevealed, setVillainAssignmentsRevealed] = useState(false);
+  const [myAssignedVillain, setMyAssignedVillain] = useState<any | null>(null);
+  const [assignedVillains, setAssignedVillains] = useState<any[]>([]);
   const [problemTitle, setProblemTitle] = useState('');
   const [problemDescription, setProblemDescription] = useState('');
   const [submittingPitch, setSubmittingPitch] = useState(false);
@@ -17,10 +20,20 @@ export const Round4VillainForge: React.FC<{ isMultiverse: boolean }> = ({ isMult
 
   const loadArena = useCallback(async () => {
     try {
-      const data = await apiRequest<{ pitches: any[]; tiers: any[]; myVotes?: Record<string, string> }>('/round4/arena');
+      const data = await apiRequest<{
+        pitches: any[];
+        tiers: any[];
+        myVotes?: Record<string, string>;
+        villainAssignmentsRevealed?: boolean;
+        myAssignedVillain?: any | null;
+        assignedVillains?: any[];
+      }>('/round4/arena');
       setPitches(data.pitches);
       setTiers(data.tiers);
       if (data.myVotes) setMyVotes(data.myVotes);
+      setVillainAssignmentsRevealed(Boolean(data.villainAssignmentsRevealed));
+      setMyAssignedVillain(data.myAssignedVillain ?? null);
+      setAssignedVillains(data.assignedVillains ?? []);
     } catch {
       // ignore initial wait
     }
@@ -75,6 +88,56 @@ export const Round4VillainForge: React.FC<{ isMultiverse: boolean }> = ({ isMult
 
   return (
     <div className="space-y-6">
+      {villainAssignmentsRevealed && myAssignedVillain && (
+        <div className="command-surface relative overflow-hidden rounded-2xl border-2 border-avengergold bg-[#0B1020] p-6 shadow-[0_0_40px_rgba(255,194,26,0.22)]">
+          <div className="flex flex-wrap items-center gap-6">
+            <img
+              src={`/api/v1/media/private/${myAssignedVillain.portraitAssetId}`}
+              alt={myAssignedVillain.villainName}
+              className="h-32 w-32 rounded-2xl border-2 border-latveria object-cover bg-black shadow-[0_0_25px_rgba(39,224,138,0.25)] shrink-0"
+            />
+            <div className="space-y-1.5 min-w-0 flex-1">
+              <p className="font-mono text-xs font-bold uppercase tracking-[0.25em] text-avengergold">
+                DOOMSDAY OFFICIAL VILLAIN ASSIGNMENT • {myAssignedVillain.teamCode}
+              </p>
+              <h2 className="font-display text-3xl sm:text-4xl font-extrabold uppercase tracking-wide text-latveria">
+                {myAssignedVillain.villainName}
+              </h2>
+              {myAssignedVillain.villainTitle && (
+                <p className="font-mono text-sm font-bold text-slate-200">{myAssignedVillain.villainTitle}</p>
+              )}
+              <p className="text-xs text-slate-300">
+                Your squad has been officially bound to <strong className="text-white">{myAssignedVillain.villainName}</strong> inside Operation Doomsday.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {villainAssignmentsRevealed && !myAssignedVillain && assignedVillains.length > 0 && (
+        <div className="command-surface rounded-2xl border border-latveria/55 p-5 space-y-3">
+          <p className="font-mono text-xs font-bold uppercase tracking-[0.22em] text-latveria">
+            ASSIGNED VILLAIN ROSTER REVEAL ({assignedVillains.length} SQUADS)
+          </p>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {assignedVillains.map((v) => (
+              <div key={v.teamId} className="command-inset rounded-xl border border-slateborder p-3 flex items-center gap-3">
+                <img
+                  src={`/api/v1/media/private/${v.portraitAssetId}`}
+                  alt={v.villainName}
+                  className="h-14 w-14 rounded-lg border border-latveria/60 object-cover bg-black shrink-0"
+                />
+                <div className="min-w-0">
+                  <p className="font-mono text-[11px] font-bold text-avengergold truncate">{v.teamCode}</p>
+                  <p className="font-display text-sm font-extrabold uppercase text-white truncate">{v.villainName}</p>
+                  {v.villainTitle && <p className="text-[11px] text-slate-300 truncate">{v.villainTitle}</p>}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {!isMultiverse && (
         <div className="command-surface relative overflow-hidden rounded-2xl border border-latveria/50 p-6">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slateborder pb-3">

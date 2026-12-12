@@ -224,12 +224,12 @@ function buildRoundSpecs(rounds: EventSnapshot['rounds']): Record<number, RoundS
         {
           title: 'Collect Fragments & Optional Clues',
           action: 'Earn FRAG-01..04 + Non-Blocking Bonuses',
-          detail: 'Optional discoveries yield +5 bonus pts; 3-tier CMS hints and Bypass recovery ensure no squad ever deadlocks.',
+          detail: 'Optional discoveries yield +5 bonus pts; 3-tier CMS hints assist squads stuck inside a chapter.',
         },
         {
-          title: 'Fallback Decryption & AI Tutor',
-          action: 'Zero deadlocks + Gemini Reasoning Aid',
-          detail: 'Any bypassed chapter can still be reconstructed via Ch.5 Fallback Decryption; personal Gemini Tutor assists using unlocked locker clues.',
+          title: 'Socratic AI Vault Tutor',
+          action: 'Gemini Reasoning Aid + Evidence Locker',
+          detail: 'Personal Gemini Tutor assists using your squad’s unlocked Evidence Locker clues without leaking spoilers.',
         },
         {
           title: 'Stabilize Vault & Unlock Debrief',

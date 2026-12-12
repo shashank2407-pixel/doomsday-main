@@ -11,9 +11,7 @@ import {
 } from '../services/round5Service';
 import {
   awardRound5JudgeBonus,
-  bypassRound5Chapter,
   getRound5JudgeConsoleData,
-  resolveFallbackFragment,
   saveRound5SquadDraft,
   unlockRound5ProgressiveHint,
 } from '../services/round5OverhaulService';
@@ -150,48 +148,6 @@ round5Router.post('/hints/:questionId', authMiddleware, requireActiveTeam({ fina
       userId: req.auth!.userId,
       questionId: idCheck.data,
       idempotencyKey: req.header('Idempotency-Key') ?? undefined,
-    });
-    res.json(out);
-  } catch (err) {
-    next(err);
-  }
-});
-
-const bypassSchema = z.object({
-  confirmBypass: z.boolean(),
-}).strict();
-
-round5Router.post('/gates/:gateNumber/bypass', authMiddleware, requireActiveTeam({ finalistsOnly: true }), validateBody(bypassSchema), async (req, res, next) => {
-  try {
-    const gateNumber = Number(req.params.gateNumber);
-    if (!Number.isInteger(gateNumber) || gateNumber < 1 || gateNumber > 4) {
-      return res.status(400).json({ error: 'INVALID_GATE_NUMBER' });
-    }
-    const out = await bypassRound5Chapter({
-      teamId: req.auth!.teamId!,
-      userId: req.auth!.userId,
-      gateNumber,
-      confirmBypass: req.body.confirmBypass,
-      idempotencyKey: req.header('Idempotency-Key') ?? undefined,
-    });
-    res.json(out);
-  } catch (err) {
-    next(err);
-  }
-});
-
-const fallbackSchema = z.object({
-  fragmentId: z.enum(['FRAG-01', 'FRAG-02', 'FRAG-03', 'FRAG-04']),
-  deductionInput: z.string().min(1).max(120),
-}).strict();
-
-round5Router.post('/fallback/decrypt', authMiddleware, requireActiveTeam({ finalistsOnly: true }), validateBody(fallbackSchema), async (req, res, next) => {
-  try {
-    const out = await resolveFallbackFragment({
-      teamId: req.auth!.teamId!,
-      userId: req.auth!.userId,
-      fragmentId: req.body.fragmentId,
-      deductionInput: req.body.deductionInput,
     });
     res.json(out);
   } catch (err) {

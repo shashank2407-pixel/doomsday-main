@@ -6,6 +6,7 @@ import { apiRequest, ApiError } from '../../api/httpClient';
 import { useAuth } from '../../hooks/useAuth';
 import { EventSnapshot } from '../../hooks/useEventStream';
 import { ConfirmModal } from '../../components/ConfirmModal';
+import { Round4VillainAssignmentPanel } from '../../components/Round4VillainAssignmentPanel';
 import { CmsManager } from './CmsManager';
 
 export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshSnapshot?: () => void }> = ({ snapshot, refreshSnapshot }) => {
@@ -706,6 +707,18 @@ export const AdminDashboard: React.FC<{ snapshot: EventSnapshot | null; refreshS
               onNotice={(text) => {
                 setError('');
                 setMsg(text);
+              }}
+            />
+
+            <Round4VillainAssignmentPanel
+              onNotice={(text) => {
+                setError('');
+                setMsg(text);
+                refreshSnapshot?.();
+              }}
+              onError={(errText) => {
+                setMsg('');
+                setError(errText);
               }}
             />
 

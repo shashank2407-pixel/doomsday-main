@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { DbQueryable, pool, withTransaction } from '../db/pool';
 import { writeAuditLog } from './shared/auditService';
-import { appendScoreEntry } from './shared/scoringService';
+import { appendScoreEntry, notifyLeaderboardUpdate } from './shared/scoringService';
 import { sseHub } from './shared/sseHubService';
 import { getPublicEventSnapshot, invalidateSnapshotCache, onSnapshotInvalidate } from './shared/stateMachineService';
 import {
@@ -1043,25 +1043,35 @@ export async function getRound3BureauJudgeSubmissions() {
   );
 
   return {
-    submissions: rows.map((r) => ({
-      submissionId: r.id,
-      teamId: r.team_id,
-      teamCode: r.team_code,
-      teamName: r.team_name,
-      submissionType: r.submission_type,
-      receiptCode: r.receipt_code,
-      submitterName: r.submitter_name || 'Auto-Deadline Lock',
-      serverReceivedAt: r.server_received_at,
-      isTestRecord: Boolean(r.is_test_record),
-      incompleteFieldsCount: Array.isArray(r.snapshot_json?.incompleteFields) ? r.snapshot_json.incompleteFields.length : 0,
-      deterministicScore: Number(r.deterministic_score),
-      aiGradingStatus: r.ai_grading_status,
-      aiSuggestedTotal: r.ai_suggested_total !== null && r.ai_suggested_total !== undefined ? Number(r.ai_suggested_total) : null,
-      judgeVersion: Number(r.judge_version),
-      finalTotalScore: r.final_total_score !== null && r.final_total_score !== undefined ? Number(r.final_total_score) : null,
-      judgeName: r.judge_name ?? null,
-      finalizedAt: r.finalized_at ?? null,
-    })),
+    submissions: rows.map((r) => {
+      const c1Tech = String(
+        r.snapshot_json?.case1?.technicalExplanation || r.snapshot_json?.case1?.explanation || ''
+      ).trim();
+      const c1JudgeVal = r.judge_scores_json?.c1_explanation;
+      return {
+        submissionId: r.id,
+        teamId: r.team_id,
+        teamCode: r.team_code,
+        teamName: r.team_name,
+        submissionType: r.submission_type,
+        receiptCode: r.receipt_code,
+        submitterName: r.submitter_name || 'Auto-Deadline Lock',
+        serverReceivedAt: r.server_received_at,
+        isTestRecord: Boolean(r.is_test_record),
+        incompleteFieldsCount: Array.isArray(r.snapshot_json?.incompleteFields) ? r.snapshot_json.incompleteFields.length : 0,
+        hasTechnicalExplanation: c1Tech.length > 0,
+        explanationPreview: c1Tech.slice(0, 140),
+        deterministicScore: Number(r.deterministic_score),
+        aiGradingStatus: r.ai_grading_status,
+        aiSuggestedTotal: r.ai_suggested_total !== null && r.ai_suggested_total !== undefined ? Number(r.ai_suggested_total) : null,
+        judgeVersion: Number(r.judge_version),
+        case1JudgeScore: c1JudgeVal !== undefined && c1JudgeVal !== null ? Number(c1JudgeVal) : null,
+        evaluationStatus: r.finalized_at ? 'EVALUATED' : 'NOT_EVALUATED',
+        finalTotalScore: r.final_total_score !== null && r.final_total_score !== undefined ? Number(r.final_total_score) : null,
+        judgeName: r.judge_name ?? null,
+        finalizedAt: r.finalized_at ?? null,
+      };
+    }),
   };
 }
 
@@ -1092,17 +1102,29 @@ export async function getRound3BureauJudgeDetail(submissionId: string) {
     ),
   ]);
 
+  const c1Case = casesRes.rows.find((c: any) => Number(c.case_number) === 1);
+  const c1TechText = String(
+    row.snapshot_json?.case1?.technicalExplanation || row.snapshot_json?.case1?.explanation || ''
+  ).trim();
+
   return {
     submission: {
       submissionId: row.id,
       teamId: row.team_id,
       teamCode: row.team_code,
       teamName: row.team_name,
+      submitterName: row.submitter_name || 'Auto-Deadline Lock',
       submissionType: row.submission_type,
       receiptCode: row.receipt_code,
       serverReceivedAt: row.server_received_at,
       payloadSha256: row.payload_sha256,
       snapshot: row.snapshot_json,
+      case1TechnicalExplanation: c1TechText,
+      case1IdealExplanation: String(
+        c1Case?.answer_key_json?.idealExplanation ||
+          'Identify chest emblem & crate seal alterations between EV-1A and EV-1B using Overlay/Pixel Diff and explain why image geometry rules out accidental crop, scale, or compression.'
+      ),
+      case1EvidenceAssets: ['EV-1A', 'EV-1B', 'EV-1DIFF'],
       deterministicBreakdown: row.deterministic_breakdown_json,
       deterministicScore: Number(row.deterministic_score),
       aiGradingStatus: row.ai_grading_status,
@@ -1227,6 +1249,7 @@ export async function saveRound3BureauJudgeScore(params: {
   });
 
   invalidateSnapshotCache();
+  await notifyLeaderboardUpdate(3).catch(() => {});
   return saved;
 }
 

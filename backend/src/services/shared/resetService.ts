@@ -87,6 +87,7 @@ export async function deleteTeamAccount(teamId: string, actorUserId: string, act
     if (teamUserIds.length > 0) {
       await client.query(`DELETE FROM r4_votes WHERE voter_user_id = ANY($1::uuid[])`, [teamUserIds]);
     }
+    await execIfTable(client, 'r4_team_villain_assignments', `DELETE FROM r4_team_villain_assignments WHERE team_id = $1`, [teamId]);
     await client.query(`DELETE FROM r4_votes WHERE pitch_id IN (SELECT id FROM r4_pitches WHERE team_id = $1)`, [teamId]);
     await client.query(`DELETE FROM r4_pitches WHERE team_id = $1`, [teamId]);
     await client.query(`DELETE FROM r5_team_progress WHERE team_id = $1`, [teamId]);
@@ -253,6 +254,13 @@ export async function resetEventData(input: ResetEventInput) {
     await client.query(`DELETE FROM r3_images`);
     await client.query(`DELETE FROM r3_dossiers`);
 
+    await execIfTable(client, 'r4_team_villain_assignments', `DELETE FROM r4_team_villain_assignments`);
+    await execIfTable(client, 'r4_villain_portraits', `DELETE FROM r4_villain_portraits`);
+    await execIfTable(
+      client,
+      'r4_assignment_state',
+      `UPDATE r4_assignment_state SET assignments_finalized = FALSE, assignments_revealed = FALSE, allow_duplicates = FALSE, expected_team_count = NULL, finalized_by = NULL, finalized_at = NULL, revealed_at = NULL, updated_at = NOW()`
+    );
     await client.query(`DELETE FROM r4_votes`);
     await client.query(`DELETE FROM r4_pitches`);
     await client.query(`UPDATE r4_villain_tiers SET default_portrait_id = NULL`);

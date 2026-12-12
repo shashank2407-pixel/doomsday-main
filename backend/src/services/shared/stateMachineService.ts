@@ -79,6 +79,9 @@ export interface Round1ScheduleState {
   slotCount: number;
   slotDurationSeconds: number;
   totalDurationSeconds: number;
+  observationSeconds: number;
+  referenceRemainingSeconds: number;
+  isReferenceVisibleNow: boolean;
   roundStatus: string;
   activeSlotNumber: number;
   slotElapsedSeconds: number;
@@ -93,7 +96,8 @@ export interface Round1ScheduleState {
 export function computeRound1Schedule(
   roundRow: any | undefined,
   slotRows: Round1SlotRow[],
-  referenceNowMs = Date.now()
+  referenceNowMs = Date.now(),
+  eventRow?: { projector_scene?: string | null; projector_payload_json?: any } | null
 ): Round1ScheduleState {
   const cfg = roundRow?.config_json && typeof roundRow.config_json === 'object' ? roundRow.config_json : {};
   const slotCount = Math.min(6, Math.max(1, Number(cfg.slot_count ?? 6) || 6));
@@ -150,6 +154,42 @@ export function computeRound1Schedule(
   }
 
   const activeSlotObj = normalizedSlots.find((s) => s.slot_number === activeSlotNumber);
+  const configuredObsSec = Math.max(5, Number(activeSlotObj?.observation_seconds ?? cfg.observation_seconds ?? 15) || 15);
+  const observationSeconds = Math.min(slotDurationSeconds, configuredObsSec);
+  const rawRevealStartMs = Number(eventRow?.projector_payload_json?.r1RevealStartedAtMs ?? 0);
+  const manualRevealActive =
+    Number.isFinite(rawRevealStartMs) &&
+    rawRevealStartMs > 0 &&
+    eventRow?.projector_scene === 'R1_REFERENCE_15S' &&
+    referenceNowMs - rawRevealStartMs >= 0 &&
+    referenceNowMs - rawRevealStartMs < observationSeconds * 1000;
+  const manualRefRem = manualRevealActive
+    ? Math.max(0, Math.ceil((observationSeconds * 1000 - (referenceNowMs - rawRevealStartMs)) / 1000))
+    : 0;
+
+  let referenceRemainingSeconds = 0;
+  let isReferenceVisibleNow = false;
+  if (['REVEAL', 'FINALIZED'].includes(roundStatus)) {
+    isReferenceVisibleNow = true;
+    referenceRemainingSeconds = 0;
+  } else if (roundStatus === 'ACTIVE' && !allSlotsExpired) {
+    if (slotElapsedSeconds < observationSeconds) {
+      isReferenceVisibleNow = true;
+      referenceRemainingSeconds = Math.max(0, observationSeconds - slotElapsedSeconds);
+    } else if (manualRevealActive) {
+      // Allow deliberate Admin "Flash 15s Reference Now" override if triggered after slot reveal ended
+      const closesAtMs = roundRow?.closes_at ? new Date(roundRow.closes_at).getTime() : 0;
+      const slotStartMs = closesAtMs - (slotCount - activeSlotNumber + 1) * slotDurationSeconds * 1000;
+      if (rawRevealStartMs >= slotStartMs) {
+        isReferenceVisibleNow = true;
+        referenceRemainingSeconds = manualRefRem;
+      }
+    }
+  } else if (roundStatus === 'OBSERVATION' || manualRevealActive) {
+    isReferenceVisibleNow = manualRevealActive || roundStatus === 'OBSERVATION';
+    referenceRemainingSeconds = manualRevealActive ? manualRefRem : observationSeconds;
+  }
+
   const annotatedSlots = normalizedSlots.map((s) => {
     let status: 'UPCOMING' | 'ACTIVE' | 'EXPIRED' = 'UPCOMING';
     if (allSlotsExpired) status = 'EXPIRED';
@@ -163,6 +203,9 @@ export function computeRound1Schedule(
     slotCount,
     slotDurationSeconds,
     totalDurationSeconds,
+    observationSeconds,
+    referenceRemainingSeconds,
+    isReferenceVisibleNow,
     roundStatus,
     activeSlotNumber,
     slotElapsedSeconds,
@@ -180,14 +223,14 @@ export async function getPublicEventSnapshot() {
   const now = Date.now();
   if (cachedSnapshot && now < cachedSnapshot.expiresAtMs) {
     const r1 = cachedSnapshot.data.rounds?.find((r: any) => Number(r.id) === 1);
-    const round1Schedule = computeRound1Schedule(r1, cachedSnapshot.data.round1Slots ?? [], now);
+    const round1Schedule = computeRound1Schedule(r1, cachedSnapshot.data.round1Slots ?? [], now, cachedSnapshot.data.event);
     return { ...cachedSnapshot.data, round1Schedule, serverNowMs: now };
   }
   if (inFlightSnapshot) {
     const data = await inFlightSnapshot;
     const nowInFlight = Date.now();
     const r1 = data.rounds?.find((r: any) => Number(r.id) === 1);
-    const round1Schedule = computeRound1Schedule(r1, data.round1Slots ?? [], nowInFlight);
+    const round1Schedule = computeRound1Schedule(r1, data.round1Slots ?? [], nowInFlight, data.event);
     return { ...data, round1Schedule, serverNowMs: nowInFlight };
   }
 
@@ -231,7 +274,7 @@ export async function getPublicEventSnapshot() {
       teamCounts: countsRes.rows,
       activeDoomDecree: activeDecreeRes.rows[0] ?? null,
       round1Slots,
-      round1Schedule: computeRound1Schedule(r1Row, round1Slots, nowSnap),
+      round1Schedule: computeRound1Schedule(r1Row, round1Slots, nowSnap, stateRes.rows[0]),
     };
     if (snapshotGeneration === gen) {
       cachedSnapshot = { data: payload, expiresAtMs: Date.now() + 1000 };

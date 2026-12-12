@@ -9,6 +9,7 @@ import { getPublicEventSnapshot, onSnapshotInvalidate } from '../services/shared
 import { getRoundLeaderboard } from '../services/shared/scoringService';
 import { getRound3CinematicRevealPackage } from '../services/round3Service';
 import { ensureRound5TacticalSchema } from '../services/round5Service';
+import { getRound4RevealedAssignmentsForConsumer } from '../services/round4VillainAssignmentService';
 
 export const eventRouter = Router();
 
@@ -267,6 +268,10 @@ eventRouter.get('/event/display-pulse', natSafeReadLimiter, async (_req, res, ne
       ),
       pool.query(`SELECT id, team_code, team_name FROM teams WHERE status = 'CHAMPION' LIMIT 1`),
       ]);
+      const r4Assignments = await getRound4RevealedAssignmentsForConsumer(null).catch(() => ({
+        villainAssignmentsRevealed: false,
+        assignedVillains: [],
+      }));
       return {
         teams: teamsRes.rows,
         round1: { teamStatuses: r1Res.rows },
@@ -276,7 +281,11 @@ eventRouter.get('/event/display-pulse', natSafeReadLimiter, async (_req, res, ne
           recordCount: r3MetaRes.rows[0]?.record_count ?? 0,
           teamStatuses: r3TeamsRes.rows,
         },
-        round4: { pitches: r4Res.rows },
+        round4: {
+          pitches: r4Res.rows,
+          villainAssignmentsRevealed: r4Assignments.villainAssignmentsRevealed,
+          assignedVillains: r4Assignments.assignedVillains,
+        },
         round5: { decrees: r5DecreeRes.rows },
         champion: champRes.rows[0] ?? null,
       };

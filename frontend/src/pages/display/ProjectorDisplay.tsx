@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -10,7 +10,6 @@ import {
   Radio,
   Shield,
   Skull,
-  Trophy,
   Zap,
 } from 'lucide-react';
 import { apiRequest } from '../../api/httpClient';
@@ -18,6 +17,7 @@ import { EventSnapshot } from '../../hooks/useEventStream';
 import { RoundIntroOverlay } from '../../components/RoundIntroOverlay';
 import { RoundBriefingBoard } from '../../components/RoundBriefingBoard';
 import { CountdownBadge } from '../../components/CountdownBadge';
+import { FinalImposterRevealCinematic } from '../../components/FinalImposterRevealCinematic';
 import { ROUND_THEMES } from '../../config/roundThemes';
 
 interface DisplayPulse {
@@ -44,6 +44,16 @@ interface DisplayPulse {
     teamStatuses: Array<{ team_code: string; team_name: string; r3_status: string; answered_count: number }>;
   };
   round4: {
+    villainAssignmentsRevealed?: boolean;
+    assignedVillains?: Array<{
+      teamId: string;
+      teamCode: string;
+      teamName: string;
+      villainName: string;
+      villainTitle: string;
+      portraitAssetId: string;
+      slotIndex: number;
+    }>;
     pitches: Array<{
       id: string;
       team_code: string;
@@ -102,6 +112,7 @@ export const ProjectorDisplay: React.FC<{
     progress: [],
     tactical: [],
   });
+  const snapshotReceivedAtMs = useMemo(() => Date.now(), [snapshot?.serverNowMs, snapshot?.event?.version]);
   const [featuredSession, setFeaturedSession] = useState<any>(null);
   const [r2Messages, setR2Messages] = useState<any[]>([]);
   const [buzzerBanner, setBuzzerBanner] = useState<string>('');
@@ -127,7 +138,7 @@ export const ProjectorDisplay: React.FC<{
   const r1SlotCount = r1Schedule?.slotCount ?? 6;
   const r1SlotDuration = r1Schedule?.slotDurationSeconds ?? 300;
   const r1TotalDuration = r1Schedule?.totalDurationSeconds ?? r1SlotCount * r1SlotDuration;
-  const r1ObsSeconds = Number(r1Round?.config_json?.observation_seconds ?? r1SlotDuration);
+  const r1ObsSeconds = Math.min(r1SlotDuration, Number(r1Schedule?.observationSeconds ?? r1Round?.config_json?.observation_seconds ?? 15) || 15);
   const r1RevealStartedAtMs =
     typeof snapshot?.event?.projector_payload_json?.r1RevealStartedAtMs === 'number'
       ? snapshot.event.projector_payload_json.r1RevealStartedAtMs
@@ -138,6 +149,8 @@ export const ProjectorDisplay: React.FC<{
     refAssetId: string | null;
     slotLeft: number;
     roundLeft: number;
+    refSecondsLeft: number;
+    isRefVisible: boolean;
     allExpired: boolean;
   }>({
     activeSlot: 1,
@@ -145,6 +158,8 @@ export const ProjectorDisplay: React.FC<{
     refAssetId: r1Round?.reference_asset_id ?? null,
     slotLeft: r1SlotDuration,
     roundLeft: r1TotalDuration,
+    refSecondsLeft: r1ObsSeconds,
+    isRefVisible: false,
     allExpired: false,
   });
   const r1RefAssetId = r1LiveTick.refAssetId ?? r1Schedule?.activeReferenceAssetId ?? r1Round?.reference_asset_id ?? null;
@@ -250,31 +265,66 @@ export const ProjectorDisplay: React.FC<{
     const serverOffsetMs = (snapshot?.serverNowMs ?? receiptClientMs) - receiptClientMs;
 
     const computeTick = () => {
+      const estNowMs = pausedAtMs ?? Date.now() + serverOffsetMs;
       if (r1Schedule && r1Round?.status === 'ACTIVE' && closesAtMs) {
-        const estNowMs = pausedAtMs ?? Date.now() + serverOffsetMs;
         const roundLeft = Math.max(0, Math.ceil((closesAtMs - estNowMs) / 1000));
         const elapsedTotal = Math.max(0, r1TotalDuration - roundLeft);
         const zeroIdx = Math.min(r1SlotCount - 1, Math.floor(elapsedTotal / r1SlotDuration));
         const activeSlot = zeroIdx + 1;
-        const slotLeft = roundLeft <= 0 ? 0 : Math.max(0, r1SlotDuration - (elapsedTotal - zeroIdx * r1SlotDuration));
+        const slotElapsed = Math.max(0, elapsedTotal - zeroIdx * r1SlotDuration);
+        const slotLeft = roundLeft <= 0 ? 0 : Math.max(0, r1SlotDuration - slotElapsed);
         const matchedSlot = r1Schedule.slots?.find((s) => s.slot_number === activeSlot);
+        const slotObs = Math.min(r1SlotDuration, Math.max(5, Number(matchedSlot?.observation_seconds ?? r1ObsSeconds) || 15));
+
+        const slotStartMs = closesAtMs - (r1SlotCount - activeSlot + 1) * r1SlotDuration * 1000;
+        const manualElapsedMs = r1RevealStartedAtMs !== null ? estNowMs - r1RevealStartedAtMs : Number.POSITIVE_INFINITY;
+        const manualActiveInSlot =
+          r1RevealStartedAtMs !== null &&
+          r1RevealStartedAtMs >= slotStartMs &&
+          manualElapsedMs >= 0 &&
+          manualElapsedMs < slotObs * 1000;
+
+        let refLeft = 0;
+        if (roundLeft > 0) {
+          if (slotElapsed < slotObs) {
+            refLeft = Math.max(0, slotObs - slotElapsed);
+          } else if (manualActiveInSlot) {
+            refLeft = Math.max(0, Math.ceil((slotObs * 1000 - manualElapsedMs) / 1000));
+          }
+        }
+
         setR1LiveTick({
           activeSlot,
           slotTitle: matchedSlot?.title ?? `Reference Scene ${String(activeSlot).padStart(2, '0')}`,
           refAssetId: matchedSlot?.reference_asset_id ?? r1Schedule.activeReferenceAssetId ?? r1Round?.reference_asset_id ?? null,
           slotLeft,
           roundLeft,
+          refSecondsLeft: refLeft,
+          isRefVisible: refLeft > 0,
           allExpired: roundLeft <= 0,
         });
-        setR1SecondsLeft(slotLeft);
+        setR1SecondsLeft(refLeft);
         return;
       }
 
-      // Fallback for non-ACTIVE / legacy 15s observation trigger
-      const anchorStartMs = r1RevealStartedAtMs ?? receiptClientMs;
-      const currentEstNow = r1RevealStartedAtMs ? (snapshot?.serverNowMs ?? receiptClientMs) + (Date.now() - receiptClientMs) : Date.now();
-      const elapsedSec = Math.max(0, Math.floor((currentEstNow - anchorStartMs) / 1000));
-      const left = Math.max(0, r1ObsSeconds - elapsedSec);
+      // Server-anchored fallback for OBSERVATION / manual 15s flash (never resets on refresh!)
+      if (['REVEAL', 'FINALIZED'].includes(String(r1Round?.status ?? ''))) {
+        setR1SecondsLeft(0);
+        setR1LiveTick({
+          activeSlot: r1Schedule?.activeSlotNumber ?? 1,
+          slotTitle: r1Schedule?.activeSlotTitle ?? 'Reference Scene 01',
+          refAssetId: r1Schedule?.activeReferenceAssetId ?? r1Round?.reference_asset_id ?? null,
+          slotLeft: 0,
+          roundLeft: 0,
+          refSecondsLeft: 0,
+          isRefVisible: true,
+          allExpired: true,
+        });
+        return;
+      }
+
+      const elapsedMs = r1RevealStartedAtMs !== null ? Math.max(0, estNowMs - r1RevealStartedAtMs) : r1ObsSeconds * 1000 + 1;
+      const left = r1RevealStartedAtMs !== null ? Math.max(0, Math.ceil((r1ObsSeconds * 1000 - elapsedMs) / 1000)) : 0;
       setR1SecondsLeft(left);
       setR1LiveTick({
         activeSlot: r1Schedule?.activeSlotNumber ?? 1,
@@ -282,6 +332,8 @@ export const ProjectorDisplay: React.FC<{
         refAssetId: r1Schedule?.activeReferenceAssetId ?? r1Round?.reference_asset_id ?? null,
         slotLeft: left,
         roundLeft: left,
+        refSecondsLeft: left,
+        isRefVisible: left > 0,
         allExpired: false,
       });
     };
@@ -812,15 +864,26 @@ export const ProjectorDisplay: React.FC<{
                   className={`rounded-lg border px-4 py-1.5 text-base font-bold ${
                     !r1RefAssetId
                       ? 'border-crimson/70 bg-crimson/20 text-[#FFE4E6]'
-                      : 'border-avengergold/60 bg-avengergold/20 text-[#FEF08A]'
+                      : r1LiveTick.isRefVisible && r1SecondsLeft > 0
+                      ? 'border-avengergold/70 bg-avengergold/20 text-[#FEF08A]'
+                      : !r1LiveTick.allExpired && r1LiveTick.slotLeft > 0
+                      ? 'border-latveria/60 bg-latveria/20 text-[#ECFDF5]'
+                      : 'border-slateborder bg-[#0E1428] text-slate-200'
                   }`}
                 >
                   {!r1RefAssetId
                     ? 'NO REFERENCE IMAGE LINKED'
-                    : r1SecondsLeft > 0
-                    ? `SLOT LOCKS IN ${Math.floor(r1SecondsLeft / 60)}:${String(r1SecondsLeft % 60).padStart(2, '0')}`
-                    : 'ALL SLOTS COMPLETE'}
+                    : r1LiveTick.allExpired
+                    ? 'ALL SLOTS COMPLETE'
+                    : r1LiveTick.isRefVisible && r1SecondsLeft > 0
+                    ? `REFERENCE REVEAL: ${r1SecondsLeft}s`
+                    : `PROMPT WRITING: ${Math.floor(r1LiveTick.slotLeft / 60)}:${String(r1LiveTick.slotLeft % 60).padStart(2, '0')}`}
                 </span>
+                {r1Round?.status === 'ACTIVE' && !r1LiveTick.allExpired && r1LiveTick.isRefVisible && (
+                  <span className="rounded-lg border border-latveria/45 bg-latveria/15 px-3 py-1.5 text-xs font-bold text-[#ECFDF5]">
+                    SLOT WINDOW {Math.floor(r1LiveTick.slotLeft / 60)}:{String(r1LiveTick.slotLeft % 60).padStart(2, '0')}
+                  </span>
+                )}
                 {r1Round?.status === 'ACTIVE' && (
                   <span className="rounded-lg border border-arcblue/50 bg-arcblue/15 px-3 py-1.5 text-xs font-bold text-[#E0F2FE]">
                     ROUND TOTAL {Math.floor(r1LiveTick.roundLeft / 60)}:{String(r1LiveTick.roundLeft % 60).padStart(2, '0')}
@@ -845,7 +908,7 @@ export const ProjectorDisplay: React.FC<{
                         : 'border-slateborder bg-[#0E1428] text-slate-300'
                     }`}
                   >
-                    REF 0{sNum} • {isActive ? 'LIVE NOW' : isDone ? 'LOCKED' : 'NEXT'}
+                    REF 0{sNum} • {isActive ? (r1LiveTick.isRefVisible ? `REVEAL ${r1SecondsLeft}s` : 'WRITING') : isDone ? 'LOCKED' : 'NEXT'}
                   </div>
                 );
               })}
@@ -864,12 +927,12 @@ export const ProjectorDisplay: React.FC<{
                 </div>
                 {renderRoundTelemetryCard(1)}
               </div>
-            ) : r1SecondsLeft > 0 ? (
+            ) : r1LiveTick.isRefVisible ? (
               <div className="space-y-3">
                 <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#0E1428] border border-slateborder">
                   <div
                     className="h-full bg-avengergold transition-all duration-300"
-                    style={{ width: `${Math.min(100, Math.round((r1SecondsLeft / Math.max(1, r1Round?.status === 'ACTIVE' ? r1SlotDuration : r1ObsSeconds)) * 100))}%` }}
+                    style={{ width: `${r1SecondsLeft > 0 ? Math.min(100, Math.round((r1SecondsLeft / Math.max(1, r1ObsSeconds)) * 100)) : 100}%` }}
                   />
                 </div>
                 <img
@@ -878,6 +941,22 @@ export const ProjectorDisplay: React.FC<{
                   alt={`Round 1 Reference Slot ${r1LiveTick.activeSlot}`}
                   className="mx-auto max-h-[58vh] rounded-2xl border-2 border-avengergold/70 bg-black object-contain shadow-[0_0_45px_rgba(255,194,26,0.25)]"
                 />
+              </div>
+            ) : !r1LiveTick.allExpired && r1LiveTick.slotLeft > 0 ? (
+              <div className="space-y-4 text-left">
+                <div className="command-surface rounded-2xl border border-latveria/55 p-6 text-center space-y-2.5">
+                  <Shield className="mx-auto h-10 w-10 text-latveria" />
+                  <p className="font-mono text-xs font-bold uppercase tracking-[0.22em] text-latveria">
+                    15-SECOND REFERENCE REVEAL ENDED • IMAGE HIDDEN
+                  </p>
+                  <h3 className="font-display text-3xl font-extrabold uppercase text-white">
+                    SLOT 0{r1LiveTick.activeSlot}: PROMPT WRITING IN PROGRESS ({Math.floor(r1LiveTick.slotLeft / 60)}:{String(r1LiveTick.slotLeft % 60).padStart(2, '0')})
+                  </h3>
+                  <p className="text-sm sm:text-base text-slate-200 max-w-2xl mx-auto">
+                    Reconstruct Reference Scene 0{r1LiveTick.activeSlot} from memory using your Prompt Editor before the 5-minute window locks and auto-advances.
+                  </p>
+                </div>
+                {renderRoundTelemetryCard(1)}
               </div>
             ) : (
               <div className="space-y-4 text-left">
@@ -1160,16 +1239,50 @@ export const ProjectorDisplay: React.FC<{
           const wHall = Math.round((r4Meta?.config_json?.weights?.hall ?? 0.5) * 100);
           const wHost = Math.round((r4Meta?.config_json?.weights?.host ?? 0.3) * 100);
           const wAi = Math.round((r4Meta?.config_json?.weights?.ai ?? 0.2) * 100);
+          const assignedVillains = pulse?.round4?.villainAssignmentsRevealed ? (pulse?.round4?.assignedVillains ?? []) : [];
           return (
             <div className="mx-auto max-w-7xl space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="font-display text-3xl sm:text-4xl font-extrabold uppercase tracking-wide text-latveria">
-                  {r4ApprovedPitches.length > 0 ? "ROUND 04 — DOOM'S VILLAIN GALLERY" : 'ROUND 04 — VILLAIN FORGE LIVE ARENA'}
+                  {assignedVillains.length > 0
+                    ? "ROUND 04 — OFFICIAL VILLAIN ASSIGNMENTS REVEALED"
+                    : r4ApprovedPitches.length > 0
+                    ? "ROUND 04 — DOOM'S VILLAIN GALLERY"
+                    : 'ROUND 04 — VILLAIN FORGE LIVE ARENA'}
                 </h2>
                 <span className="rounded-lg border border-latveria/50 bg-latveria/15 px-3.5 py-1.5 font-mono text-xs font-bold text-[#ECFDF5]">
-                  {wHall}% Hall Vote • {wHost}% Host Panel • {wAi}% AI Severity | Votes: {r4TotalVotes}
+                  {assignedVillains.length > 0
+                    ? `${assignedVillains.length} SQUADS BOUND TO CANONICAL VILLAINS`
+                    : `${wHall}% Hall Vote • ${wHost}% Host Panel • ${wAi}% AI Severity | Votes: ${r4TotalVotes}`}
                 </span>
               </div>
+
+              {assignedVillains.length > 0 && (
+                <div className="grid gap-5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
+                  {assignedVillains.map((v) => (
+                    <div
+                      key={v.teamId}
+                      className="command-surface rounded-2xl border-2 border-avengergold/70 bg-[#0A1124] p-4 space-y-3 shadow-[0_0_32px_rgba(39,224,138,0.16)]"
+                    >
+                      <div className="flex items-center justify-between font-mono text-xs font-bold">
+                        <span className="text-avengergold">{v.teamCode}</span>
+                        <span className="rounded bg-latveria/20 px-2 py-0.5 text-[#ECFDF5]">{v.teamName}</span>
+                      </div>
+                      <img
+                        src={`/api/v1/media/display/${v.portraitAssetId}`}
+                        alt={v.villainName}
+                        className="h-52 w-full rounded-xl border border-latveria/60 bg-black object-cover"
+                      />
+                      <div className="space-y-0.5">
+                        <h3 className="flex items-center gap-2 font-display text-2xl font-extrabold uppercase text-latveria">
+                          <Skull className="h-5 w-5 shrink-0" /> {v.villainName}
+                        </h3>
+                        {v.villainTitle && <p className="font-mono text-xs font-semibold text-slate-300">{v.villainTitle}</p>}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               {r4ApprovedPitches.length > 0 ? (
                 <div className="grid gap-5 md:grid-cols-3 lg:grid-cols-4">
@@ -1418,41 +1531,13 @@ export const ProjectorDisplay: React.FC<{
             pulse?.champion ??
             (leaderboard[0] ? { team_code: leaderboard[0].team_code, team_name: leaderboard[0].team_name } : null);
           return (
-            <div className="mx-auto max-w-5xl space-y-6 text-center">
-              <div className="command-surface relative overflow-hidden rounded-2xl border-2 border-avengergold p-8 sm:p-10 shadow-[0_0_70px_rgba(255,194,26,0.28)]">
-                <img
-                  src="/brand/doom-eclipse-bg.webp"
-                  alt=""
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-20"
-                />
-                <div className="relative z-10 space-y-4">
-                  <Trophy className="mx-auto h-24 w-24 text-avengergold drop-shadow-[0_0_24px_rgba(255,194,26,0.5)]" />
-                  <p className="font-mono text-xs font-bold uppercase tracking-[0.4em] text-latveria">
-                    OPERATION DOOMSDAY • MULTIVERSE SURVIVOR
-                  </p>
-                  <h2 className="font-display text-5xl sm:text-6xl font-extrabold uppercase tracking-wide text-avengergold">
-                    {winner ? `${winner.team_code} — ${winner.team_name}` : 'THE DOOMSDAY VAULT HAS BEEN BREACHED'}
-                  </h2>
-                  <p className="text-xl font-medium text-white">
-                    {winner
-                      ? 'Crowned Supreme Champion of Operation Doomsday: The Multiverse Showdown!'
-                      : 'Awaiting final Gate 5 Champion verification!'}
-                  </p>
-                </div>
-              </div>
-              {leaderboard.length > 0 && (
-                <div className="grid gap-4 sm:grid-cols-3">
-                  {leaderboard.slice(0, 3).map((row, idx) => (
-                    <div key={row.team_id} className="command-surface rounded-2xl p-5 font-mono space-y-1">
-                      <p className="text-xs font-bold text-latveria">RANK #{idx + 1}</p>
-                      <p className="text-2xl font-extrabold text-avengergold">{row.team_code}</p>
-                      <p className="text-sm font-semibold text-white">{row.team_name}</p>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+            <FinalImposterRevealCinematic
+              reveal={snapshot?.event?.projector_payload_json?.r5ImposterReveal ?? null}
+              serverNowMs={snapshot?.serverNowMs}
+              clientReceivedAtMs={snapshotReceivedAtMs}
+              winner={winner}
+              leaderboard={leaderboard}
+            />
           );
         })()}
       </main>

@@ -103,7 +103,6 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
   const [selectedChapter, setSelectedChapter] = useState<number>(1);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [timelineOrders, setTimelineOrders] = useState<Record<string, string[]>>({});
-  const [fallbackInputs, setFallbackInputs] = useState<Record<string, string>>({});
   const [draftVersions, setDraftVersions] = useState<Record<string, number>>({});
   const [saveBadge, setSaveBadge] = useState<'IDLE' | 'SAVING' | 'SAVED' | 'CONFLICT' | 'FAILED'>('IDLE');
   const [conflictNotice, setConflictNotice] = useState('');
@@ -198,9 +197,6 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
   const evidenceLocker: any[] = state?.evidenceLocker ?? [];
   const tactical: TacticalState | null = state?.tactical ?? null;
   const collectedFragments: string[] = state?.collectedFragments ?? [];
-  const fallbackDecrypted: string[] = state?.fallbackDecrypted ?? [];
-  const pendingFallbackFragments: string[] = state?.pendingFallbackFragments ?? [];
-  const bypassEligibility: Record<number, any> = state?.bypassEligibility ?? {};
   const aiTutorHistory: any[] = state?.aiTutorHistory ?? [];
 
   const collectedClues: string[] = useMemo(
@@ -383,48 +379,6 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
     });
   };
 
-  const requestChapterBypass = (gateNum: number) => {
-    setPendingConfirm({
-      title: `Bypass Chapter 0${gateNum} Recovery`,
-      description: `Bypassing unlocks Chapter 0${gateNum + 1} immediately so your squad never deadlocks, BUT you receive 0 completion points for Chapter 0${gateNum} and forfeit FRAG-0${gateNum} (+5 Vault synergy). You will also need to solve the Ch.5 Fallback Decryption check before closing the Vault.`,
-      confirmLabel: 'Confirm Penalized Bypass',
-      tone: 'crimson',
-      action: async () => {
-        try {
-          const res = await apiRequest<{ message: string; unlockedGate: number }>(`/round5/gates/${gateNum}/bypass`, {
-            method: 'POST',
-            headers: { 'Idempotency-Key': `bypass-${gateNum}-${Date.now()}` },
-            body: JSON.stringify({ confirmBypass: true }),
-          });
-          setFeedback(res.message);
-          setSelectedChapter(res.unlockedGate);
-          await loadState();
-        } catch (err) {
-          setError(err instanceof ApiError ? err.message : 'Bypass threshold not met yet.');
-        }
-      },
-    });
-  };
-
-  const handleFallbackDecrypt = async (fragmentId: string) => {
-    setError('');
-    setFeedback('');
-    try {
-      const res = await apiRequest<{ ok: boolean; message: string }>('/round5/fallback/decrypt', {
-        method: 'POST',
-        body: JSON.stringify({ fragmentId, deductionInput: fallbackInputs[fragmentId] ?? '' }),
-      });
-      if (res.ok) {
-        setFeedback(res.message);
-      } else {
-        setError(res.message);
-      }
-      await loadState();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Fallback decryption failed.');
-    }
-  };
-
   const handleAskTutor = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!tutorInput.trim() || tutorBusy) return;
@@ -588,9 +542,7 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
               >
                 <div className="flex w-full items-center justify-between font-bold">
                   <span>CH. 0{g.gate_number}</span>
-                  {p?.bypass_used ? (
-                    <span className="text-[10px] text-amber-300">BYPASSED</span>
-                  ) : p?.status === 'SOLVED' ? (
+                  {p?.status === 'SOLVED' ? (
                     <CheckCircle2 className="h-3.5 w-3.5 text-latveria" />
                   ) : !unlockedOrSolved ? (
                     <Lock className="h-3.5 w-3.5" />
@@ -611,19 +563,16 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
             <span className="text-slate-300 mr-1">Clue Fragments:</span>
             {FRAGMENTS.map((fid) => {
               const organic = collectedFragments.includes(fid);
-              const decrypted = fallbackDecrypted.includes(fid);
               return (
                 <span
                   key={fid}
                   className={`rounded-md border px-2 py-0.5 text-[11px] font-bold ${
                     organic
                       ? 'border-latveria bg-latveria/20 text-[#ECFDF5]'
-                      : decrypted
-                      ? 'border-arcblue bg-arcblue/20 text-[#BAE6FD]'
                       : 'border-slateborder bg-[#070A14] text-slate-400'
                   }`}
                 >
-                  {fid}: {organic ? 'VERIFIED (+5)' : decrypted ? 'FALLBACK OK' : 'UNCOLLECTED'}
+                  {fid}: {organic ? 'VERIFIED (+5)' : 'UNCOLLECTED'}
                 </span>
               );
             })}
@@ -634,7 +583,24 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
         </div>
       </div>
 
-      {/* Stage 1 & Stage 2 Narrative Endings */}
+      {/* Stage 1 & Stage 2 Narrative Endings + Imposter Unmasked Reveal */}
+      {state?.imposterReveal && (
+        <div className="command-surface rounded-2xl border-2 border-avengergold/80 bg-gradient-to-br from-[#160812] via-[#0B1020] to-[#081C15] p-5 sm:p-6 space-y-2.5 shadow-[0_0_32px_rgba(245,158,11,0.18)]">
+          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs font-bold uppercase tracking-[0.22em] text-crimson">
+            <span>VAULT B MASTERMIND UNMASKED</span>
+            <span className="rounded-full border border-avengergold/60 bg-avengergold/15 px-3 py-0.5 text-[10px] text-avengergold">
+              CROWNED: {state.imposterReveal.championTeamCode}
+            </span>
+          </div>
+          <h3 className="font-display text-2xl sm:text-3xl font-black uppercase tracking-wide text-white">
+            {state.imposterReveal.imposterName}
+          </h3>
+          <p className="text-xs font-mono text-slate-300">
+            Official Imposter Identity Confirmed • Project Finality Broadcast Active on Live Display
+          </p>
+        </div>
+      )}
+
       {state?.stage1EndingReveal && (
         <div className="command-surface rounded-2xl border-2 border-latveria bg-[#081C15] p-5 sm:p-6 space-y-3">
           <div className="flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-[0.22em] text-latveria">
@@ -727,46 +693,7 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
             </div>
           )}
 
-          {/* Fallback Decryption Terminal inside Chapter 5 when any Ch.1..4 was bypassed */}
-          {selectedChapter === 5 && pendingFallbackFragments.length > 0 && (
-            <div className="command-surface rounded-2xl border border-amber-400/70 bg-amber-950/20 p-5 space-y-3">
-              <div className="flex items-center gap-2 font-mono text-xs font-bold text-amber-300">
-                <AlertTriangle className="h-4 w-4" /> FALLBACK DECRYPTION TERMINAL REQUIRED
-              </div>
-              <p className="text-xs leading-relaxed text-slate-200">
-                Your squad bypassed {pendingFallbackFragments.length} earlier chapter(s). Reconstruct each missing coordinate from your Evidence Locker below to stabilize Vault B:
-              </p>
-              <div className="space-y-2.5">
-                {pendingFallbackFragments.map((fid) => (
-                  <div key={fid} className="flex flex-wrap items-center gap-2 rounded-xl border border-slateborder bg-[#070A14] p-3">
-                    <span className="font-mono text-xs font-bold text-amber-300 w-20">{fid}</span>
-                    <input
-                      type="text"
-                      value={fallbackInputs[fid] ?? ''}
-                      onChange={(e) => setFallbackInputs((p) => ({ ...p, [fid]: e.target.value }))}
-                      placeholder={
-                        fid === 'FRAG-01'
-                          ? 'Mirror scarf color (e.g. CRIMSON)'
-                          : fid === 'FRAG-02'
-                          ? 'Culprit name (e.g. ORLOV)'
-                          : fid === 'FRAG-03'
-                          ? 'Chime seal # (e.g. 417)'
-                          : 'Tamper UTC HHMM (e.g. 2112)'
-                      }
-                      className="command-inset flex-1 min-w-[180px] rounded-lg px-3 py-1.5 text-xs text-white"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void handleFallbackDecrypt(fid)}
-                      className="rounded-lg bg-amber-400 px-3 py-1.5 font-mono text-xs font-bold text-black hover:bg-amber-300"
-                    >
-                      Reconstruct
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
+          {/* Active Chapter Objective Cards */}
 
           {/* Questions inside Selected Chapter */}
           {activeChapterQuestions.map((q) => {
@@ -1147,24 +1074,6 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                         : isOptional
                         ? 'Verify Optional Bonus'
                         : `Verify Chapter 0${q.gate_number}`}
-                    </button>
-                  )}
-
-                  {!isOptional && q.gate_number <= 4 && !qSolved && activeChapterProg?.status === 'UNLOCKED' && (
-                    <button
-                      type="button"
-                      onClick={() => requestChapterBypass(q.gate_number)}
-                      disabled={!bypassEligibility[q.gate_number]?.eligible}
-                      title={
-                        bypassEligibility[q.gate_number]?.eligible
-                          ? 'Anti-deadlock recovery unlocked'
-                          : `Bypass unlocks after ${bypassEligibility[q.gate_number]?.attemptThreshold ?? 5} attempts or ${bypassEligibility[q.gate_number]?.timeThresholdSec ?? 480}s`
-                      }
-                      className="rounded-lg border border-crimson/55 bg-crimson/15 px-3 py-2 font-mono text-[11px] font-bold text-[#FECDD3] disabled:opacity-45"
-                    >
-                      {bypassEligibility[q.gate_number]?.eligible
-                        ? 'Anti-Deadlock Bypass Ready'
-                        : `Bypass (${bypassEligibility[q.gate_number]?.attempts ?? 0}/${bypassEligibility[q.gate_number]?.attemptThreshold ?? 5} att)`}
                     </button>
                   )}
                 </div>

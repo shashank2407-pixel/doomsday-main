@@ -9,8 +9,6 @@ export const Round5CmsPanel: React.FC<{
   const [bundle, setBundle] = useState<any>(null);
   const [durationSec, setDurationSec] = useState<number>(3600);
   const [freeAttempts, setFreeAttempts] = useState<number>(3);
-  const [bypassAttempts, setBypassAttempts] = useState<number>(5);
-  const [bypassSeconds, setBypassSeconds] = useState<number>(480);
   const [checkpointsOn, setCheckpointsOn] = useState<boolean>(false);
   const [aiTutorOn, setAiTutorOn] = useState<boolean>(true);
   const [busy, setBusy] = useState(false);
@@ -31,8 +29,6 @@ export const Round5CmsPanel: React.FC<{
         setDurationSec(Number(res.round.duration_seconds ?? 3600));
         const cfg = res.round.config_json ?? {};
         setFreeAttempts(Number(cfg.free_attempts_before_cooldown ?? 3));
-        setBypassAttempts(Number(cfg.bypass_attempt_threshold ?? 5));
-        setBypassSeconds(Number(cfg.bypass_time_threshold_seconds ?? 480));
         setCheckpointsOn(Boolean(cfg.checkpoint_lockouts_enabled ?? false));
         setAiTutorOn(Boolean(cfg.ai_tutor_enabled ?? true));
       }
@@ -65,8 +61,6 @@ export const Round5CmsPanel: React.FC<{
         body: JSON.stringify({
           durationSeconds: Number(durationSec),
           freeAttemptsBeforeCooldown: Number(freeAttempts),
-          bypassAttemptThreshold: Number(bypassAttempts),
-          bypassTimeThresholdSeconds: Number(bypassSeconds),
           checkpointLockoutsEnabled: checkpointsOn,
           aiTutorEnabled: aiTutorOn,
         }),
@@ -101,9 +95,9 @@ export const Round5CmsPanel: React.FC<{
     try {
       await apiRequest('/admin/round5/overhaul/test-clock', {
         method: 'POST',
-        body: JSON.stringify({ multiplier: 60, durationSeconds: 60, bypassTimeThresholdSeconds: 8 }),
+        body: JSON.stringify({ multiplier: 60, durationSeconds: 60 }),
       });
-      onMessage?.('Accelerated Test Mode armed cleanly (60s round window, 8s bypass timer).');
+      onMessage?.('Accelerated Test Mode armed cleanly (60s round window).');
       await loadBundle();
     } catch (err) {
       onError?.(err instanceof ApiError ? err.message : 'Accelerated clock unavailable in production.');
@@ -237,14 +231,6 @@ export const Round5CmsPanel: React.FC<{
         <label className="space-y-1">
           <span className="font-mono text-slate-300">Free Attempts Before Cooldown</span>
           <input type="number" value={freeAttempts} onChange={(e) => setFreeAttempts(Number(e.target.value))} className="w-full rounded border border-slateborder bg-slatecard p-2 text-white" />
-        </label>
-        <label className="space-y-1">
-          <span className="font-mono text-slate-300">Bypass Attempt Threshold</span>
-          <input type="number" value={bypassAttempts} onChange={(e) => setBypassAttempts(Number(e.target.value))} className="w-full rounded border border-slateborder bg-slatecard p-2 text-white" />
-        </label>
-        <label className="space-y-1">
-          <span className="font-mono text-slate-300">Bypass Wait Threshold (sec)</span>
-          <input type="number" value={bypassSeconds} onChange={(e) => setBypassSeconds(Number(e.target.value))} className="w-full rounded border border-slateborder bg-slatecard p-2 text-white" />
         </label>
         <label className="flex items-center gap-2 pt-5 text-slate-200">
           <input type="checkbox" checked={checkpointsOn} onChange={(e) => setCheckpointsOn(e.target.checked)} />

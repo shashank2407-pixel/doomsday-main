@@ -49,6 +49,9 @@ export interface EventSnapshot {
     slotCount: number;
     slotDurationSeconds: number;
     totalDurationSeconds: number;
+    observationSeconds: number;
+    referenceRemainingSeconds: number;
+    isReferenceVisibleNow: boolean;
     roundStatus: string;
     activeSlotNumber: number;
     slotElapsedSeconds: number;

@@ -63,7 +63,7 @@ export const Round5JudgeConsole: React.FC<{
             ROUND 5 • PROTOCOL ECLIPSE INSPECTION DESK
           </p>
           <h3 className="font-display text-lg font-extrabold text-white">
-            5-Chapter Investigation Progress, Fragments, Bypasses &amp; Audit Ledger
+            5-Chapter Investigation Progress, Fragments &amp; Audit Ledger
           </h3>
           <p className="text-xs text-slate-300">
             Progression is 100% deterministically server-graded; optional bonuses here are non-blocking, capped, and permanently audited.
@@ -104,11 +104,6 @@ export const Round5JudgeConsole: React.FC<{
                   <span className="rounded bg-arcblue/20 px-1.5 py-0.5 text-[#BAE6FD]">
                     Frags: {sq.collectedFragments.length}/4
                   </span>
-                  {sq.bypassCount > 0 && (
-                    <span className="rounded bg-amber-900/50 px-1.5 py-0.5 text-amber-200">
-                      Bypasses: {sq.bypassCount}
-                    </span>
-                  )}
                   <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">Hints: {sq.hintsUsedCount}</span>
                 </div>
               </button>
@@ -141,15 +136,13 @@ export const Round5JudgeConsole: React.FC<{
                     <div
                       key={g.gate_number}
                       className={`rounded-lg border p-2 text-center ${
-                        g.bypass_used
-                          ? 'border-amber-400/60 bg-amber-950/30 text-amber-200'
-                          : g.status === 'SOLVED'
+                        g.status === 'SOLVED'
                           ? 'border-latveria/65 bg-latveria/15 text-[#ECFDF5]'
                           : 'border-slateborder bg-[#070A14] text-slate-300'
                       }`}
                     >
                       <p className="font-bold">CH.0{g.gate_number}</p>
-                      <p className="mt-0.5">{g.bypass_used ? 'BYPASSED' : g.status}</p>
+                      <p className="mt-0.5">{g.status}</p>
                       {Number(g.best_partial_score ?? 0) > 0 && g.gate_number === 4 && (
                         <p className="text-[10px] text-arcblue">Pair: {g.best_partial_score}p</p>
                       )}
@@ -162,12 +155,6 @@ export const Round5JudgeConsole: React.FC<{
                     <CheckCircle2 className="inline h-3.5 w-3.5 text-latveria mr-1" />
                     Organic Clue Fragments: <strong>{activeSquad.collectedFragments.join(', ') || 'None yet'}</strong>
                   </p>
-                  {activeSquad.fallbackDecrypted.length > 0 && (
-                    <p>
-                      <ShieldAlert className="inline h-3.5 w-3.5 text-arcblue mr-1" />
-                      Fallback Decrypted: <strong>{activeSquad.fallbackDecrypted.join(', ')}</strong>
-                    </p>
-                  )}
                 </div>
 
                 <form onSubmit={submitBonus} className="command-inset rounded-xl border border-slateborder p-3.5 space-y-2.5 text-xs">
@@ -218,7 +205,7 @@ export const Round5JudgeConsole: React.FC<{
             </>
           ) : (
             <div className="command-surface rounded-2xl border border-slateborder p-8 text-center text-xs text-slate-300">
-              Select a finalist squad on the left to inspect answers, fragments, bypasses, and audit events.
+              Select a finalist squad on the left to inspect answers, fragments, and audit events.
             </div>
           )}
         </div>
