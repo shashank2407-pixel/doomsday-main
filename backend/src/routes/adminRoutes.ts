@@ -1911,6 +1911,8 @@ adminRouter.post('/round5/overhaul/validate', async (_req, res, next) => {
 const r5PolicySchema = z.object({
   durationSeconds: z.number().int().min(30).max(7200).optional(),
   freeAttemptsBeforeCooldown: z.number().int().min(0).max(10).optional(),
+  bypassAttemptThreshold: z.number().int().min(1).max(25).optional(),
+  bypassTimeThresholdSeconds: z.number().int().min(5).max(3600).optional(),
   escalationCooldownsSeconds: z.array(z.number().int().min(1).max(300)).min(1).max(5).optional(),
   checkpointLockoutsEnabled: z.boolean().optional(),
   aiTutorEnabled: z.boolean().optional(),
@@ -1925,6 +1927,8 @@ adminRouter.patch('/round5/overhaul/policy', validateBody(r5PolicySchema), async
     const patchCfg: Record<string, unknown> = {};
     if (req.body.durationSeconds !== undefined) patchCfg.duration_seconds = req.body.durationSeconds;
     if (req.body.freeAttemptsBeforeCooldown !== undefined) patchCfg.free_attempts_before_cooldown = req.body.freeAttemptsBeforeCooldown;
+    if (req.body.bypassAttemptThreshold !== undefined) patchCfg.bypass_attempt_threshold = req.body.bypassAttemptThreshold;
+    if (req.body.bypassTimeThresholdSeconds !== undefined) patchCfg.bypass_time_threshold_seconds = req.body.bypassTimeThresholdSeconds;
     if (req.body.escalationCooldownsSeconds !== undefined) patchCfg.escalation_cooldowns_seconds = req.body.escalationCooldownsSeconds;
     if (req.body.checkpointLockoutsEnabled !== undefined) patchCfg.checkpoint_lockouts_enabled = req.body.checkpointLockoutsEnabled;
     if (req.body.aiTutorEnabled !== undefined) patchCfg.ai_tutor_enabled = req.body.aiTutorEnabled;
@@ -2103,6 +2107,7 @@ adminRouter.post(
     z.object({
       multiplier: z.number().min(1).max(360),
       durationSeconds: z.number().int().min(15).max(3600).optional(),
+      bypassTimeThresholdSeconds: z.number().int().min(2).max(1800).optional(),
     }).strict()
   ),
   async (req, res, next) => {

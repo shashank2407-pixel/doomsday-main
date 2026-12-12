@@ -417,19 +417,19 @@ describe('Rounds 1, 3, 4 & 5 Critical Fixes & Enhancements Verification', () => 
     expect(pulseRes.body.round4?.assignedVillains).toHaveLength(2);
   });
 
-  it('Features 4 & 5 (Round 5): Verifies bypass removal & atomic 4-stage Final Imposter Reveal unlock', async () => {
+  it('Features 4 & 5 (Round 5): Verifies restored Bypass/Fallback columns & atomic CANON EVENT Reveal unlock', async () => {
     const admin = await loginAs('enh_admin', 'AdminEnh#2026!');
     const sa = await loginAs('enh_super', 'SuperEnh#2026!');
     const sq1 = await loginAs('enh_sq1', 'SquadEnh#2026!');
     const sq2 = await loginAs('enh_sq2', 'SquadEnh#2026!');
 
-    // Confirm dropped schema columns & removed bypass config keys
+    // Confirm restored bypass/fallback schema columns & CMS policy config keys
     const colRes = await pg.query(
       `SELECT column_name FROM information_schema.columns
         WHERE (table_name = 'r5_team_progress' AND column_name IN ('bypass_used', 'bypass_reason', 'bypass_at'))
            OR (table_name = 'r5_tactical_state' AND column_name = 'fallback_decrypted_json')`
     );
-    expect(colRes.rows).toHaveLength(0);
+    expect(colRes.rows).toHaveLength(4);
 
     const startR5 = await sa.agent
       .post('/api/v1/super-admin/emergency-state')
@@ -437,73 +437,69 @@ describe('Rounds 1, 3, 4 & 5 Critical Fixes & Enhancements Verification', () => 
       .send({ targetStatus: 'ROUND_ACTIVE', roundNumber: 5, reason: 'Start Round 5 Final Reveal Test' });
     expect(startR5.status).toBe(200);
 
-    // Removed bypass endpoints must return 404
-    const [bRes, fRes] = await Promise.all([
-      sq1.agent.post('/api/v1/round5/gates/1/bypass').set('X-CSRF-Token', sq1.csrf).send({ confirmBypass: true }),
-      sq1.agent.post('/api/v1/round5/fallback/decrypt').set('X-CSRF-Token', sq1.csrf).send({ fragmentId: 'FRAG-01', deductionInput: 'CRIMSON' }),
-    ]);
-    expect(bRes.status).toBe(404);
-    expect(fRes.status).toBe(404);
-
-    // Verify CMS policy endpoint strips bypass keys
     const cmsRes = await admin.agent.get('/api/v1/admin/round5/overhaul/cms');
     expect(cmsRes.status).toBe(200);
-    expect(cmsRes.body.round?.config_json?.bypass_attempt_threshold).toBeUndefined();
-    expect(cmsRes.body.round?.config_json?.bypass_time_threshold_seconds).toBeUndefined();
+    expect(cmsRes.body.round?.config_json?.bypass_attempt_threshold).toBe(5);
+    expect(cmsRes.body.round?.config_json?.bypass_time_threshold_seconds).toBe(480);
 
-    // Load question IDs per gate
+    // Load active CORE question IDs per gate
     const qRows = (await pg.query(`SELECT id, gate_number, question_role FROM r5_questions WHERE is_active = TRUE AND COALESCE(question_role, 'CORE') = 'CORE'`)).rows;
     const coreQ = new Map<number, string>(qRows.map((q: any) => [Number(q.gate_number), q.id]));
 
-    // Both Squad 1 and Squad 2 reach Chapter 5
+    // Both Squad 1 and Squad 2 reach Chapter 5 using canonical answers (92 -> TIME -> 417925 -> F,B,D,A,C,E)
     for (const sq of [sq1, sq2]) {
-      await sq.agent.post('/api/v1/round5/gates/1/submit').set('X-CSRF-Token', sq.csrf).send({ questionId: coreQ.get(1), answer: 'CRIMSON SCARF' });
-      await sq.agent.post('/api/v1/round5/gates/2/submit').set('X-CSRF-Token', sq.csrf).send({ questionId: coreQ.get(2), answer: 'ORLOV' });
+      await sq.agent.post('/api/v1/round5/gates/1/submit').set('X-CSRF-Token', sq.csrf).send({ questionId: coreQ.get(1), answer: '92' });
+      await sq.agent.post('/api/v1/round5/gates/2/submit').set('X-CSRF-Token', sq.csrf).send({ questionId: coreQ.get(2), answer: 'TIME' });
       await sq.agent.post('/api/v1/round5/gates/3/submit').set('X-CSRF-Token', sq.csrf).send({ questionId: coreQ.get(3), answer: '417925' });
       await sq.agent.post('/api/v1/round5/gates/4/submit').set('X-CSRF-Token', sq.csrf).send({
         questionId: coreQ.get(4),
-        answer: ['EVT-5A', 'EVT-5B', 'EVT-5C', 'EVT-5D', 'EVT-5E', 'EVT-5F'],
+        answer: ['EVT-F', 'EVT-B', 'EVT-D', 'EVT-A', 'EVT-C', 'EVT-E'],
       });
     }
 
-    // Wrong Gate 5 answer must NOT unlock reveal or switch projector scene
-    const wrongG5 = await sq1.agent
-      .post('/api/v1/round5/gates/5/submit')
-      .set('X-CSRF-Token', sq1.csrf)
-      .send({ questionId: coreQ.get(5), answer: 'char_wrong' });
-    expect(wrongG5.status).toBe(200);
-    expect(wrongG5.body.correct).toBe(false);
+    // Wrong Gate 5 answers (including DOCTOR V or partial words) must NOT unlock reveal or switch projector scene
+    for (const wrongAns of ['DOCTOR V', 'CANON', 'char_orlov']) {
+      const wrongG5 = await sq1.agent
+        .post('/api/v1/round5/gates/5/submit')
+        .set('X-CSRF-Token', sq1.csrf)
+        .send({ questionId: coreQ.get(5), answer: wrongAns });
+      expect(wrongG5.status).toBe(200);
+      expect(wrongG5.body.correct).toBe(false);
+    }
     const snapBefore = await request(app).get('/api/v1/event/state');
     expect(snapBefore.body.event.projector_payload_json?.r5ImposterReveal).toBeUndefined();
 
-    // Correct Gate 5 submission unlocks r5ImposterReveal atomically & triggers CHAMPION_REVEAL
+    // Correct Gate 5 submission (CANON EVENT) unlocks r5ImposterReveal atomically & triggers CHAMPION_REVEAL
     const win1 = await sq1.agent
       .post('/api/v1/round5/gates/5/submit')
       .set('X-CSRF-Token', sq1.csrf)
-      .send({ questionId: coreQ.get(5), answer: 'char_orlov' });
+      .send({ questionId: coreQ.get(5), answer: '  Canon   Event ' });
     expect(win1.status).toBe(200);
     expect(win1.body.isChampion).toBe(true);
     expect(win1.body.imposterReveal?.revealId).toBeTruthy();
     expect(win1.body.imposterReveal?.unlockedAtMs).toBeGreaterThan(0);
     expect(win1.body.imposterReveal?.championTeamCode).toBe('ENH-01');
-    expect(win1.body.imposterReveal?.imposterName).toContain('Orlov');
+    expect(win1.body.imposterReveal?.answerIdentifier).toBe('canon_event');
+    expect(win1.body.imposterReveal?.imposterName).toBe('CANON EVENT');
 
     // Duplicate/second team submission cannot overwrite revealId or reset unlockedAtMs
     const win2 = await sq2.agent
       .post('/api/v1/round5/gates/5/submit')
       .set('X-CSRF-Token', sq2.csrf)
-      .send({ questionId: coreQ.get(5), answer: 'char_orlov' });
-    expect([403, 409]).toContain(win2.status); // Round already completed -> round finalized / blocked!
+      .send({ questionId: coreQ.get(5), answer: 'CANON EVENT' });
+    expect([403, 409]).toContain(win2.status); // Round finalized after first valid CANON EVENT!
 
-    const [snapAfter1, snapAfter2, pState1] = await Promise.all([
+    const [snapAfter1, snapAfter2, pState1, docVWav] = await Promise.all([
       request(app).get('/api/v1/event/state'),
       request(app).get('/api/v1/event/state'),
       sq1.agent.get('/api/v1/round5/gates'),
+      sq1.agent.get('/api/v1/round5/media/vault-docv-01'),
     ]);
     expect(snapAfter1.body.event.projector_scene).toBe('CHAMPION_REVEAL');
     expect(snapAfter1.body.event.projector_payload_json.r5ImposterReveal.revealId).toBe(win1.body.imposterReveal.revealId);
     expect(snapAfter1.body.event.projector_payload_json.r5ImposterReveal.unlockedAtMs).toBe(win1.body.imposterReveal.unlockedAtMs);
     expect(snapAfter2.body.event.projector_payload_json.r5ImposterReveal.unlockedAtMs).toBe(win1.body.imposterReveal.unlockedAtMs);
-    expect(pState1.body.imposterReveal?.imposterName).toBe(win1.body.imposterReveal.imposterName);
+    expect(pState1.body.imposterReveal?.imposterName).toBe('CANON EVENT');
+    expect(docVWav.status).toBe(200);
   });
 });

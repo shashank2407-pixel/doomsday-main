@@ -11,7 +11,9 @@ import {
 } from '../services/round5Service';
 import {
   awardRound5JudgeBonus,
+  bypassRound5Chapter,
   getRound5JudgeConsoleData,
+  resolveFallbackFragment,
   saveRound5SquadDraft,
   unlockRound5ProgressiveHint,
 } from '../services/round5OverhaulService';
@@ -35,19 +37,23 @@ round5Router.get('/gates', authMiddleware, requireActiveTeam({ allowPostGameRead
 round5Router.get('/media/:mediaKey', authMiddleware, async (req, res, next) => {
   try {
     const key = String(req.params.mediaKey || '').trim();
-    if (!['vault-img-01', 'vault-aud-01'].includes(key)) {
+    if (!['vault-img-01', 'vault-aud-01', 'vault-docv-01'].includes(key)) {
       return res.status(404).json({ error: 'MEDIA_NOT_FOUND' });
     }
     if (req.auth!.role === 'TEAM') {
       if (!req.auth!.apiOnboardingCompleted || !req.auth!.teamId) {
         return res.status(403).json({ error: 'FORBIDDEN' });
       }
-      const requiredGate = key === 'vault-img-01' ? 1 : 3;
+      const requiredGate = key === 'vault-img-01' ? 1 : key === 'vault-aud-01' ? 3 : 5;
       const prog = await pool.query(
         `SELECT status FROM r5_team_progress WHERE team_id = $1 AND gate_number = $2`,
         [req.auth!.teamId, requiredGate]
       );
-      if (!['UNLOCKED', 'SOLVED'].includes(prog.rows[0]?.status)) {
+      if (key === 'vault-docv-01') {
+        if (prog.rows[0]?.status !== 'SOLVED') {
+          return res.status(403).json({ error: 'RECORDING_LOCKED', message: 'Doctor V final recording unlocks after Final Verification.' });
+        }
+      } else if (!['UNLOCKED', 'SOLVED'].includes(prog.rows[0]?.status)) {
         return res.status(403).json({ error: 'CHAPTER_LOCKED', message: `Unlock Chapter ${requiredGate} to access this forensic asset.` });
       }
     }
@@ -148,6 +154,50 @@ round5Router.post('/hints/:questionId', authMiddleware, requireActiveTeam({ fina
       userId: req.auth!.userId,
       questionId: idCheck.data,
       idempotencyKey: req.header('Idempotency-Key') ?? undefined,
+    });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const bypassSchema = z.object({
+  confirmBypass: z.boolean(),
+}).strict();
+
+round5Router.post('/gates/:gateNumber/bypass', authMiddleware, requireActiveTeam({ finalistsOnly: true }), validateBody(bypassSchema), async (req, res, next) => {
+  try {
+    const gateNumber = Number(req.params.gateNumber);
+    if (!Number.isInteger(gateNumber) || gateNumber < 1 || gateNumber > 4) {
+      return res.status(400).json({ error: 'INVALID_GATE_NUMBER' });
+    }
+    const out = await bypassRound5Chapter({
+      teamId: req.auth!.teamId!,
+      userId: req.auth!.userId,
+      gateNumber,
+      confirmBypass: req.body.confirmBypass,
+      idempotencyKey: req.header('Idempotency-Key') ?? undefined,
+    });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const fallbackSchema = z.object({
+  fragmentId: z.enum(['FRAG-01', 'FRAG-02', 'FRAG-03', 'FRAG-04']),
+  deductionInput: z.union([z.string().min(1).max(300), z.array(z.string().min(1)).min(6).max(12)]),
+  contradictionChoice: z.string().max(120).optional(),
+}).strict();
+
+round5Router.post('/fallback/decrypt', authMiddleware, requireActiveTeam({ finalistsOnly: true }), validateBody(fallbackSchema), async (req, res, next) => {
+  try {
+    const out = await resolveFallbackFragment({
+      teamId: req.auth!.teamId!,
+      userId: req.auth!.userId,
+      fragmentId: req.body.fragmentId,
+      deductionInput: req.body.deductionInput,
+      contradictionChoice: req.body.contradictionChoice,
     });
     res.json(out);
   } catch (err) {

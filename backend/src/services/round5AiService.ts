@@ -100,7 +100,10 @@ export async function askRound5VaultTutor(params: {
       `SELECT e.evidence_id, e.chapter_number, e.title, e.narrative_summary, e.content_text
          FROM r5_evidence_items e
          JOIN r5_team_progress p ON p.gate_number = e.chapter_number AND p.team_id = $1
-        WHERE e.is_active = TRUE AND p.status IN ('UNLOCKED', 'SOLVED')
+        WHERE e.is_active = TRUE
+          AND p.status IN ('UNLOCKED', 'SOLVED')
+          AND e.evidence_id <> 'EV5-13'
+          AND (e.evidence_id <> 'EV5-06' OR (p.status = 'SOLVED' AND COALESCE(p.bypass_used, FALSE) = FALSE))
         ORDER BY e.chapter_number ASC, e.evidence_id ASC`,
       [params.teamId]
     ),

@@ -203,6 +203,7 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
       overhaul
         ? `SELECT gate_number, status, unlocked_at, solved_at, wrong_attempts, cooldown_until,
                   solved_question_ids_json, collected_clues_json, unlocked_hints_json,
+                  bypass_used, bypass_reason, bypass_at,
                   best_partial_score, core_attempts, state_version
              FROM r5_team_progress WHERE team_id = $1 ORDER BY gate_number ASC`
         : `SELECT gate_number, status, unlocked_at, solved_at, wrong_attempts, cooldown_until,
@@ -223,6 +224,8 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
 
   const tactical = tacticalRes.rows[0];
   const revealedSet = new Set<string>(Array.isArray(tactical?.revealed_question_ids) ? tactical.revealed_question_ids : []);
+  const fallbackDecrypted: string[] = Array.isArray(tactical?.fallback_decrypted_json) ? tactical.fallback_decrypted_json : [];
+  const fallbackSet = new Set<string>(fallbackDecrypted);
   const unlockedGates = new Set(
     progressRes.rows.filter((p) => p.status === 'UNLOCKED' || p.status === 'SOLVED').map((p) => p.gate_number)
   );
@@ -252,8 +255,9 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
       const isGateOrQuestionSolved =
         gateProg?.status === 'SOLVED' ||
         (Array.isArray(gateProg?.solved_question_ids_json) && gateProg.solved_question_ids_json.includes(q.id));
+      const bypassStillNeedsFallback = Boolean(gateProg?.bypass_used) && !fallbackSet.has(`FRAG-0${q.gate_number}`);
       const revealedGateClue =
-        isGateOrQuestionSolved && typeof rawClueText === 'string' && rawClueText.trim().length > 0
+        isGateOrQuestionSolved && !bypassStillNeedsFallback && typeof rawClueText === 'string' && rawClueText.trim().length > 0
           ? rawClueText.trim()
           : null;
       if (Array.isArray(safeQ.options_json) && safeQ.gate_number === 4) {
@@ -316,10 +320,42 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
     const vaultCompleted = tactical?.final_closure_status === 'VAULT_COMPLETED' || g5Solved;
     const recapReleased = Boolean(roundCfg.post_game_recap_released) && ['SUBMISSION_CLOSED', 'FINALIZED'].includes(roundMeta.status);
 
+    const p1 = progressRes.rows.find((p) => Number(p.gate_number) === 1);
+    const p4 = progressRes.rows.find((p) => Number(p.gate_number) === 4);
+    const g1Resolved = p1?.status === 'SOLVED' && (!p1?.bypass_used || fallbackSet.has('FRAG-01'));
+    const g4Resolved = p4?.status === 'SOLVED' && (!p4?.bypass_used || fallbackSet.has('FRAG-04'));
+
+    const filteredEvidence = evRes.rows.filter((ev: any) => {
+      if (ev.evidence_id === 'EV5-02') return g1Resolved;
+      if (ev.evidence_id === 'EV5-06') return g4Resolved;
+      if (ev.evidence_id === 'EV5-13') return vaultCompleted;
+      return true;
+    });
+
+    const bypassAttemptThreshold = Number(roundCfg.bypass_attempt_threshold ?? 5);
+    const clockScale = Number(roundCfg.test_clock_multiplier ?? 1) > 1 ? Number(roundCfg.test_clock_multiplier) : 1;
+    const bypassTimeThresholdSec = Math.max(5, Math.floor(Number(roundCfg.bypass_time_threshold_seconds ?? 480) / clockScale));
+    const bypassEligibility: Record<number, { eligible: boolean; attempts: number; attemptThreshold: number; elapsedSec: number; timeThresholdSec: number; bypassUsed: boolean }> = {};
+    for (const p of progressRes.rows) {
+      const gn = Number(p.gate_number);
+      if (gn >= 1 && gn <= 4) {
+        const attempts = Number(p.wrong_attempts ?? 0);
+        const elapsedSec = p.unlocked_at ? Math.max(0, Math.floor((Date.now() - new Date(p.unlocked_at).getTime()) / 1000)) : 0;
+        bypassEligibility[gn] = {
+          eligible: p.status === 'UNLOCKED' && (attempts >= bypassAttemptThreshold || elapsedSec >= bypassTimeThresholdSec),
+          attempts,
+          attemptThreshold: bypassAttemptThreshold,
+          elapsedSec,
+          timeThresholdSec: bypassTimeThresholdSec,
+          bypassUsed: Boolean(p.bypass_used),
+        };
+      }
+    }
+
     const collectedFragments: string[] = Array.isArray(tactical?.collected_fragments_json) ? tactical.collected_fragments_json : [];
 
     overhaulData = {
-      storyTitle: bible?.title ?? 'Protocol Eclipse',
+      storyTitle: bible?.title ?? 'The Missing Six Minutes',
       openingBriefing: bible?.opening_briefing ?? null,
       characters: Array.isArray(bible?.characters_json)
         ? bible.characters_json.map((c: any) => ({
@@ -327,10 +363,12 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
             name: String(c?.name ?? c?.id ?? ''),
           }))
         : [],
-      evidenceLocker: evRes.rows,
+      evidenceLocker: filteredEvidence,
       progressiveHints,
       drafts: Object.fromEntries(draftRes.rows.map((d) => [d.draft_key, { payload: d.payload_json, version: Number(d.version), updatedAt: d.updated_at }])),
       collectedFragments,
+      fallbackDecrypted,
+      bypassEligibility,
       closureStatus: tactical?.final_closure_status ?? 'ACTIVE',
       finalSubmittedAt: tactical?.final_submitted_at ?? null,
       imposterReveal: vaultCompleted ? evStateRes.rows[0]?.projector_payload_json?.r5ImposterReveal ?? null : null,
@@ -343,6 +381,8 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
         freeAttemptsBeforeCooldown: Number(roundCfg.free_attempts_before_cooldown ?? 3),
         escalationCooldowns: roundCfg.escalation_cooldowns_seconds ?? [15, 30, 60],
         checkpointLockoutsEnabled: Boolean(roundCfg.checkpoint_lockouts_enabled ?? false),
+        bypassAttemptThreshold,
+        bypassTimeThresholdSec,
       },
     };
   }
@@ -352,11 +392,12 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
     const gNum = Number(g.gate_number);
     const p = progressByGate.get(gNum);
     const isUnlocked = p && ['UNLOCKED', 'SOLVED'].includes(p.status);
-    const isSolved = p?.status === 'SOLVED';
+    const bypassStillPending = Boolean(p?.bypass_used) && !fallbackSet.has(`FRAG-0${gNum}`);
+    const isSolvedClean = p?.status === 'SOLVED' && !bypassStillPending;
     return {
       ...g,
       story_intro: isUnlocked ? g.story_intro ?? null : null,
-      story_unlock_note: isSolved ? g.story_unlock_note ?? null : null,
+      story_unlock_note: isSolvedClean ? g.story_unlock_note ?? null : null,
     };
   });
 
@@ -665,6 +706,21 @@ export async function evaluateRound5Submission(params: {
     const question = qRes.rows[0];
     const questionRole = (question.question_role ?? 'CORE') as 'CORE' | 'OPTIONAL';
 
+    if (overhaul && params.gateNumber === 5 && questionRole === 'CORE') {
+      const bypassedRows = await client.query<{ gate_number: number }>(
+        `SELECT gate_number FROM r5_team_progress WHERE team_id = $1 AND gate_number BETWEEN 1 AND 4 AND COALESCE(bypass_used, FALSE) = TRUE`,
+        [params.teamId]
+      );
+      const fallbackDone = new Set<string>(Array.isArray(tacRow.fallback_decrypted_json) ? tacRow.fallback_decrypted_json : []);
+      const pendingFrags = bypassedRows.rows.map((r) => `FRAG-0${r.gate_number}`).filter((f) => !fallbackDone.has(f));
+      if (pendingFrags.length > 0) {
+        throw Object.assign(
+          new Error(`Complete Fallback Reconstruction for bypassed chapters (${pendingFrags.join(', ')}) before submitting the final Vault answer.`),
+          { statusCode: 409, code: 'FALLBACK_RECONSTRUCTION_REQUIRED', details: { pendingFragments: pendingFrags } }
+        );
+      }
+    }
+
     let isCorrect = false;
     let pairwiseAccuracy: ReturnType<typeof computePairwiseTimelineAccuracyR5> | null = null;
     if (params.gateNumber === 4 && questionRole === 'CORE') {
@@ -673,6 +729,10 @@ export async function evaluateRound5Submission(params: {
       const maxPts = Number(question.max_points ?? 20);
       pairwiseAccuracy = computePairwiseTimelineAccuracyR5(submitted, expected, maxPts);
       isCorrect = pairwiseAccuracy.valid && pairwiseAccuracy.exactMatch;
+    } else if (params.gateNumber === 5 && questionRole === 'CORE') {
+      const submittedExact = String(params.answerPayload ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toUpperCase();
+      const expectedExact = String(question.correct_answer_json ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toUpperCase();
+      isCorrect = submittedExact.length > 0 && submittedExact === expectedExact;
     } else {
       const submittedNorm = normalizeAnswer(String(params.answerPayload ?? ''));
       const expectedRaw = String(question.correct_answer_json ?? '');
@@ -950,14 +1010,17 @@ export async function evaluateRound5Submission(params: {
         imposterReveal = {
           revealId: crypto.randomUUID(),
           unlockedAtMs,
+          answerIdentifier: rawAnswerVal.toUpperCase() === 'CANON EVENT' ? 'canon_event' : matchedChar?.id ?? rawAnswerVal,
           championTeamCode: champTeamRow?.team_code ?? 'CHAMPION',
           championTeamName: champTeamRow?.team_name ?? 'Vault Survivor',
           imposterId: matchedChar?.id ?? rawAnswerVal,
-          imposterName,
-          revealHeadline: 'VAULT B MASTERMIND UNMASKED',
+          imposterName: rawAnswerVal.toUpperCase() === 'CANON EVENT' ? 'CANON EVENT' : imposterName,
+          doctorVName: 'DOCTOR V (V-01 / D.V.)',
+          recordingMediaKey: 'vault-docv-01',
+          revealHeadline: 'DOOMSDAY AVERTED — THE EVENT WAS UNDERSTOOD',
           revealSummary: String(
             bibleRow?.stage1_ending_reveal ??
-              `${imposterName} has been conclusively identified as the Vault B sabotage mastermind.`
+              `${imposterName} verified. All timelines stabilized across Instance Alpha and Instance Beta.`
           ),
         };
 

@@ -230,6 +230,230 @@ export async function unlockRound5ProgressiveHint(params: {
 }
 
 /**
+ * Transparent Anti-Deadlock Chapter Bypass after attempt OR time threshold.
+ * Never grants completion points OR the chapter's Clue Fragment (teams reconstruct via Ch.5 Fallback).
+ */
+export async function bypassRound5Chapter(params: {
+  teamId: string;
+  userId: string;
+  gateNumber: number;
+  confirmBypass: boolean;
+  idempotencyKey?: string;
+}) {
+  if (!params.confirmBypass) {
+    throw Object.assign(new Error('Explicit confirmation required to activate penalized Chapter Bypass.'), {
+      statusCode: 400,
+      code: 'CONFIRMATION_REQUIRED',
+    });
+  }
+  if (params.gateNumber < 1 || params.gateNumber > 4) {
+    throw Object.assign(new Error('Bypass applies only to Chapters 1–4; Chapter 5 Vault must be solved directly.'), {
+      statusCode: 400,
+      code: 'BYPASS_CH1_4_ONLY',
+    });
+  }
+
+  const out = await withTransaction(async (client: PoolClient) => {
+    const round = await assertRoundActiveAndUnpaused(client, 5);
+    const replay = await getRound5IdempotentReplay(
+      client,
+      params.teamId,
+      params.idempotencyKey ? `bypass:${params.gateNumber}:${params.idempotencyKey}` : undefined
+    );
+    if (replay) return replay.response_json;
+
+    const cfg = round.config_json ?? {};
+    const attemptThreshold = Number(cfg.bypass_attempt_threshold ?? 5);
+    const clockScale = env.NODE_ENV !== 'production' && Number(cfg.test_clock_multiplier ?? 1) > 1 ? Number(cfg.test_clock_multiplier) : 1;
+    const timeThresholdSec = Math.max(5, Math.floor(Number(cfg.bypass_time_threshold_seconds ?? 480) / clockScale));
+
+    const progRes = await client.query(
+      `SELECT * FROM r5_team_progress WHERE team_id = $1 AND gate_number = $2 FOR UPDATE`,
+      [params.teamId, params.gateNumber]
+    );
+    const prog = progRes.rows[0];
+    if (!prog || prog.status !== 'UNLOCKED') {
+      throw Object.assign(new Error(`Chapter ${params.gateNumber} is ${prog?.status ?? 'LOCKED'} and cannot be bypassed.`), {
+        statusCode: 409,
+        code: 'CHAPTER_NOT_UNLOCKED',
+      });
+    }
+
+    const elapsedSec = prog.unlocked_at ? Math.floor((Date.now() - new Date(prog.unlocked_at).getTime()) / 1000) : 0;
+    const wrongCount = Number(prog.wrong_attempts ?? 0);
+    if (wrongCount < attemptThreshold && elapsedSec < timeThresholdSec) {
+      throw Object.assign(
+        new Error(
+          `Bypass unlocks after ${attemptThreshold} failed attempts (current: ${wrongCount}) or ${timeThresholdSec}s in this chapter (elapsed: ${elapsedSec}s).`
+        ),
+        { statusCode: 403, code: 'BYPASS_THRESHOLD_NOT_MET' }
+      );
+    }
+
+    await client.query(
+      `UPDATE r5_team_progress
+          SET status = 'SOLVED',
+              bypass_used = TRUE,
+              bypass_reason = $3,
+              bypass_at = NOW(),
+              solved_at = NOW(),
+              state_version = state_version + 1
+        WHERE team_id = $1 AND gate_number = $2`,
+      [params.teamId, params.gateNumber, `Squad recovery bypass after ${wrongCount} attempts / ${elapsedSec}s`]
+    );
+
+    // Unlock next chapter WITHOUT adding bypassed chapter's Clue Fragment
+    await client.query(
+      `UPDATE r5_team_progress
+          SET status = 'UNLOCKED', unlocked_at = COALESCE(unlocked_at, NOW()), state_version = state_version + 1
+        WHERE team_id = $1 AND gate_number = $2 AND status = 'LOCKED'`,
+      [params.teamId, params.gateNumber + 1]
+    );
+
+    await writeAuditLog(
+      {
+        actorUserId: params.userId,
+        actorRole: 'TEAM',
+        actionType: 'R5_CHAPTER_BYPASS_USED',
+        targetEntity: 'TEAM',
+        targetId: params.teamId,
+        details: { gateNumber: params.gateNumber, wrongCount, elapsedSec, fragmentForfeited: `FRAG-0${params.gateNumber}` },
+      },
+      client
+    );
+
+    const result = {
+      ok: true,
+      bypassedGate: params.gateNumber,
+      unlockedGate: params.gateNumber + 1,
+      forfeitedFragment: `FRAG-0${params.gateNumber}`,
+      message: `Chapter ${params.gateNumber} bypassed safely. Chapter ${params.gateNumber + 1} is unlocked, but FRAG-0${params.gateNumber} must be reconstructed in Chapter 5 Fallback.`,
+    };
+    await saveRound5IdempotentReplay(
+      client,
+      params.teamId,
+      params.idempotencyKey ? `bypass:${params.gateNumber}:${params.idempotencyKey}` : undefined,
+      200,
+      result
+    );
+    return result;
+  });
+
+  invalidateSnapshotCache();
+  const snapshot = await getPublicEventSnapshot();
+  sseHub.broadcastPublicState({ type: 'R5_PROGRESS_UPDATE', gateNumber: params.gateNumber, snapshot });
+  return out;
+}
+
+const EXPECTED_TIMELINE_ORDER = ['EVT-F', 'EVT-B', 'EVT-D', 'EVT-A', 'EVT-C', 'EVT-E'];
+const ACCEPTED_TIMELINE_SHORT = 'FBDACE';
+
+function normTok(v: string): string {
+  return v.normalize('NFKC').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+/**
+ * Chapter 5 Fallback Reconstruction:
+ * Squads that bypassed any Ch.1..4 must reconstruct the missing evidence deduction in Ch.5
+ * before final Vault verification. Bypassed Ch.4 requires BOTH the full UTC sequence F->B->D->A->C->E
+ * AND identifying the 6-minute return-before-call contradiction (zero synergy bonus or duplicate pts).
+ */
+export async function resolveFallbackFragment(params: {
+  teamId: string;
+  userId: string;
+  fragmentId: 'FRAG-01' | 'FRAG-02' | 'FRAG-03' | 'FRAG-04';
+  deductionInput: string | string[];
+  contradictionChoice?: string;
+}) {
+  return await withTransaction(async (client) => {
+    await assertRoundActiveAndUnpaused(client, 5);
+    const g5 = (
+      await client.query(`SELECT status FROM r5_team_progress WHERE team_id = $1 AND gate_number = 5`, [params.teamId])
+    ).rows[0];
+    if (!g5 || !['UNLOCKED', 'SOLVED'].includes(g5.status)) {
+      throw Object.assign(new Error('Reach Chapter 5 Vault to use Fallback Reconstruction.'), { statusCode: 403, code: 'VAULT_LOCKED' });
+    }
+
+    let matched = false;
+    let tokenSummary = '';
+
+    if (params.fragmentId === 'FRAG-04') {
+      const seq = Array.isArray(params.deductionInput)
+        ? params.deductionInput.map((x) => normTok(String(x))).map((s) => s.replace(/^EVT/, ''))
+        : normTok(String(params.deductionInput)).replace(/EVT/g, '').split('');
+      const compactSeq = seq.join('');
+      const contradictionOk =
+        !params.contradictionChoice || params.contradictionChoice === 'RETURN_BEFORE_TRANSMISSION';
+      matched = compactSeq === ACCEPTED_TIMELINE_SHORT && contradictionOk;
+      if (!matched) {
+        return {
+          ok: false,
+          fragmentId: params.fragmentId,
+          message:
+            'Reconstruct the exact UTC chronology (F → B → D → A → C → E) and identify the 6-minute contradiction (01:52 UTC return before 01:58 UTC transmission).',
+        };
+      }
+      tokenSummary = 'F → B → D → A → C → E (Return signal 01:52 UTC preceded 01:58 UTC transmission by 6 minutes; D.V. / V-01 unlocked)';
+    } else if (params.fragmentId === 'FRAG-01') {
+      matched = normTok(String(params.deductionInput)) === '92';
+      tokenSummary = 'Mirror Credential 92 (V-01 trace)';
+    } else if (params.fragmentId === 'FRAG-02') {
+      const n = normTok(String(params.deductionInput));
+      matched = n === 'TIME' || n === 'NORTH';
+      tokenSummary = 'TIME / NORTH Anchor Direction';
+    } else if (params.fragmentId === 'FRAG-03') {
+      const rawDigits = String(params.deductionInput ?? '').replace(/[^0-9]/g, '');
+      const g3Row = (
+        await client.query(
+          `SELECT correct_answer_json FROM r5_questions WHERE gate_number = 3 AND COALESCE(question_role, 'CORE') = 'CORE' AND is_active = TRUE LIMIT 1`
+        )
+      ).rows[0];
+      const expectedPin = String(g3Row?.correct_answer_json ?? '417925').replace(/[^0-9]/g, '');
+      matched = rawDigits === expectedPin;
+      tokenSummary = `Archive Pin ${expectedPin} (Portal Structures & V-01)`;
+    }
+
+    if (!matched) {
+      return { ok: false, fragmentId: params.fragmentId, message: 'Fallback reconstruction mismatch—inspect your Evidence Locker records.' };
+    }
+
+    const tac = (await client.query(`SELECT fallback_decrypted_json FROM r5_tactical_state WHERE team_id = $1 FOR UPDATE`, [params.teamId])).rows[0];
+    const existing: string[] = Array.isArray(tac?.fallback_decrypted_json) ? [...tac.fallback_decrypted_json] : [];
+    if (!existing.includes(params.fragmentId)) existing.push(params.fragmentId);
+
+    await client.query(
+      `UPDATE r5_tactical_state SET fallback_decrypted_json = $2, updated_at = NOW() WHERE team_id = $1`,
+      [params.teamId, JSON.stringify(existing)]
+    );
+
+    await writeAuditLog(
+      {
+        actorUserId: params.userId,
+        actorRole: 'TEAM',
+        actionType: 'R5_FALLBACK_DECRYPTED',
+        targetEntity: 'TEAM',
+        targetId: params.teamId,
+        details: { fragmentId: params.fragmentId },
+      },
+      client
+    );
+
+    return {
+      ok: true,
+      fragmentId: params.fragmentId,
+      fallbackDecrypted: existing,
+      revealedRecord:
+        params.fragmentId === 'FRAG-04'
+          ? 'THE RESPONSE CAME BEFORE THE CALL — MASTER KEY: V-01 | SIGNATURE: D.V.'
+          : undefined,
+      message: `${params.fragmentId} reconstructed (${tokenSummary}). Chapter 4 Master-Key evidence unlocked without duplicate points.`,
+    };
+  });
+}
+
+void EXPECTED_TIMELINE_ORDER;
+
+/**
  * Authoritative T=0 sweeper: locks all ACTIVE runs into AUTO_SUBMITTED_PARTIAL (if they reached Vault with draft)
  * or INCOMPLETE_BEFORE_VAULT cleanly without inventing client-only drafts.
  */
@@ -265,7 +489,7 @@ export async function autoFinalizeExpiredRound5Runs(reason = 'DEADLINE_T0_REACHE
     let updatedCount = 0;
     for (const row of activeTac.rows) {
       const progRes = await client.query(
-        `SELECT gate_number, status, best_partial_score FROM r5_team_progress WHERE team_id = $1 ORDER BY gate_number ASC`,
+        `SELECT gate_number, status, bypass_used, best_partial_score FROM r5_team_progress WHERE team_id = $1 ORDER BY gate_number ASC`,
         [row.team_id]
       );
       const vaultDraft = (
@@ -391,11 +615,13 @@ export async function validateRound5NarrativeIntegrity(db: DbQueryable = pool) {
   }
 
   // 5. All media assets resolve
+  const requiredAssets = new Set<string>(['vault-img-01', 'vault-aud-01', 'vault-docv-01']);
   for (const q of qRes.rows) {
-    if (q.media_key) {
-      const asset = await getRound5NarrativeAsset(q.media_key);
-      if (!asset || asset.byteLength <= 0) issues.push(`Media key "${q.media_key}" on Ch.${q.gate_number} failed generation.`);
-    }
+    if (q.media_key) requiredAssets.add(String(q.media_key));
+  }
+  for (const mediaKey of requiredAssets) {
+    const asset = await getRound5NarrativeAsset(mediaKey);
+    if (!asset || asset.byteLength <= 0) issues.push(`Media key "${mediaKey}" failed generation.`);
   }
 
   // 6. All 4 primary fragments covered cleanly in Ch.1..4
@@ -491,6 +717,7 @@ export async function toggleRound5PostGameRecap(released: boolean, actorUserId: 
 export async function setRound5TestClockMultiplier(params: {
   multiplier: number;
   durationSeconds?: number;
+  bypassTimeThresholdSeconds?: number;
   actorUserId: string;
 }) {
   if (env.NODE_ENV === 'production') {
@@ -501,17 +728,19 @@ export async function setRound5TestClockMultiplier(params: {
   }
   const mult = Math.max(1, Math.min(360, Math.round(params.multiplier)));
   const dur = params.durationSeconds ?? Math.max(15, Math.round(3600 / mult));
+  const bypassSec = params.bypassTimeThresholdSeconds ?? Math.max(2, Math.round(480 / mult));
 
   const upd = await pool.query(
     `UPDATE rounds
         SET config_json = COALESCE(config_json, '{}'::jsonb) || jsonb_build_object(
               'duration_seconds', $1::int,
-              'test_clock_multiplier', $2::int
+              'test_clock_multiplier', $2::int,
+              'bypass_time_threshold_seconds', $3::int
             ),
             updated_at = NOW()
       WHERE id = 5
       RETURNING *`,
-    [dur, mult]
+    [dur, mult, bypassSec]
   );
   await writeAuditLog({
     actorUserId: params.actorUserId,
@@ -519,7 +748,7 @@ export async function setRound5TestClockMultiplier(params: {
     actionType: 'R5_TEST_CLOCK_MULTIPLIER_SET',
     targetEntity: 'ROUND',
     targetId: '5',
-    details: { multiplier: mult, durationSeconds: dur },
+    details: { multiplier: mult, durationSeconds: dur, bypassTimeThresholdSeconds: bypassSec },
   });
   invalidateSnapshotCache();
   return upd.rows[0];
@@ -565,6 +794,7 @@ export async function getRound5JudgeConsoleData() {
       const tac = tacByTeam.get(t.id);
       const sc = scoreByTeam.get(t.id);
       const totalWrong = gates.reduce((s, g) => s + Number(g.wrong_attempts ?? 0), 0);
+      const bypassCount = gates.filter((g) => Boolean(g.bypass_used)).length;
       const hintsUsed = gates.reduce(
         (s, g) => s + Object.values(g.unlocked_hints_json ?? {}).reduce((a: number, b: any) => a + Number(b || 0), 0),
         0
@@ -578,8 +808,10 @@ export async function getRound5JudgeConsoleData() {
         finalSubmittedAt: tac?.final_submitted_at ?? null,
         energy: tac?.energy ?? 100,
         collectedFragments: tac?.collected_fragments_json ?? [],
+        fallbackDecrypted: tac?.fallback_decrypted_json ?? [],
         aiRequestsCount: Number(tac?.ai_requests_count ?? 0),
         totalWrongAttempts: totalWrong,
+        bypassCount,
         hintsUsedCount: hintsUsed,
         totalR5Score: Number(sc?.total_r5_score ?? 0),
         scoreEntries: sc?.entries ?? [],

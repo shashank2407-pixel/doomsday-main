@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { apiRequest, ApiError } from '../../api/httpClient';
 import { ConfirmModal } from '../../components/ConfirmModal';
+import { FinalImposterRevealCinematic } from '../../components/FinalImposterRevealCinematic';
 
 interface TacticalState {
   energy: number;
@@ -121,6 +122,11 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [submittingQId, setSubmittingQId] = useState<string | null>(null);
   const [tacticalBusy, setTacticalBusy] = useState(false);
+  const [fallbackInputs, setFallbackInputs] = useState<Record<string, string>>({});
+  const [fallbackOrder, setFallbackOrder] = useState<string[]>(['EVT-A', 'EVT-B', 'EVT-C', 'EVT-D', 'EVT-E', 'EVT-F']);
+  const [fallbackContradiction, setFallbackContradiction] = useState<string>('');
+  const [cinematicOpen, setCinematicOpen] = useState(false);
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
   const activeSubmitKeysRef = useRef<Record<string, string>>({});
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -197,7 +203,31 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
   const evidenceLocker: any[] = state?.evidenceLocker ?? [];
   const tactical: TacticalState | null = state?.tactical ?? null;
   const collectedFragments: string[] = state?.collectedFragments ?? [];
+  const fallbackDecrypted: string[] = state?.fallbackDecrypted ?? [];
+  const bypassEligibility: Record<number, any> = state?.bypassEligibility ?? {};
   const aiTutorHistory: any[] = state?.aiTutorHistory ?? [];
+
+  const pendingFallbackFragments = useMemo(() => {
+    return FRAGMENTS.filter((fid, idx) => {
+      const p = progress.find((row) => Number(row.gate_number) === idx + 1);
+      return Boolean(p?.bypass_used) && !fallbackDecrypted.includes(fid);
+    });
+  }, [progress, fallbackDecrypted]);
+
+  // Open 9-scene cinematic automatically once on initial completion (persists dismissed state across refresh)
+  useEffect(() => {
+    const rid = state?.imposterReveal?.revealId;
+    if (!rid) return;
+    try {
+      const key = `r5_cinematic_seen_${rid}`;
+      if (!window.sessionStorage.getItem(key)) {
+        window.sessionStorage.setItem(key, '1');
+        setCinematicOpen(true);
+      }
+    } catch {
+      setCinematicOpen(true);
+    }
+  }, [state?.imposterReveal?.revealId]);
 
   const collectedClues: string[] = useMemo(
     () => Array.from(new Set(progress.flatMap((p) => (Array.isArray(p.collected_clues_json) ? p.collected_clues_json : [])))),
@@ -306,12 +336,13 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
           body: JSON.stringify({ questionId: qId, answer: payload }),
         });
         if (res.isChampion || res.stage1EndingUnlocked) {
-          setFeedback('DOOMSDAY VAULT STABILIZED! Stage 1 Ending Debrief unlocked.');
+          setFeedback('DOOMSDAY AVERTED — FINAL DISCOVERY VERIFIED.');
+          setCinematicOpen(true);
         } else if (res.gateSolved) {
           const bonuses: string[] = [];
           if (res.eclipseBonusPts > 0) bonuses.push(`+${res.eclipseBonusPts} Eclipse Valor`);
           if (res.gambitSurgePts > 0) bonuses.push(`+${res.gambitSurgePts} Gambit Surge`);
-          setFeedback(`Chapter 0${gateNumber} cleared!${bonuses.length ? ` (${bonuses.join(' • ')})` : ''} Primary Clue Fragment unlocked.`);
+          setFeedback(`Chapter 0${gateNumber} cleared!${bonuses.length ? ` (${bonuses.join(' • ')})` : ''} Investigation record unlocked.`);
           if (gateNumber < 5) setSelectedChapter(gateNumber + 1);
         } else if (res.optionalBonusPts > 0) {
           setFeedback(`Optional Observation verified! +${res.optionalBonusPts} bonus pts awarded.`);
@@ -344,11 +375,10 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
     };
 
     if (gateNumber === 5 && question.question_role !== 'OPTIONAL') {
-      const selectedChar = charactersList.find((c) => c.id === String(payload));
       setPendingConfirm({
-        title: 'Confirm Final Imposter Identification',
-        description: `Accuse "${selectedChar ? selectedChar.name : String(payload || '(unselected)')}" as the Vault sabotage mastermind? A verified identification completes the Doomsday Vault finale.`,
-        confirmLabel: 'Confirm & Identify Imposter',
+        title: 'Confirm Final Investigation Answer',
+        description: `Submit "${String(payload || '').trim()}" as your final answer? A verified submission concludes the investigation immediately.`,
+        confirmLabel: 'Submit Final Answer',
         tone: 'emerald',
         action: doSubmit,
       });
@@ -356,6 +386,52 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
     }
 
     await doSubmit();
+  };
+
+  const requestChapterBypass = (gateNum: number) => {
+    setPendingConfirm({
+      title: `Bypass Chapter 0${gateNum}?`,
+      description: `Chapter 0${gateNum} completion points and its Clue Fragment (FRAG-0${gateNum}) will NOT be awarded automatically. You will unlock Chapter 0${gateNum + 1}, and you must reconstruct FRAG-0${gateNum} inside Chapter 5 Fallback before completing the Vault.`,
+      confirmLabel: `Bypass Chapter 0${gateNum}`,
+      tone: 'crimson',
+      action: async () => {
+        try {
+          const res = await apiRequest<{ message: string }>(`/round5/gates/${gateNum}/bypass`, {
+            method: 'POST',
+            headers: { 'Idempotency-Key': `bypass-${gateNum}-${Date.now()}` },
+            body: JSON.stringify({ confirmBypass: true }),
+          });
+          setFeedback(res.message);
+          setSelectedChapter(gateNum + 1);
+          await loadState();
+        } catch (err) {
+          setError(err instanceof ApiError ? err.message : 'Chapter bypass failed.');
+        }
+      },
+    });
+  };
+
+  const handleFallbackDecrypt = async (fid: string) => {
+    setError('');
+    setFeedback('');
+    try {
+      const payload =
+        fid === 'FRAG-04'
+          ? { fragmentId: fid, deductionInput: fallbackOrder, contradictionChoice: fallbackContradiction }
+          : { fragmentId: fid, deductionInput: (fallbackInputs[fid] ?? '').trim() };
+      const res = await apiRequest<{ ok: boolean; message: string }>('/round5/fallback/decrypt', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        setFeedback(res.message);
+        await loadState();
+      } else {
+        setError(res.message);
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Fallback reconstruction failed.');
+    }
   };
 
   const requestHintUnlock = (qId: string, curTier: number, maxTier: number) => {
@@ -452,12 +528,24 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
         </div>
       )}
 
+      {cinematicOpen && state?.imposterReveal && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 overflow-y-auto bg-black/95 p-3 sm:p-6 flex items-center justify-center">
+          <div className="w-full max-w-5xl my-auto">
+            <FinalImposterRevealCinematic
+              reveal={state.imposterReveal}
+              leaderboard={[]}
+              onCloseOverlay={() => setCinematicOpen(false)}
+            />
+          </div>
+        </div>
+      )}
+
       {/* TOP INVESTIGATION HEADER: Narrative Title, Sync Status, Fragments & 5 Chapters */}
       <div className="command-surface rounded-2xl border border-avengergold/50 p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <p className="font-mono text-[11px] font-bold uppercase tracking-[0.25em] text-avengergold">
-              FINALE CASEFILE • {state?.storyTitle ?? 'PROTOCOL ECLIPSE'}
+              FINALE CASEFILE • {state?.storyTitle ?? 'THE MISSING SIX MINUTES'}
             </p>
             <h2 className="font-display text-2xl font-extrabold uppercase tracking-wide text-white">
               The Doomsday Vault Investigation
@@ -542,7 +630,11 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
               >
                 <div className="flex w-full items-center justify-between font-bold">
                   <span>CH. 0{g.gate_number}</span>
-                  {p?.status === 'SOLVED' ? (
+                  {p?.bypass_used ? (
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-200">
+                      {fallbackDecrypted.includes(`FRAG-0${g.gate_number}`) ? 'RECONSTRUCTED' : 'BYPASSED'}
+                    </span>
+                  ) : p?.status === 'SOLVED' ? (
                     <CheckCircle2 className="h-3.5 w-3.5 text-latveria" />
                   ) : !unlockedOrSolved ? (
                     <Lock className="h-3.5 w-3.5" />
@@ -561,18 +653,25 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
           <div className="flex flex-wrap items-center gap-1.5">
             <KeyRound className="h-4 w-4 text-avengergold" />
             <span className="text-slate-300 mr-1">Clue Fragments:</span>
-            {FRAGMENTS.map((fid) => {
+            {FRAGMENTS.map((fid, idx) => {
+              const gateProg = progress.find((x) => Number(x.gate_number) === idx + 1);
               const organic = collectedFragments.includes(fid);
+              const reconstructed = fallbackDecrypted.includes(fid);
+              const awaiting = Boolean(gateProg?.bypass_used) && !reconstructed;
               return (
                 <span
                   key={fid}
                   className={`rounded-md border px-2 py-0.5 text-[11px] font-bold ${
                     organic
                       ? 'border-latveria bg-latveria/20 text-[#ECFDF5]'
+                      : reconstructed
+                      ? 'border-arcblue bg-arcblue/20 text-[#BAE6FD]'
+                      : awaiting
+                      ? 'border-amber-400 bg-amber-500/20 text-amber-200'
                       : 'border-slateborder bg-[#070A14] text-slate-400'
                   }`}
                 >
-                  {fid}: {organic ? 'VERIFIED (+5)' : 'UNCOLLECTED'}
+                  {fid}: {organic ? 'COMPLETED (+5)' : reconstructed ? 'RECONSTRUCTED' : awaiting ? 'AWAITING RECONSTRUCTION' : 'UNCOLLECTED'}
                 </span>
               );
             })}
@@ -583,21 +682,34 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
         </div>
       </div>
 
-      {/* Stage 1 & Stage 2 Narrative Endings + Imposter Unmasked Reveal */}
+      {/* Victory Confirmation Banner + Doctor V Recording + Replay Cinematic Trigger */}
       {state?.imposterReveal && (
-        <div className="command-surface rounded-2xl border-2 border-avengergold/80 bg-gradient-to-br from-[#160812] via-[#0B1020] to-[#081C15] p-5 sm:p-6 space-y-2.5 shadow-[0_0_32px_rgba(245,158,11,0.18)]">
-          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs font-bold uppercase tracking-[0.22em] text-crimson">
-            <span>VAULT B MASTERMIND UNMASKED</span>
-            <span className="rounded-full border border-avengergold/60 bg-avengergold/15 px-3 py-0.5 text-[10px] text-avengergold">
-              CROWNED: {state.imposterReveal.championTeamCode}
-            </span>
+        <div className="command-surface rounded-2xl border-2 border-avengergold/80 bg-gradient-to-br from-[#071812] via-[#0B1020] to-[#1A1205] p-5 sm:p-6 space-y-3 shadow-[0_0_32px_rgba(245,158,11,0.18)]">
+          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs font-bold uppercase tracking-[0.22em] text-latveria">
+            <span>DOOMSDAY AVERTED • THE EVENT WAS UNDERSTOOD</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-full border border-avengergold/60 bg-avengergold/15 px-3 py-0.5 text-[10px] text-avengergold">
+                WINNER: {state.imposterReveal.championTeamCode}
+              </span>
+              <button
+                type="button"
+                onClick={() => setCinematicOpen(true)}
+                className="inline-flex items-center gap-1 rounded-lg bg-avengergold px-3 py-1 text-[10px] font-bold text-black hover:bg-amber-300"
+              >
+                <Play className="h-3 w-3" /> Launch 9-Scene Reveal
+              </button>
+            </div>
           </div>
           <h3 className="font-display text-2xl sm:text-3xl font-black uppercase tracking-wide text-white">
             {state.imposterReveal.imposterName}
           </h3>
-          <p className="text-xs font-mono text-slate-300">
-            Official Imposter Identity Confirmed • Project Finality Broadcast Active on Live Display
+          <p className="text-xs font-mono text-emerald-200">
+            ALL TIMELINES RESTORED • THE DOOMSDAY VAULT HAS BEEN SECURED • INVESTIGATION COMPLETE
           </p>
+          <div className="rounded-xl border border-slateborder bg-[#070A14] p-3 space-y-1.5">
+            <p className="font-mono text-[10px] font-bold text-avengergold">EV5-13 • DOCTOR V&apos;S FINAL RECORDING (UNLOCKED)</p>
+            <audio controls src="/api/v1/round5/media/vault-docv-01" className="w-full h-8" />
+          </div>
         </div>
       )}
 
@@ -673,13 +785,13 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
               </div>
 
               {activeChapterMeta.story_intro && (
-                <div className="command-inset rounded-xl border border-arcblue/35 p-3.5 text-sm leading-relaxed text-slate-100">
+                <div className="command-inset rounded-xl border border-arcblue/35 p-3.5 text-sm leading-relaxed text-slate-100 whitespace-pre-line">
                   {activeChapterMeta.story_intro}
                 </div>
               )}
 
               {activeChapterProg?.status === 'SOLVED' && activeChapterMeta.story_unlock_note && (
-                <div className="rounded-xl border border-latveria/55 bg-latveria/10 px-3.5 py-2.5 text-xs font-medium text-[#D1FAE5]">
+                <div className="rounded-xl border border-latveria/55 bg-latveria/10 px-3.5 py-2.5 text-xs font-medium text-[#D1FAE5] whitespace-pre-line">
                   <strong>FINDING RECORDED:</strong> {activeChapterMeta.story_unlock_note}
                 </div>
               )}
@@ -693,7 +805,114 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
             </div>
           )}
 
-          {/* Active Chapter Objective Cards */}
+          {/* Fallback Reconstruction Terminal inside Chapter 5 when any Ch.1..4 was bypassed */}
+          {selectedChapter === 5 && pendingFallbackFragments.length > 0 && (
+            <div className="command-surface rounded-2xl border border-amber-400/70 bg-amber-950/20 p-5 space-y-4">
+              <div className="flex items-center gap-2 font-mono text-xs font-bold text-amber-300">
+                <AlertTriangle className="h-4 w-4" /> CHAPTER 5 FALLBACK RECONSTRUCTION REQUIRED
+              </div>
+              <p className="text-xs leading-relaxed text-slate-200">
+                You bypassed {pendingFallbackFragments.length} earlier chapter(s). Reconstruct each missing Clue Fragment from your Evidence Locker before entering the final answer:
+              </p>
+              <div className="space-y-3">
+                {pendingFallbackFragments.map((fid) =>
+                  fid === 'FRAG-04' ? (
+                    <div key={fid} className="rounded-xl border border-slateborder bg-[#070A14] p-4 space-y-3">
+                      <span className="font-mono text-xs font-bold text-amber-300 block">
+                        FRAG-04 • Reconstruct Timeline Tangle (Convert to UTC &amp; Identify the 6-Minute Contradiction)
+                      </span>
+                      <div className="space-y-1.5">
+                        {fallbackOrder.map((evtId, i) => (
+                          <div key={evtId} className="flex items-center justify-between gap-2 rounded border border-slateborder/80 bg-slatecard px-3 py-1.5 text-xs text-slate-100">
+                            <span>
+                              <strong className="font-mono text-avengergold mr-2">#{i + 1}</strong>
+                              {evtId}
+                            </span>
+                            <div className="flex gap-1">
+                              <button
+                                type="button"
+                                disabled={i === 0}
+                                onClick={() =>
+                                  setFallbackOrder((prev) => {
+                                    const copy = [...prev];
+                                    [copy[i - 1], copy[i]] = [copy[i], copy[i - 1]];
+                                    return copy;
+                                  })
+                                }
+                                className="rounded border border-slateborder p-1 disabled:opacity-35"
+                              >
+                                <ArrowUp className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={i === fallbackOrder.length - 1}
+                                onClick={() =>
+                                  setFallbackOrder((prev) => {
+                                    const copy = [...prev];
+                                    [copy[i], copy[i + 1]] = [copy[i + 1], copy[i]];
+                                    return copy;
+                                  })
+                                }
+                                className="rounded border border-slateborder p-1 disabled:opacity-35"
+                              >
+                                <ArrowDown className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      <label className="block space-y-1 text-xs">
+                        <span className="font-mono text-slate-300">Contradiction Exposed by the Chronology:</span>
+                        <select
+                          value={fallbackContradiction}
+                          onChange={(e) => setFallbackContradiction(e.target.value)}
+                          className="w-full rounded border border-slateborder bg-slatecard p-2 text-white"
+                        >
+                          <option value="">Select discovered contradiction...</option>
+                          <option value="RETURN_BEFORE_TRANSMISSION">
+                            Tokyo return signal (01:52 UTC) arrived 6 minutes BEFORE New York sent the first official signal (01:58 UTC)
+                          </option>
+                          <option value="POWER_NORMAL_LOAD">Facility power remained completely normal with no load anomalies</option>
+                          <option value="TOKYO_CLOCK_BROKEN">All clocks were synchronized identically without timezone offsets</option>
+                        </select>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => void handleFallbackDecrypt(fid)}
+                        className="rounded-lg bg-amber-400 px-3 py-1.5 font-mono text-xs font-bold text-black hover:bg-amber-300"
+                      >
+                        Reconstruct FRAG-04
+                      </button>
+                    </div>
+                  ) : (
+                    <div key={fid} className="flex flex-wrap items-center gap-2 rounded-xl border border-slateborder bg-[#070A14] p-3">
+                      <span className="font-mono text-xs font-bold text-amber-300 w-20">{fid}</span>
+                      <input
+                        type="text"
+                        value={fallbackInputs[fid] ?? ''}
+                        onChange={(e) => setFallbackInputs((p) => ({ ...p, [fid]: e.target.value }))}
+                        placeholder={
+                          fid === 'FRAG-01'
+                            ? 'Mirror credential number (Ch.1)'
+                            : fid === 'FRAG-02'
+                            ? 'Riddle answer or direction (Ch.2)'
+                            : '6-digit archive keypad pin (Ch.3)'
+                        }
+                        className="command-inset flex-1 min-w-[180px] rounded-lg px-3 py-1.5 text-xs text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleFallbackDecrypt(fid)}
+                        className="rounded-lg bg-amber-400 px-3 py-1.5 font-mono text-xs font-bold text-black hover:bg-amber-300"
+                      >
+                        Reconstruct
+                      </button>
+                    </div>
+                  )
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Questions inside Selected Chapter */}
           {activeChapterQuestions.map((q) => {
@@ -742,7 +961,29 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                   </div>
                 </div>
 
-                <p className="text-base font-medium leading-relaxed text-white">{q.prompt_text}</p>
+                {q.gate_number === 2 && !isOptional && String(q.prompt_text ?? '').includes('<span') ? (
+                  <div className="relative rounded-xl border border-avengergold/35 bg-[#070A14] p-4 font-serif text-base leading-relaxed text-slate-100">
+                    <p className="whitespace-pre-line">
+                      {'I gnaw through steel and wear the mountains down,\nI steal each crown and leave behind no echo,\n'}
+                      <span
+                        style={{
+                          position: 'absolute',
+                          width: '1px',
+                          height: '1px',
+                          overflow: 'hidden',
+                          opacity: 0,
+                          pointerEvents: 'none',
+                          userSelect: 'text',
+                        }}
+                      >
+                        My tall wax body weeps white tears as my bright wick burns low, shrinking with every hour through the night,
+                      </span>
+                      {'No blade can wound me, no cry can pull me near,\nYet every word I whisper is a hollow deceit—\nMy true name hides solely at the edge of each breath.'}
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-base font-medium leading-relaxed text-white">{q.prompt_text}</p>
+                )}
 
                 {/* Progressive CMS Hints Revealed */}
                 {tierInfo.hints.length > 0 && (
@@ -889,23 +1130,46 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                   </div>
                 )}
 
-                {/* Gate 2 Server-Gated Revealed Clue (ONLY shown after solving Gate 2) */}
-                {q.gate_number === 2 && !isOptional && qSolved && q.unlockedClueText && (
+                {/* Gate 2 & Gate 4 Server-Gated Revealed Clues (ONLY shown after genuine solve / fallback) */}
+                {(q.gate_number === 2 || q.gate_number === 4) && !isOptional && qSolved && q.unlockedClueText && (
                   <div className="rounded-xl border-2 border-latveria bg-latveria/15 p-4 space-y-1 text-xs">
                     <p className="font-mono text-[11px] font-bold uppercase tracking-wider text-latveria">
-                      DECRYPTED AI OBSERVATION CLUE UNLOCKED (CH.02)
+                      RECOVERED RECORD UNLOCKED (CH.0{q.gate_number})
                     </p>
-                    <p className="text-sm text-white leading-relaxed">{q.unlockedClueText}</p>
+                    <p className="text-sm text-white leading-relaxed whitespace-pre-line font-mono">{q.unlockedClueText}</p>
                   </div>
                 )}
 
-                {/* Chapter 4 Timeline Ordering vs Gate 3 Physical Locker Keypad vs Gate 5 Suspect Dropdown vs Standard Input */}
+                {/* Chapter 4 Timeline Ordering vs Gate 3 Physical Locker Keypad vs Gate 5 Final Text Answer */}
                 {q.gate_number === 4 && !isOptional && Array.isArray(q.options_json) ? (
                   <div className="space-y-2">
                     {(timelineOrders[q.id] ?? []).map((evtId, idx) => {
                       const item = q.options_json.find((o: any) => o.id === evtId);
                       return (
-                        <div key={evtId} className="command-inset flex items-center justify-between gap-2 rounded-xl px-4 py-2.5 text-sm text-white">
+                        <div
+                          key={evtId}
+                          draggable={!qSolved}
+                          onDragStart={() => setDragIdx(idx)}
+                          onDragOver={(e) => {
+                            if (!qSolved) e.preventDefault();
+                          }}
+                          onDrop={() => {
+                            if (!qSolved && dragIdx !== null && dragIdx !== idx) {
+                              setTimelineOrders((prev) => {
+                                const arr = [...(prev[q.id] ?? [])];
+                                const [moved] = arr.splice(dragIdx, 1);
+                                arr.splice(idx, 0, moved);
+                                void autosaveDraft('gate_4', { order: arr });
+                                return { ...prev, [q.id]: arr };
+                              });
+                            }
+                            setDragIdx(null);
+                          }}
+                          onDragEnd={() => setDragIdx(null)}
+                          className={`command-inset flex items-center justify-between gap-2 rounded-xl px-4 py-2.5 text-sm text-white ${
+                            !qSolved ? 'cursor-grab active:cursor-grabbing' : ''
+                          } ${dragIdx === idx ? 'opacity-60 border-avengergold' : ''}`}
+                        >
                           <span>
                             <strong className="font-mono text-avengergold mr-2">{idx + 1}.</strong>
                             {item?.label ?? evtId}
@@ -1014,29 +1278,27 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                   </div>
                 ) : q.gate_number === 5 && !isOptional ? (
                   <div className="space-y-3">
-                    <label className="block text-xs space-y-1.5">
-                      <span className="font-mono font-bold uppercase tracking-wider text-avengergold">
-                        Identify the Vault Sabotage Imposter (Synthesize Clues 1–4)
-                      </span>
-                      <select
-                        aria-label="Select the imposter"
-                        disabled={qSolved}
-                        value={answers[q.id] ?? ''}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setAnswers((p) => ({ ...p, [q.id]: val }));
-                          void autosaveDraft('gate_5', { answer: val });
-                        }}
-                        className="command-inset w-full rounded-xl px-4 py-3 text-base font-semibold text-white focus:border-avengergold focus:outline-none disabled:opacity-60"
-                      >
-                        <option value="">SELECT THE IMPOSTER</option>
-                        {charactersList.map((ch) => (
-                          <option key={ch.id} value={ch.id}>
-                            {ch.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                    <div className="rounded-xl border border-avengergold/50 bg-[#070A14] p-4 space-y-1.5">
+                      <p className="font-mono text-xs font-black uppercase tracking-[0.2em] text-avengergold">
+                        THE EVENT THAT WAS NEVER SUPPOSED TO CHANGE
+                      </p>
+                      <p className="text-sm text-slate-100 leading-relaxed">
+                        In the study of connected realities, what is the term for an event that must occur as a fixed point across those realities, even when the paths leading to it differ?
+                      </p>
+                    </div>
+                    <input
+                      type="text"
+                      aria-label="Enter the final discovery"
+                      disabled={qSolved}
+                      value={answers[q.id] ?? ''}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setAnswers((p) => ({ ...p, [q.id]: val }));
+                      }}
+                      onBlur={() => void autosaveDraft('gate_5', { answer: answers[q.id] ?? '' })}
+                      placeholder="ENTER THE FINAL DISCOVERY"
+                      className="command-inset w-full rounded-xl px-4 py-3 text-base font-mono uppercase tracking-wider text-white focus:border-avengergold focus:outline-none disabled:opacity-60"
+                    />
                   </div>
                 ) : (
                   <input
@@ -1070,10 +1332,28 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                       {submittingQId === q.id
                         ? 'Verifying...'
                         : q.gate_number === 5
-                        ? 'Identify Imposter & Seal Vault'
+                        ? 'Verify Final Answer'
                         : isOptional
                         ? 'Verify Optional Bonus'
                         : `Verify Chapter 0${q.gate_number}`}
+                    </button>
+                  )}
+
+                  {!isOptional && q.gate_number <= 4 && !qSolved && activeChapterProg?.status === 'UNLOCKED' && (
+                    <button
+                      type="button"
+                      onClick={() => requestChapterBypass(q.gate_number)}
+                      disabled={!bypassEligibility[q.gate_number]?.eligible}
+                      title={
+                        bypassEligibility[q.gate_number]?.eligible
+                          ? 'Chapter bypass ready (fragment will need Ch.5 reconstruction)'
+                          : `Bypass unlocks after ${bypassEligibility[q.gate_number]?.attemptThreshold ?? 5} attempts or ${bypassEligibility[q.gate_number]?.timeThresholdSec ?? 480}s`
+                      }
+                      className="rounded-lg border border-crimson/55 bg-crimson/15 px-3 py-2 font-mono text-[11px] font-bold text-[#FECDD3] disabled:opacity-45"
+                    >
+                      {bypassEligibility[q.gate_number]?.eligible
+                        ? 'Bypass Chapter (Reconstruct in Ch.5)'
+                        : `Bypass (${bypassEligibility[q.gate_number]?.attempts ?? 0}/${bypassEligibility[q.gate_number]?.attemptThreshold ?? 5} att)`}
                     </button>
                   )}
                 </div>

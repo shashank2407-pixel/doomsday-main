@@ -63,7 +63,7 @@ export const Round5JudgeConsole: React.FC<{
             ROUND 5 • PROTOCOL ECLIPSE INSPECTION DESK
           </p>
           <h3 className="font-display text-lg font-extrabold text-white">
-            5-Chapter Investigation Progress, Fragments &amp; Audit Ledger
+            5-Chapter Investigation Progress, Fragments, Bypasses &amp; Audit Ledger
           </h3>
           <p className="text-xs text-slate-300">
             Progression is 100% deterministically server-graded; optional bonuses here are non-blocking, capped, and permanently audited.
@@ -104,6 +104,11 @@ export const Round5JudgeConsole: React.FC<{
                   <span className="rounded bg-arcblue/20 px-1.5 py-0.5 text-[#BAE6FD]">
                     Frags: {sq.collectedFragments.length}/4
                   </span>
+                  {Number(sq.bypassCount ?? 0) > 0 && (
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-200">
+                      Bypassed: {sq.bypassCount}
+                    </span>
+                  )}
                   <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">Hints: {sq.hintsUsedCount}</span>
                 </div>
               </button>
