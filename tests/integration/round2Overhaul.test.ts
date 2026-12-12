@@ -177,7 +177,7 @@ describe('Round 2 Overhaul — Multi-Stage Gauntlet, 12-Team Concurrency, CMS, J
       expect(ver.status).toBe(200);
     }
 
-    // Default CMS loads cleanly with 6 Live Ultron Breach stages totaling 100 pts inside 1800s window
+    // Default CMS loads cleanly with 6 hardcoded Live Ultron Breach stages totaling 100 pts inside 1800s window
     const cmsGet = await admin.agent.get('/api/v1/admin/round2/cms');
     expect(cmsGet.status).toBe(200);
     expect(cmsGet.body.settings.mode).toBe('ULTRON_BREACH_ONLY');
@@ -185,58 +185,20 @@ describe('Round 2 Overhaul — Multi-Stage Gauntlet, 12-Team Concurrency, CMS, J
     expect(cmsGet.body.settings.durationSeconds).toBe(1800);
     expect(cmsGet.body.validation.valid).toBe(true);
 
-    // Invalid CMS save (points mismatch) rejected when published=true
-    const badCfg = {
-      ...cmsGet.body.settings,
-      challengeCount: 6 as const,
-      maxTotalScore: 150, // mismatches sum of 10+15+15+20+20+20 = 100
-      published: true,
-      challenges: cmsGet.body.challenges,
-    };
-    const badSave = await admin.agent
-      .put('/api/v1/admin/round2/cms')
-      .set('X-CSRF-Token', admin.csrf)
-      .send(badCfg);
-    expect(badSave.status).toBe(400);
-    expect(badSave.body.error).toBe('INVALID_R2_CMS_CONFIG');
-
-    // Valid 3-stage configuration (10+15+15 = 40 pts) succeeds and previews cleanly
-    const valid3Cfg = {
-      ...cmsGet.body.settings,
-      challengeCount: 3 as const,
-      maxTotalScore: 40,
-      durationSeconds: 1800,
-      published: true,
-      challenges: cmsGet.body.challenges,
-    };
-    const save3 = await admin.agent
-      .put('/api/v1/admin/round2/cms')
-      .set('X-CSRF-Token', admin.csrf)
-      .send(valid3Cfg);
-    expect(save3.status).toBe(200);
-    expect(save3.body.settings.challengeCount).toBe(3);
-
-    const previewRes = await admin.agent.get('/api/v1/admin/round2/cms/preview');
-    expect(previewRes.status).toBe(200);
-    expect(previewRes.body.preview.challenges).toHaveLength(3);
-
-    // Restore 6-stage progressive Live Ultron Breach configuration (100 pts, 1800s)
-    const restore6 = await admin.agent
+    // Updating Round 2 duration / published preserves the 6 hardcoded stages
+    const saveWindow = await admin.agent
       .put('/api/v1/admin/round2/cms')
       .set('X-CSRF-Token', admin.csrf)
       .send({
-        ...cmsGet.body.settings,
-        mode: 'ULTRON_BREACH_ONLY',
-        challengeCount: 6,
-        maxTotalScore: 100,
         durationSeconds: 1800,
-        reviewSeconds: 0,
-        progressiveReveal: false,
-        allowAiInterrogation: false,
         published: true,
-        challenges: cmsGet.body.challenges,
       });
-    expect(restore6.status).toBe(200);
+    expect(saveWindow.status).toBe(200);
+    expect(saveWindow.body.settings.challengeCount).toBe(6);
+
+    const previewRes = await admin.agent.get('/api/v1/admin/round2/cms/preview');
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.body.preview.challenges).toHaveLength(6);
 
     // Non-admin team blocked from CMS endpoints (RBAC)
     const sq1 = await loginAs('r2sq01', 'TeamSecret#2026!');
@@ -385,9 +347,11 @@ describe('Round 2 Overhaul — Multi-Stage Gauntlet, 12-Team Concurrency, CMS, J
     expect(scoreRows.rows.some((r: any) => r.score_source === 'HUMAN_JUDGE')).toBe(false);
 
     const judge = await loginAs('r2o_judge', 'JudgeOneSecret#2026!');
-    const entriesRes = await judge.agent.get('/api/v1/round2/judge/entries');
-    expect(entriesRes.status).toBe(200);
-    expect(JSON.stringify(entriesRes.body)).not.toContain('AIzaSy');
+    const removedJudgeRes = await judge.agent.get('/api/v1/round2/judge/entries');
+    expect(removedJudgeRes.status).toBe(404);
+    const judgeStandings = await judge.agent.get('/api/v1/event/judge/round-standings/2');
+    expect(judgeStandings.status).toBe(200);
+    expect(JSON.stringify(judgeStandings.body)).not.toContain('AIzaSy');
   });
 
   it('Part 14.G Adversarial AI Security Suite: defends against all 14 prompt-injection, exfiltration, impersonation, roleplay & rubric-gaming attacks', async () => {

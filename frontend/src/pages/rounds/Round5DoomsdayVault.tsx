@@ -57,11 +57,11 @@ interface PendingConfirm {
 
 const FRAGMENTS = ['FRAG-01', 'FRAG-02', 'FRAG-03', 'FRAG-04'] as const;
 
-const KEYPAD_TONES: Record<string, number> = {
+const DEFAULT_KEYPAD_TONES: Record<string, number> = {
   '0': 293.66,
   '1': 329.63,
   '2': 369.99,
-  '3': 415.3,
+  '3': 415.30,
   '4': 466.16,
   '5': 523.25,
   '6': 587.33,
@@ -71,25 +71,28 @@ const KEYPAD_TONES: Record<string, number> = {
   OPEN: 1174.66,
 };
 
-function playKeypadTone(key: string) {
+function playKeypadTone(key: string, serverFreqMap?: Record<string, number>) {
   try {
     const AudioCtx = (window as any).AudioContext || (window as any).webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
-    const freq = KEYPAD_TONES[key] ?? 466.16;
+    const table = serverFreqMap && typeof serverFreqMap[key] === 'number' ? serverFreqMap : DEFAULT_KEYPAD_TONES;
+    const freq = table[key] ?? DEFAULT_KEYPAD_TONES['0'];
+    const dur = key === 'OPEN' ? 0.38 : 0.24;
     osc.type = 'sine';
     osc.frequency.setValueAtTime(freq, ctx.currentTime);
-    gain.gain.setValueAtTime(0.18, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + (key === 'OPEN' ? 0.35 : 0.18));
+    gain.gain.setValueAtTime(0.001, ctx.currentTime);
+    gain.gain.linearRampToValueAtTime(0.22, ctx.currentTime + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur);
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start();
-    osc.stop(ctx.currentTime + (key === 'OPEN' ? 0.36 : 0.2));
+    osc.stop(ctx.currentTime + dur + 0.02);
     window.setTimeout(() => {
       void ctx.close().catch(() => {});
-    }, 450);
+    }, 520);
   } catch {
     // WebAudio optional in headless/browser-restricted modes
   }
@@ -772,7 +775,7 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
             const oracleHint = revealedHints[q.id];
             const tierInfo = progressiveHints[q.id] ?? { tier: 0, maxTier: 0, hints: [] };
             const assetUrl = q.media_key
-              ? `/api/v1/round5/media/${q.media_key}`
+              ? `/api/v1/round5/media/${q.media_key}${state?.keypadAudioVersion && q.gate_number === 3 ? `?v=${encodeURIComponent(state.keypadAudioVersion)}` : ''}`
               : q.media_asset_id
               ? `/api/v1/media/private/${q.media_asset_id}`
               : null;
@@ -1051,7 +1054,7 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                               const nextVal = cur.slice(0, -1);
                               setAnswers((p) => ({ ...p, [q.id]: nextVal }));
                             } else {
-                              playKeypadTone(k);
+                              playKeypadTone(k, state?.keypadFrequencies);
                               if (cur.length < 6) {
                                 const nextVal = cur + k;
                                 setAnswers((p) => ({ ...p, [q.id]: nextVal }));
@@ -1073,7 +1076,7 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                         type="button"
                         disabled={submittingQId === q.id || (answers[q.id] ?? '').length !== 6}
                         onClick={() => {
-                          playKeypadTone('OPEN');
+                          playKeypadTone('OPEN', state?.keypadFrequencies);
                           void handleSubmit(3, q);
                         }}
                         className="w-full rounded-xl bg-latveria py-3 font-display text-base font-black uppercase tracking-widest text-[#04060B] shadow-[0_0_20px_rgba(16,185,129,0.25)] hover:bg-emerald-400 disabled:opacity-45"

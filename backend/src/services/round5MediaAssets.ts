@@ -28,6 +28,22 @@ export const R5_KEYPAD_DIGIT_FREQUENCIES: Record<string, number> = {
 };
 export const R5_KEYPAD_OPEN_FREQUENCY = 1174.66; // D6 confirmation chime
 
+/** Single authoritative keypad + audio sequence frequency specification ('0'..'9' + 'OPEN'). */
+export const R5_KEYPAD_AUDIO_SPEC: Record<string, number> = {
+  ...R5_KEYPAD_DIGIT_FREQUENCIES,
+  OPEN: R5_KEYPAD_OPEN_FREQUENCY,
+};
+
+export const R5_KEYPAD_WAV_TIMING = {
+  sampleRate: 16000,
+  startLeadSec: 0.35,
+  toneDurSec: 0.52,
+  gapDurSec: 0.24,
+  openPauseSec: 0.45,
+  openDurSec: 0.72,
+  tailPadSec: 0.35,
+} as const;
+
 const cachedAssets = new Map<string, GeneratedRound5Asset>();
 const inFlightAssets = new Map<string, Promise<GeneratedRound5Asset | null>>();
 
@@ -64,23 +80,27 @@ function buildFallbackAtriumSvg(): string {
 }
 
 /**
- * Generates an uncompressed 8kHz 16-bit mono WAV encoding a 6-digit telephone/locker keypad sequence
- * (one distinct harmonic tone per digit 0..9) followed by a 7th distinct high OPEN confirmation chime.
+ * Generates an uncompressed 16kHz 16-bit mono WAV encoding a 6-digit telephone/locker keypad sequence
+ * (pure fundamental sine wave per key using the exact same R5_KEYPAD_AUDIO_SPEC as the UI keypad)
+ * followed by a 7th pure-sine OPEN confirmation chime. Zero background hum or competing overtones.
  */
-function buildVaultBeaconWav(pinCode = '417925'): Buffer {
+export function buildVaultBeaconWav(pinCode = '417925'): Buffer {
   const digits = String(pinCode || '417925')
     .replace(/[^0-9]/g, '')
     .slice(0, 6)
     .padEnd(6, '0')
     .split('');
 
-  const sampleRate = 8000;
-  const toneDur = 0.52;
-  const gapDur = 0.24;
-  const startLead = 0.35;
-  const openPause = 0.45;
-  const openDur = 0.72;
-  const durationSec = startLead + digits.length * (toneDur + gapDur) + openPause + openDur + 0.35;
+  const {
+    sampleRate,
+    startLeadSec: startLead,
+    toneDurSec: toneDur,
+    gapDurSec: gapDur,
+    openPauseSec: openPause,
+    openDurSec: openDur,
+    tailPadSec,
+  } = R5_KEYPAD_WAV_TIMING;
+  const durationSec = startLead + digits.length * (toneDur + gapDur) + openPause + openDur + tailPadSec;
   const totalSamples = Math.floor(sampleRate * durationSec);
   const pcm = Buffer.alloc(totalSamples * 2);
 
@@ -90,7 +110,7 @@ function buildVaultBeaconWav(pinCode = '417925'): Buffer {
     segments.push({
       start: cursor,
       end: cursor + toneDur,
-      freq: R5_KEYPAD_DIGIT_FREQUENCIES[d] ?? 466.16,
+      freq: R5_KEYPAD_AUDIO_SPEC[d],
       isOpen: false,
     });
     cursor += toneDur + gapDur;
@@ -99,25 +119,24 @@ function buildVaultBeaconWav(pinCode = '417925'): Buffer {
   segments.push({
     start: cursor,
     end: cursor + openDur,
-    freq: R5_KEYPAD_OPEN_FREQUENCY,
+    freq: R5_KEYPAD_AUDIO_SPEC.OPEN,
     isOpen: true,
   });
 
   for (let i = 0; i < totalSamples; i++) {
     const t = i / sampleRate;
-    let sampleVal = Math.sin(2 * Math.PI * 140 * t) * 0.015; // subtle warm floor hum
+    let sampleVal = 0;
 
     for (const seg of segments) {
       if (t >= seg.start && t <= seg.end) {
         const localT = t - seg.start;
         const len = seg.end - seg.start;
-        const attack = Math.min(1, localT / 0.015);
-        const decay = Math.exp((seg.isOpen ? -2.2 : -3.0) * (localT / Math.max(0.05, len)));
-        const env = attack * decay * Math.min(1, (len - localT) / 0.02);
-        const tone = seg.isOpen
-          ? Math.sin(2 * Math.PI * seg.freq * t) * 0.50 + Math.sin(2 * Math.PI * (seg.freq * 1.25) * t) * 0.35
-          : Math.sin(2 * Math.PI * seg.freq * t) * 0.65 + Math.sin(2 * Math.PI * (seg.freq * 1.5) * t) * 0.14;
-        sampleVal += tone * env * 0.75;
+        const attack = Math.min(1, localT / 0.012);
+        const release = Math.min(1, (len - localT) / 0.018);
+        const decay = Math.exp((seg.isOpen ? -1.4 : -1.8) * (localT / Math.max(0.05, len)));
+        const env = attack * decay * release;
+        // Pure fundamental sine wave at exact R5_KEYPAD_AUDIO_SPEC frequency matching WebAudio keypad
+        sampleVal = Math.sin(2 * Math.PI * seg.freq * localT) * env * 0.72;
         break;
       }
     }
@@ -210,7 +229,7 @@ export async function getRound5NarrativeAsset(mediaKey: string): Promise<Generat
       sha256: crypto.createHash('sha256').update(wavBuffer).digest('hex'),
       byteLength: wavBuffer.byteLength,
       opaqueFilename: 'vault-aud-01.wav',
-      licenseNote: 'Programmatic 8kHz 16-bit mono 7-tone Locker Keypad WAV (6 digit tones + OPEN chime).',
+      licenseNote: 'Programmatic 16kHz 16-bit mono 7-tone Pure-Sine Locker Keypad WAV (exact match to keypad frequency table).',
     };
     cachedAssets.set(cacheKey, asset);
     return asset;

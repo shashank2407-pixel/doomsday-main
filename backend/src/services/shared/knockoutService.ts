@@ -1,6 +1,7 @@
 import { withTransaction } from '../../db/pool';
 import { writeAuditLog } from './auditService';
 import { sseHub } from './sseHubService';
+import { compareStandingsRows } from './scoringService';
 import { getPublicEventSnapshot, invalidateSnapshotCache } from './stateMachineService';
 import { clearSessionCache } from '../../middleware/authMiddleware';
 
@@ -27,21 +28,41 @@ export async function finalizeRoundKnockout(params: {
       throw Object.assign(new Error(`Round ${params.roundId} is already finalized.`), { statusCode: 409, code: 'ALREADY_FINALIZED' });
     }
 
+    // Reconcile any un-synced score_entries sums into round_participation before ranking
+    await client.query(
+      `INSERT INTO round_participation (round_id, team_id, computed_total_score)
+       SELECT $1, se.team_id, COALESCE(SUM(se.points_delta), 0)::numeric(8,2)
+         FROM score_entries se
+         JOIN teams t ON t.id = se.team_id
+        WHERE se.round_id = $1
+          AND t.status IN ('ACTIVE', 'FINALIST')
+          AND se.id NOT IN (SELECT supersedes_entry_id FROM score_entries WHERE supersedes_entry_id IS NOT NULL)
+        GROUP BY se.team_id
+       ON CONFLICT (round_id, team_id)
+       DO UPDATE SET computed_total_score = EXCLUDED.computed_total_score`,
+      [params.roundId]
+    );
+
     const standingsRes = await client.query(
-      `SELECT rp.team_id, rp.computed_total_score, rp.tie_break_metric_1, rp.tie_break_metric_2,
-              t.team_code, t.team_name, t.status AS team_status
-         FROM round_participation rp
-         JOIN teams t ON t.id = rp.team_id
-        WHERE rp.round_id = $1 AND t.status IN ('ACTIVE', 'FINALIST')
-        ORDER BY rp.computed_total_score DESC,
-                 rp.tie_break_metric_1 DESC,
-                 rp.tie_break_metric_2 DESC,
+      `SELECT t.id AS team_id,
+              COALESCE(rp.computed_total_score, 0)::float8 AS computed_total_score,
+              COALESCE(rp.tie_break_metric_1, 0)::float8 AS tie_break_metric_1,
+              COALESCE(rp.tie_break_metric_2, 0)::float8 AS tie_break_metric_2,
+              t.team_code,
+              t.team_name,
+              t.status AS team_status
+         FROM teams t
+         LEFT JOIN round_participation rp ON rp.team_id = t.id AND rp.round_id = $1
+        WHERE t.status IN ('ACTIVE', 'FINALIST')
+        ORDER BY COALESCE(rp.computed_total_score, 0) DESC,
+                 COALESCE(rp.tie_break_metric_1, 0) DESC,
+                 COALESCE(rp.tie_break_metric_2, 0) DESC,
                  t.team_code ASC`,
       [params.roundId]
     );
 
-    const standings = standingsRes.rows;
-    const survivorCount = Math.min(round.advancement_count, standings.length);
+    const standings = [...standingsRes.rows].sort(compareStandingsRows);
+    const survivorCount = Math.min(Number(round.advancement_count ?? 0), standings.length);
     const advancing: Array<{ teamId: string; teamCode: string; teamName: string; rank: number; score: number }> = [];
     const eliminated: Array<{ teamId: string; teamCode: string; teamName: string; rank: number; score: number }> = [];
 
@@ -49,13 +70,25 @@ export async function finalizeRoundKnockout(params: {
       const row = standings[idx];
       const rank = idx + 1;
       const isAdvancing = idx < survivorCount;
+      const numericScore = Number(row.computed_total_score ?? 0);
 
       await client.query(
-        `UPDATE round_participation
-            SET final_rank = $1,
-                eligibility_status = $2
-          WHERE round_id = $3 AND team_id = $4`,
-        [rank, isAdvancing ? 'ADVANCING' : 'ELIMINATED', params.roundId, row.team_id]
+        `INSERT INTO round_participation
+          (round_id, team_id, computed_total_score, tie_break_metric_1, tie_break_metric_2, final_rank, eligibility_status)
+         VALUES ($3, $4, $5, $6, $7, $1, $2)
+         ON CONFLICT (round_id, team_id)
+         DO UPDATE SET final_rank = EXCLUDED.final_rank,
+                       eligibility_status = EXCLUDED.eligibility_status,
+                       computed_total_score = COALESCE(round_participation.computed_total_score, EXCLUDED.computed_total_score)`,
+        [
+          rank,
+          isAdvancing ? 'ADVANCING' : 'ELIMINATED',
+          params.roundId,
+          row.team_id,
+          numericScore,
+          Number(row.tie_break_metric_1 ?? 0),
+          Number(row.tie_break_metric_2 ?? 0),
+        ]
       );
 
       if (!isAdvancing) {
@@ -72,7 +105,7 @@ export async function finalizeRoundKnockout(params: {
           teamCode: row.team_code,
           teamName: row.team_name,
           rank,
-          score: Number(row.computed_total_score),
+          score: numericScore,
         });
       } else {
         if (params.roundId === 4) {
@@ -83,7 +116,7 @@ export async function finalizeRoundKnockout(params: {
           teamCode: row.team_code,
           teamName: row.team_name,
           rank,
-          score: Number(row.computed_total_score),
+          score: numericScore,
         });
       }
     }

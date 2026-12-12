@@ -1371,7 +1371,9 @@ export const ProjectorDisplay: React.FC<{
               <div className="space-y-2.5">
                 {leaderboard.map((row, idx) => {
                   const cutoff = activeRound?.advancement_count ?? leaderboard.length;
-                  const isSafe = idx < cutoff;
+                  const isSafe =
+                    row.eligibility_status === 'ADVANCING' ||
+                    (row.eligibility_status !== 'ELIMINATED' && idx < cutoff);
                   return (
                     <div
                       key={row.team_id}
@@ -1386,7 +1388,7 @@ export const ProjectorDisplay: React.FC<{
                       }`}
                     >
                       <span className="font-mono font-bold text-white">
-                        <span className="text-avengergold mr-2">#{idx + 1}</span>
+                        <span className="text-avengergold mr-2">#{row.rank ?? idx + 1}</span>
                         {row.team_code} — {row.team_name}
                       </span>
                       <div className="flex items-center gap-4">
@@ -1399,7 +1401,9 @@ export const ProjectorDisplay: React.FC<{
                         >
                           {row.eligibility_status}
                         </span>
-                        <span className="font-mono text-2xl font-extrabold text-avengergold">{row.computed_total_score}</span>
+                        <span className="font-mono text-2xl font-extrabold text-avengergold">
+                          {Number(row.computed_total_score ?? 0)}
+                        </span>
                       </div>
                     </div>
                   );

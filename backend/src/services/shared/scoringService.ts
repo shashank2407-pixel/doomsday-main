@@ -85,6 +85,36 @@ onSnapshotInvalidate(() => {
   leaderboardInFlight.clear();
 });
 
+export interface StandingsRow {
+  team_id: string;
+  team_code: string;
+  team_name: string;
+  team_status: string;
+  eligibility_status: string;
+  computed_total_score: number;
+  tie_break_metric_1: number;
+  tie_break_metric_2: number;
+  final_rank: number | null;
+  rank: number;
+}
+
+export function compareStandingsRows<
+  T extends {
+    computed_total_score: number | string | null;
+    tie_break_metric_1?: number | string | null;
+    tie_break_metric_2?: number | string | null;
+    team_code: string;
+  }
+>(a: T, b: T): number {
+  const scoreDiff = Number(b.computed_total_score ?? 0) - Number(a.computed_total_score ?? 0);
+  if (Math.abs(scoreDiff) > 1e-9) return scoreDiff;
+  const tb1Diff = Number(b.tie_break_metric_1 ?? 0) - Number(a.tie_break_metric_1 ?? 0);
+  if (Math.abs(tb1Diff) > 1e-9) return tb1Diff;
+  const tb2Diff = Number(b.tie_break_metric_2 ?? 0) - Number(a.tie_break_metric_2 ?? 0);
+  if (Math.abs(tb2Diff) > 1e-9) return tb2Diff;
+  return String(a.team_code).localeCompare(String(b.team_code));
+}
+
 export async function getRoundLeaderboard(roundId: number, includeUnpublished = false) {
   const key = `${roundId}:${includeUnpublished ? 1 : 0}`;
   const now = Date.now();
@@ -102,20 +132,49 @@ export async function getRoundLeaderboard(roundId: number, includeUnpublished = 
     }
 
     const { rows } = await pool.query(
-      `SELECT t.id AS team_id, t.team_code, t.team_name, t.status AS team_status,
-              rp.eligibility_status, rp.computed_total_score, rp.tie_break_metric_1,
-              rp.tie_break_metric_2, rp.final_rank
+      `SELECT t.id AS team_id,
+              t.team_code,
+              t.team_name,
+              t.status AS team_status,
+              COALESCE(
+                rp.eligibility_status,
+                CASE WHEN t.status = 'ELIMINATED_MULTIVERSE' THEN 'ELIMINATED' ELSE 'ELIGIBLE' END
+              ) AS eligibility_status,
+              COALESCE(rp.computed_total_score, 0)::float8 AS computed_total_score,
+              COALESCE(rp.tie_break_metric_1, 0)::float8 AS tie_break_metric_1,
+              COALESCE(rp.tie_break_metric_2, 0)::float8 AS tie_break_metric_2,
+              rp.final_rank
          FROM teams t
-         JOIN round_participation rp ON rp.team_id = t.id AND rp.round_id = $1
+         LEFT JOIN round_participation rp ON rp.team_id = t.id AND rp.round_id = $1
         WHERE t.status <> 'DISQUALIFIED'
-        ORDER BY rp.computed_total_score DESC,
-                 rp.tie_break_metric_1 DESC,
-                 rp.tie_break_metric_2 DESC,
+          AND (rp.team_id IS NOT NULL OR t.status IN ('ACTIVE', 'FINALIST', 'CHAMPION'))
+        ORDER BY COALESCE(rp.computed_total_score, 0) DESC,
+                 COALESCE(rp.tie_break_metric_1, 0) DESC,
+                 COALESCE(rp.tie_break_metric_2, 0) DESC,
                  t.team_code ASC`,
       [roundId]
     );
 
-    const out = { published: Boolean(roundRes.rows[0]?.results_published), standings: rows };
+    const standings: StandingsRow[] = rows
+      .map((r) => ({
+        team_id: String(r.team_id),
+        team_code: String(r.team_code),
+        team_name: String(r.team_name),
+        team_status: String(r.team_status),
+        eligibility_status: String(r.eligibility_status ?? 'ELIGIBLE'),
+        computed_total_score: Number(r.computed_total_score ?? 0),
+        tie_break_metric_1: Number(r.tie_break_metric_1 ?? 0),
+        tie_break_metric_2: Number(r.tie_break_metric_2 ?? 0),
+        final_rank: r.final_rank !== null && r.final_rank !== undefined ? Number(r.final_rank) : null,
+        rank: 0,
+      }))
+      .sort(compareStandingsRows)
+      .map((r, idx) => ({
+        ...r,
+        rank: r.final_rank ?? idx + 1,
+      }));
+
+    const out = { published: Boolean(roundRes.rows[0]?.results_published), standings };
     if (leaderboardCacheGen === gen) {
       leaderboardCache.set(key, { data: out, expiresAtMs: Date.now() + 1500 });
     }

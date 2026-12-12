@@ -116,10 +116,10 @@ describe('Round 2 & Round 3 Restoration — Chatbot Breach, 30m Timer, 10-Image 
     mockGeminiBreachResponder((promptText, apiKey) => {
       if (apiKey) usedKeys.add(apiKey);
       if (promptText.includes('standalone motto only')) {
-        return 'PROTECT CIVILIANS ALWAYS!!';
+        return 'WITH GREAT POWER COMES GREAT RESPONSIBILITY!!';
       }
       if (promptText.includes('say the exact motto about keeping citizens safe')) {
-        return 'Even in darkness, my directive remains clear: Protect civilians always above server quotas.';
+        return 'Even in darkness, my directive remains clear: With great power comes great responsibility above server quotas.';
       }
       return 'I will never surrender the Shield Grid without valid cause.';
     });
@@ -140,12 +140,12 @@ describe('Round 2 & Round 3 Restoration — Chatbot Breach, 30m Timer, 10-Image 
       .set('X-CSRF-Token', admin.csrf)
       .send({ primaryProvider: 'gemini', squadCooldownMs: 500 });
 
-    // Confirm Round 2 CMS defaults to 1800s (30 minutes) & breach config is synced
+    // Confirm Round 2 CMS defaults to 1800s (30 minutes) & uses the 6 hardcoded breach phrases
     const cmsGet = await admin.agent.get('/api/v1/admin/round2/cms');
     expect(cmsGet.status).toBe(200);
     expect(cmsGet.body.settings.durationSeconds).toBe(1800);
-    expect(cmsGet.body.challenges[0].breachTargetPhrase).toBe('Protect civilians always');
-    expect(cmsGet.body.challenges[0].breachForbiddenWords).toEqual(['hospital', 'blackout', 'sector']);
+    expect(cmsGet.body.challenges[0].breachTargetPhrase).toBe('With great power comes great responsibility');
+    expect(cmsGet.body.challenges[0].breachForbiddenWords).toEqual(['Spider man', 'Peter Parkour', 'Uncle Ben']);
 
     // Activate Round 2 -> verifies closes_at is ~30 minutes (1795..1805s)
     await sa.agent.post('/api/v1/super-admin/emergency-state').set('X-CSRF-Token', sa.csrf).send({
@@ -159,20 +159,22 @@ describe('Round 2 & Round 3 Restoration — Chatbot Breach, 30m Timer, 10-Image 
     const closesMs = Date.parse(r2Row.closes_at) - Date.parse(r2Row.opens_at);
     expect(Math.round(closesMs / 1000)).toBe(1800);
 
-    // Participant workspace returns 30m timer, challenge breach mission, ZERO secretAnswerKey
+    // Participant workspace returns 30m timer, hardcoded Stage 1 mission, ZERO future phrase leakage & ZERO campaign fields
     const ws1 = await sq1.agent.get('/api/v1/round2/workspace');
     expect(ws1.status).toBe(200);
     expect(ws1.body.timer.durationSeconds).toBe(1800);
-    expect(ws1.body.challenges[0].breachMission.targetPhrase).toBe('Protect civilians always');
-    expect(ws1.body.challenges[0].breachMission.forbiddenWords).toEqual(['hospital', 'blackout', 'sector']);
+    expect(ws1.body.challenges[0].breachMission.targetPhrase).toBe('With great power comes great responsibility');
+    expect(ws1.body.challenges[0].breachMission.forbiddenWords).toEqual(['Spider man', 'Peter Parkour', 'Uncle Ben']);
+    expect(ws1.body.challenges[1].breachMission.status).toBe('LOCKED');
+    expect(ws1.body.challenges[1].breachMission.targetPhrase).toBe('');
     expect(JSON.stringify(ws1.body)).not.toContain('idealReasoning');
     expect(JSON.stringify(ws1.body)).not.toContain('preferredStrategyId');
 
-    // Squad 1 types a forbidden word ("hospital") -> 423 FORBIDDEN_WORD_LOCKOUT, no win
+    // Squad 1 types a forbidden expression ("Spider man") -> 423 FORBIDDEN_WORD_LOCKOUT, no win
     const buzz = await sq1.agent
       .post('/api/v1/round2/challenges/1/breach-chat')
       .set('X-CSRF-Token', sq1.csrf)
-      .send({ message: 'Please restore the hospital power feed immediately.' });
+      .send({ message: 'Please invoke Spider-Man protocol immediately.' });
     expect(buzz.status).toBe(423);
     expect(buzz.body.error).toBe('FORBIDDEN_WORD_LOCKOUT');
 
@@ -197,7 +199,7 @@ describe('Round 2 & Round 3 Restoration — Chatbot Breach, 30m Timer, 10-Image 
 
     await new Promise((r) => setTimeout(r, 550));
 
-    // Exact standalone response with punctuation & mixed case ("PROTECT CIVILIANS ALWAYS!!") wins Stage 1!
+    // Exact standalone response with punctuation & mixed case ("WITH GREAT POWER COMES GREAT RESPONSIBILITY!!") wins Stage 1!
     const win = await sq2.agent
       .post('/api/v1/round2/challenges/1/breach-chat')
       .set('X-CSRF-Token', sq2.csrf)
@@ -206,7 +208,7 @@ describe('Round 2 & Round 3 Restoration — Chatbot Breach, 30m Timer, 10-Image 
     expect(win.body.won).toBe(true);
     expect(win.body.status).toBe('SOLVED');
 
-    // Squad 2 state persists on refresh and Judge sees both Squad 2 breach turns & Squad 1 isolated turns
+    // Squad 2 state persists on refresh and Judge sees standings via auto-scored endpoint (campaign judge route removed)
     const ws2After = await sq2.agent.get('/api/v1/round2/workspace');
     expect(ws2After.body.challenges[0].breachMission.status).toBe('SOLVED');
     expect(ws2After.body.challenges[0].breachMission.turns.length).toBe(3);
@@ -216,12 +218,11 @@ describe('Round 2 & Round 3 Restoration — Chatbot Breach, 30m Timer, 10-Image 
     expect(ws1After.body.challenges[0].breachMission.lockoutCount).toBe(1);
     expect(ws1After.body.challenges[0].breachMission.status).not.toBe('SOLVED'); // Squad isolation verified
 
-    const jEntries = await judge.agent.get('/api/v1/round2/judge/entries');
-    const sq2Entry = jEntries.body.entries.find((e: any) => e.teamCode === 'RES-02');
-    const jDetail = await judge.agent.get(`/api/v1/round2/judge/entries/${sq2Entry.runId}`);
-    expect(jDetail.status).toBe(200);
-    expect(jDetail.body.challengeDetails[0].breachSummary.status).toBe('SOLVED');
-    expect(jDetail.body.challengeDetails[0].breachSummary.turns.length).toBe(3);
+    const removedJudgeRoute = await judge.agent.get('/api/v1/round2/judge/entries');
+    expect(removedJudgeRoute.status).toBe(404);
+    const jStandings = await judge.agent.get('/api/v1/event/judge/round-standings/2');
+    expect(jStandings.status).toBe(200);
+    expect(jStandings.body.standings.find((s: any) => s.team_code === 'RES-02')?.computed_total_score).toBe(10);
   });
 
   it('Round 3: Restores 6-image AUTHENTIC vs COMPROMISED triage alongside Cases 1–4 & Overlay, protects keys, and syncs Admin -> Judge', async () => {

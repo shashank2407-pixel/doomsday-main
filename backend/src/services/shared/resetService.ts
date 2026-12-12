@@ -65,12 +65,9 @@ export async function deleteTeamAccount(teamId: string, actorUserId: string, act
     await client.query(`DELETE FROM r1_ai_jobs WHERE submission_id IN (SELECT id FROM r1_submissions WHERE team_id = $1)`, [teamId]);
     await client.query(`DELETE FROM r1_submissions WHERE team_id = $1`, [teamId]);
 
-    // Round 2 complete cleanup (both legacy batch chat & multi-stage gauntlet + score references)
-    await execIfTable(client, 'r2_judge_score_audits', `DELETE FROM r2_judge_score_audits WHERE run_id IN (SELECT id FROM r2_team_runs WHERE team_id = $1)`, [teamId]);
-    await execIfTable(client, 'r2_judge_evaluations', `DELETE FROM r2_judge_evaluations WHERE run_id IN (SELECT id FROM r2_team_runs WHERE team_id = $1)`, [teamId]);
-    await execIfTable(client, 'r2_ai_evaluations', `DELETE FROM r2_ai_evaluations WHERE run_id IN (SELECT id FROM r2_team_runs WHERE team_id = $1)`, [teamId]);
-    await execIfTable(client, 'r2_challenge_ai_turns', `DELETE FROM r2_challenge_ai_turns WHERE team_id = $1`, [teamId]);
-    await execIfTable(client, 'r2_challenge_responses', `DELETE FROM r2_challenge_responses WHERE team_id = $1`, [teamId]);
+    // Round 2 complete cleanup (breach gauntlet + cohort chat)
+    await execIfTable(client, 'r2_challenge_breach_turns', `DELETE FROM r2_challenge_breach_turns WHERE team_id = $1`, [teamId]);
+    await execIfTable(client, 'r2_challenge_breach_states', `DELETE FROM r2_challenge_breach_states WHERE team_id = $1`, [teamId]);
     await execIfTable(client, 'r2_team_runs', `DELETE FROM r2_team_runs WHERE team_id = $1`, [teamId]);
     await client.query(`DELETE FROM r2_chat_messages WHERE session_id IN (SELECT id FROM r2_chat_sessions WHERE team_id = $1)`, [teamId]);
     await client.query(`DELETE FROM r2_chat_sessions WHERE team_id = $1`, [teamId]);
@@ -235,11 +232,8 @@ export async function resetEventData(input: ResetEventInput) {
     await client.query(`DO $$ BEGIN DELETE FROM r1_generations; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
     await client.query(`DO $$ BEGIN DELETE FROM r1_generation_sessions; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
 
-    await client.query(`DO $$ BEGIN DELETE FROM r2_judge_score_audits; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
-    await client.query(`DO $$ BEGIN DELETE FROM r2_judge_evaluations; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
-    await client.query(`DO $$ BEGIN DELETE FROM r2_ai_evaluations; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
-    await client.query(`DO $$ BEGIN DELETE FROM r2_challenge_ai_turns; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
-    await client.query(`DO $$ BEGIN DELETE FROM r2_challenge_responses; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN DELETE FROM r2_challenge_breach_turns; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
+    await client.query(`DO $$ BEGIN DELETE FROM r2_challenge_breach_states; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
     await client.query(`DO $$ BEGIN DELETE FROM r2_team_runs; EXCEPTION WHEN undefined_table THEN NULL; END $$`);
     await client.query(`DELETE FROM r2_chat_messages`);
     await client.query(`DELETE FROM r2_chat_sessions`);

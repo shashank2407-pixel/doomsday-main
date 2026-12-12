@@ -3,6 +3,7 @@ import { PoolClient } from 'pg';
 import { DbQueryable, pool, withTransaction } from '../db/pool';
 import { writeAuditLog } from './shared/auditService';
 import { sseHub } from './shared/sseHubService';
+import { R5_KEYPAD_AUDIO_SPEC } from './round5MediaAssets';
 import { appendScoreEntry } from './shared/scoringService';
 import { assertRoundActiveAndUnpaused, getPublicEventSnapshot, invalidateSnapshotCache, onSnapshotInvalidate } from './shared/stateMachineService';
 import {
@@ -386,6 +387,9 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
     progress: progressRes.rows,
     questions: visibleQuestions,
     revealedHints,
+    keypadFrequencies: R5_KEYPAD_AUDIO_SPEC,
+    keypadWaveform: 'sine' as const,
+    keypadAudioVersion: 'pure-sine-v2',
     ...overhaulData,
     tactical: {
       energy: tactical?.energy ?? 100,
