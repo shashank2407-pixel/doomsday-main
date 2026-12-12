@@ -252,6 +252,7 @@ export async function getBlindRound1EntriesForJudge(judgeUserId: string) {
 export async function submitRound1JudgeScore(params: {
   submissionId: string;
   judgeUserId: string;
+  slotNumber?: number;
   scoreSubject: number;
   scoreComposition: number;
   scoreSpatial: number;
@@ -261,10 +262,14 @@ export async function submitRound1JudgeScore(params: {
   judgeNotes?: string;
   lockScore?: boolean;
 }) {
+  const slotNum = Number.isInteger(params.slotNumber) && Number(params.slotNumber) >= 0 && Number(params.slotNumber) <= 6
+    ? Number(params.slotNumber)
+    : 0;
+
   const saved = await withTransaction(async (client) => {
     const existing = await client.query(
-      `SELECT is_locked FROM r1_judge_scores WHERE submission_id = $1 AND judge_user_id = $2 FOR UPDATE`,
-      [params.submissionId, params.judgeUserId]
+      `SELECT is_locked FROM r1_judge_scores WHERE submission_id = $1 AND judge_user_id = $2 AND slot_number = $3 FOR UPDATE`,
+      [params.submissionId, params.judgeUserId, slotNum]
     );
     if (existing.rows[0]?.is_locked) {
       throw Object.assign(new Error('This blind score is already locked and cannot be overwritten.'), {
@@ -275,10 +280,10 @@ export async function submitRound1JudgeScore(params: {
 
     const res = await client.query(
       `INSERT INTO r1_judge_scores
-        (submission_id, judge_user_id, score_subject, score_composition, score_spatial,
+        (submission_id, judge_user_id, slot_number, score_subject, score_composition, score_spatial,
          score_color_lighting, score_background, score_fine_details, judge_notes, is_locked, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
-       ON CONFLICT (submission_id, judge_user_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
+       ON CONFLICT (submission_id, judge_user_id, slot_number)
        DO UPDATE SET
          score_subject = EXCLUDED.score_subject,
          score_composition = EXCLUDED.score_composition,
@@ -293,6 +298,7 @@ export async function submitRound1JudgeScore(params: {
       [
         params.submissionId,
         params.judgeUserId,
+        slotNum,
         params.scoreSubject,
         params.scoreComposition,
         params.scoreSpatial,
@@ -326,15 +332,38 @@ async function syncSubmissionRound1Score(submissionId: string, actorUserId: stri
     .catch(() => {})
     .then(async () => {
       const res = await pool.query(
-        `SELECT s.id AS submission_id, s.team_id,
-                COALESCE(AVG(js.total_score), 0)::numeric(6,2) AS avg_total,
-                COALESCE(AVG(js.score_subject), 0)::numeric(6,2) AS avg_subject,
-                COALESCE(AVG(js.score_composition), 0)::numeric(6,2) AS avg_composition,
-                COALESCE(AVG(js.score_spatial), 0)::numeric(6,2) AS avg_spatial
+        `WITH slot_avgs AS (
+           SELECT submission_id,
+                  slot_number,
+                  AVG(total_score)::numeric AS slot_avg_total,
+                  AVG(score_subject)::numeric AS slot_avg_subject,
+                  AVG(score_composition)::numeric AS slot_avg_composition,
+                  AVG(score_spatial)::numeric AS slot_avg_spatial
+             FROM r1_judge_scores
+            WHERE submission_id = $1
+            GROUP BY submission_id, slot_number
+         ),
+         slot_summary AS (
+           SELECT submission_id,
+                  CASE
+                    WHEN COUNT(*) FILTER (WHERE slot_number BETWEEN 1 AND 6) > 0
+                      THEN ROUND((SUM(slot_avg_total) FILTER (WHERE slot_number BETWEEN 1 AND 6) / 6.0)::numeric, 2)
+                    ELSE ROUND(COALESCE(AVG(slot_avg_total), 0)::numeric, 2)
+                  END AS avg_total,
+                  ROUND(COALESCE(AVG(slot_avg_subject), 0)::numeric, 2) AS avg_subject,
+                  ROUND(COALESCE(AVG(slot_avg_composition), 0)::numeric, 2) AS avg_composition,
+                  ROUND(COALESCE(AVG(slot_avg_spatial), 0)::numeric, 2) AS avg_spatial
+             FROM slot_avgs
+            GROUP BY submission_id
+         )
+         SELECT s.id AS submission_id, s.team_id,
+                COALESCE(ss.avg_total, 0)::numeric(6,2) AS avg_total,
+                COALESCE(ss.avg_subject, 0)::numeric(6,2) AS avg_subject,
+                COALESCE(ss.avg_composition, 0)::numeric(6,2) AS avg_composition,
+                COALESCE(ss.avg_spatial, 0)::numeric(6,2) AS avg_spatial
            FROM r1_submissions s
-           LEFT JOIN r1_judge_scores js ON js.submission_id = s.id
-          WHERE s.id = $1 AND s.status = 'LOCKED'
-          GROUP BY s.id, s.team_id`,
+           LEFT JOIN slot_summary ss ON ss.submission_id = s.id
+          WHERE s.id = $1 AND s.status = 'LOCKED'`,
         [submissionId]
       );
       if (res.rows.length === 0) return;
@@ -372,18 +401,44 @@ async function syncSubmissionRound1Score(submissionId: string, actorUserId: stri
 
 export async function aggregateRound1Scores(actorUserId: string) {
   const rows = await pool.query(
-    `SELECT s.id AS submission_id, s.team_id, s.blind_alias,
+    `WITH slot_avgs AS (
+       SELECT submission_id,
+              slot_number,
+              AVG(total_score)::numeric AS slot_avg_total,
+              AVG(score_subject)::numeric AS slot_avg_subject,
+              AVG(score_composition)::numeric AS slot_avg_composition,
+              AVG(score_spatial)::numeric AS slot_avg_spatial,
+              AVG(score_color_lighting)::numeric AS slot_avg_color
+         FROM r1_judge_scores
+        GROUP BY submission_id, slot_number
+     ),
+     slot_summary AS (
+       SELECT submission_id,
+              CASE
+                WHEN COUNT(*) FILTER (WHERE slot_number BETWEEN 1 AND 6) > 0
+                  THEN ROUND((SUM(slot_avg_total) FILTER (WHERE slot_number BETWEEN 1 AND 6) / 6.0)::numeric, 2)
+                ELSE ROUND(COALESCE(AVG(slot_avg_total), 0)::numeric, 2)
+              END AS avg_total,
+              ROUND(COALESCE(AVG(slot_avg_subject), 0)::numeric, 2) AS avg_subject,
+              ROUND(COALESCE(AVG(slot_avg_composition), 0)::numeric, 2) AS avg_composition,
+              ROUND(COALESCE(AVG(slot_avg_spatial), 0)::numeric, 2) AS avg_spatial,
+              ROUND(COALESCE(AVG(slot_avg_color), 0)::numeric, 2) AS avg_color
+         FROM slot_avgs
+        GROUP BY submission_id
+     )
+     SELECT s.id AS submission_id, s.team_id, s.blind_alias,
             COUNT(js.id)::int AS judge_count,
-            COALESCE(AVG(js.total_score), 0)::numeric(6,2) AS avg_total,
+            COALESCE(ss.avg_total, 0)::numeric(6,2) AS avg_total,
             COALESCE(MAX(js.total_score) - MIN(js.total_score), 0)::numeric(6,2) AS spread,
-            COALESCE(AVG(js.score_subject), 0)::numeric(6,2) AS avg_subject,
-            COALESCE(AVG(js.score_composition), 0)::numeric(6,2) AS avg_composition,
-            COALESCE(AVG(js.score_spatial), 0)::numeric(6,2) AS avg_spatial,
-            COALESCE(AVG(js.score_color_lighting), 0)::numeric(6,2) AS avg_color
+            COALESCE(ss.avg_subject, 0)::numeric(6,2) AS avg_subject,
+            COALESCE(ss.avg_composition, 0)::numeric(6,2) AS avg_composition,
+            COALESCE(ss.avg_spatial, 0)::numeric(6,2) AS avg_spatial,
+            COALESCE(ss.avg_color, 0)::numeric(6,2) AS avg_color
        FROM r1_submissions s
        LEFT JOIN r1_judge_scores js ON js.submission_id = s.id
+       LEFT JOIN slot_summary ss ON ss.submission_id = s.id
       WHERE s.status = 'LOCKED'
-      GROUP BY s.id, s.team_id, s.blind_alias`
+      GROUP BY s.id, s.team_id, s.blind_alias, ss.avg_total, ss.avg_subject, ss.avg_composition, ss.avg_spatial, ss.avg_color`
   );
 
   const discrepancies: string[] = [];

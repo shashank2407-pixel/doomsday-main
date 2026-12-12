@@ -88,7 +88,7 @@ export const Round3CmsPanel: React.FC<{ onNotice: (m: string) => void; onError: 
           <h3 className="font-display text-sm font-bold text-purple-300">
             Round 3 — Avengers Intelligence Bureau CMS &amp; Publishing Validation
           </h3>
-          <p className="text-slate-300">5 Connected Forensic Cases • Strict cutoff `server_received_at &lt;= round_closes_at` (zero grace period).</p>
+          <p className="text-slate-300">6-Image Classification + Cases 1–4 Digital Forensics (Case 1 Judge + Cases 2–4 Auto) • Strict cutoff `server_received_at &lt;= round_closes_at`.</p>
         </div>
         <button type="submit" disabled={saving} className="inline-flex items-center gap-1.5 rounded bg-avengergold px-4 py-1.5 font-mono font-bold text-obsidian">
           <Save className="h-3.5 w-3.5" /> {saving ? 'Validating...' : 'Save Round 3 CMS'}

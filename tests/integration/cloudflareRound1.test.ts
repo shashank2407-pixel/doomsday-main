@@ -42,16 +42,9 @@ describe('Round 1 Cloudflare Workers AI Integration & Vault Security', () => {
       withTransaction: (fn) => pg.transaction((tx) => fn(tx as any)),
     });
 
-    for (const mig of [
-      '001_complete_schema.sql',
-      '002_seed_defaults.sql',
-      '003_round5_strategy.sql',
-      '005_admin_purge_guard.sql',
-      '006_gemini_onboarding.sql',
-      '007_round1_overhaul.sql',
-      '008_cloudflare_image_provider.sql',
-    ]) {
-      const sql = fs.readFileSync(path.resolve(__dirname, '../../database/migrations', mig), 'utf8');
+    const migrationsDir = path.resolve(__dirname, '../../database/migrations');
+    for (const mig of fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort()) {
+      const sql = fs.readFileSync(path.join(migrationsDir, mig), 'utf8');
       await pg.exec(sql);
     }
 

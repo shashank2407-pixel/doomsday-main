@@ -143,9 +143,16 @@ mediaRouter.get('/display/:assetId', async (req, res, next) => {
     const r1 = snapshot.rounds.find((r: any) => r.id === 1);
     const r3 = snapshot.rounds.find((r: any) => r.id === 3);
 
+    const activeSlotRef = snapshot.round1Schedule?.activeReferenceAssetId;
+    const isSlotRefAsset =
+      Array.isArray(snapshot.round1Slots) &&
+      snapshot.round1Slots.some((s: any) => s.reference_asset_id === assetId);
     const isAllowedR1Ref =
-      r1?.reference_asset_id === assetId &&
-      ['R1_REFERENCE_15S', 'R1_GENERATED_GALLERY'].includes(state?.projector_scene);
+      (r1?.reference_asset_id === assetId ||
+        activeSlotRef === assetId ||
+        (['REVEAL', 'FINALIZED'].includes(r1?.status) && isSlotRefAsset)) &&
+      (['R1_REFERENCE_15S', 'R1_GENERATED_GALLERY'].includes(state?.projector_scene) ||
+        ['OBSERVATION', 'ACTIVE', 'REVEAL', 'FINALIZED'].includes(r1?.status));
 
     let isAllowedR3Reveal = false;
     if (
@@ -206,8 +213,11 @@ mediaRouter.get('/private/:assetId', authMiddleware, requireApiOnboarding(), asy
       const r1 = snapshot.rounds.find((r: any) => r.id === 1);
       const r3 = snapshot.rounds.find((r: any) => r.id === 3);
 
-      // Block R1 reference image from TEAM accounts directly (it is shown on projector /display)
-      if (r1?.reference_asset_id === assetId) {
+      // Block R1 reference image(s) from TEAM accounts directly while active (shown on projector /display)
+      const isSlotRefAsset =
+        Array.isArray(snapshot.round1Slots) &&
+        snapshot.round1Slots.some((s: any) => s.reference_asset_id === assetId);
+      if ((r1?.reference_asset_id === assetId || isSlotRefAsset) && !['REVEAL', 'FINALIZED'].includes(r1?.status)) {
         return res.status(403).json({ error: 'PROJECTOR_ONLY_ASSET' });
       }
 

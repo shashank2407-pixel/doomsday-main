@@ -94,18 +94,9 @@ describe('Round 3 — Avengers Intelligence Bureau Full Competition, OCC, Securi
       withTransaction: (fn) => pg.transaction((tx) => fn(tx as any)),
     });
 
-    for (const mig of [
-      '001_complete_schema.sql',
-      '002_seed_defaults.sql',
-      '003_round5_strategy.sql',
-      '005_admin_purge_guard.sql',
-      '006_gemini_onboarding.sql',
-      '007_round1_overhaul.sql',
-      '008_cloudflare_image_provider.sql',
-      '009_round2_overhaul.sql',
-      '010_round3_bureau.sql',
-    ]) {
-      const sql = fs.readFileSync(path.resolve(__dirname, '../../database/migrations', mig), 'utf8');
+    const migrationsDir = path.resolve(__dirname, '../../database/migrations');
+    for (const mig of fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort()) {
+      const sql = fs.readFileSync(path.join(migrationsDir, mig), 'utf8');
       await pg.exec(sql);
     }
 
@@ -220,10 +211,10 @@ describe('Round 3 — Avengers Intelligence Bureau Full Competition, OCC, Securi
     const leadA = await loginAs('r3sq01', 'TeamSecret#2026!');
     const mateB = await loginAs('r3sq01b', 'TeamSecret#2026!');
 
-    // Workspace exposes all 5 cases & never leaks answer_key_json
+    // Workspace exposes Cases 1–4 ONLY (Case 5 & Final Report removed) & never leaks answer_key_json
     const wsA = await leadA.agent.get('/api/v1/round3/bureau/workspace');
     expect(wsA.status).toBe(200);
-    expect(wsA.body.cases).toHaveLength(5);
+    expect(wsA.body.cases).toHaveLength(4);
     expect(wsA.body.team.isDesignatedSubmitter).toBe(true);
     expect(JSON.stringify(wsA.body)).not.toContain('idealExplanation');
     expect(JSON.stringify(wsA.body)).not.toContain('idealInconsistency');
@@ -350,16 +341,15 @@ describe('Round 3 — Avengers Intelligence Bureau Full Competition, OCC, Securi
     expect(outageAi.body.turn.providerUsed).toBe('simulation');
   });
 
-  it('Part 18.E: Verifies deterministic mathematical scoring formulas (15 pairwise cases, deduplicated refs, 52-pt cap + 100-pt grand cap)', async () => {
-    const cases = (await pg.query(`SELECT * FROM r3_bureau_cases ORDER BY case_number ASC`)).rows;
+  it('Part 18.E: Verifies deterministic mathematical scoring formulas (15 pairwise cases, objective Cases 2-4 choices, 75-pt auto cap)', async () => {
+    const cases = (await pg.query(`SELECT * FROM r3_bureau_cases WHERE case_number <= 4 ORDER BY case_number ASC`)).rows;
 
-    // Pairwise accuracy exact check: swapping 1 adjacent pair out of 6 gives 14/15 pairs -> 7.47 pts;
-    // 12/15 pairs (e.g., rotating 3 items) -> exact 6.40 pts
+    // Pairwise accuracy exact check on 15-pt Case 3 timeline: 12/15 pairs -> 12.00 pts
     const p12 = computePairwiseTimelineAccuracy(['EVT-01', 'EVT-03', 'EVT-04', 'EVT-05', 'EVT-02', 'EVT-06'], ['EVT-01', 'EVT-02', 'EVT-03', 'EVT-04', 'EVT-05', 'EVT-06']);
     expect(p12.correctPairs).toBe(12);
-    expect(p12.orderingScore).toBe(6.4);
+    expect(p12.orderingScore).toBe(12);
 
-    // Deduplication & fabrication immunity test in Case 5
+    // Full deterministic objective evaluation across Cases 2, 3, and 4 -> exact 75 pts (Case 1 is Judge-only 25 pts)
     const partialDet = computeRound3LayerADeterministicScores(
       {
         case1: { verdict: 'ALTERED', alteredProperty: 'Valve V-B3 rotated +45 degrees and CHK-9B42 checksum modified' },
@@ -371,27 +361,21 @@ describe('Round 3 — Avengers Intelligence Bureau Full Competition, OCC, Securi
         },
         case3: {
           orderedEventIds: ['EVT-01', 'EVT-02', 'EVT-03', 'EVT-04', 'EVT-05', 'EVT-06'],
-          temporalInconsistency: 'EVT-03 executed at 09:04 EST (14:04 UTC) cites ticket #EM-882 created later in EVT-04 at 14:10 UTC.',
+          inconsistencyChoiceId: 'INC_PRE_STAGED_TICKET',
         },
         case4: {
           classifications: { 'WIT-4A': 'CONTRADICTED', 'WIT-4B': 'SUPPORTED', 'WIT-4C': 'NOT_RELEVANT', 'WIT-4D': 'INSUFFICIENT_EVIDENCE' },
           citedEvidenceIds: ['SRC-2A', 'SRC-2E'],
-        },
-        case5: {
-          evidenceReferences: [
-            { id: 'SRC-2A', note: 'Proves build before incident' },
-            { id: 'SRC-2A', note: 'Duplicate citation must earn zero extra' },
-            { id: 'FABRICATED-99', note: 'Non-existent citation' },
-            { id: 'EVT-03', note: 'Proves early bypass' },
-          ],
+          reconciliationChoiceId: 'REC_ISOLATED_CIRCUIT',
         },
       },
       cases
     );
-    expect(partialDet.breakdown.case5.validDistinctRefCount).toBe(2);
-    expect(partialDet.breakdown.case5.rejectedIds).toContain('FABRICATED-99');
-    expect(partialDet.breakdown.case5.evidenceRefs).toBe(3); // 2 x 1.5 = 3, capped properly
-    expect(partialDet.deterministicTotal).toBe(49); // 10 + 12 + 13 + 11 + 3 = 49
+    expect(partialDet.breakdown.case1.subtotalDeterministic).toBe(0);
+    expect(partialDet.breakdown.case2.subtotalDeterministic).toBe(25);
+    expect(partialDet.breakdown.case3.subtotalDeterministic).toBe(25);
+    expect(partialDet.breakdown.case4.subtotalDeterministic).toBe(25);
+    expect(partialDet.deterministicTotal).toBe(75);
   });
 
   it('Part 18.A, 18.B, 13 & 19: Runs 12-team accelerated competition simulation, async AI grading, Judge collision lock/overrides & strict cutoff auto-submit', async () => {
@@ -428,8 +412,8 @@ describe('Round 3 — Avengers Intelligence Bureau Full Competition, OCC, Securi
             data: {
               verdict: 'ALTERED',
               alteredProperty: 'Valve V-B3 rotated +45 deg, arc gap +18px, footer CHK-9B42',
+              technicalExplanation: 'Schematic altered in upper-right coolant bypass and checksum footer; 960x640 identical resolution rules out scaling.',
               explanation: 'Schematic altered in upper-right coolant bypass and checksum footer.',
-              renderingDistinction: '960x640 identical resolution rules out scaling or uniform JPEG artifacts.',
             },
           });
         expect(s1.status).toBe(200);
@@ -443,16 +427,13 @@ describe('Round 3 — Avengers Intelligence Bureau Full Competition, OCC, Securi
                 strongestSupport: 'SRC-2A',
                 misleadingSource: 'SRC-2C',
                 overallConclusion: 'CONTRADICTED',
-                justification: 'SRC-2A & SRC-2E refute Claim M1/M3.',
               },
             }),
             sq.agent.put('/api/v1/round3/bureau/workspace/case3').set('X-CSRF-Token', sq.csrf).send({
               expectedVersion: 1,
               data: {
                 orderedEventIds: ['EVT-01', 'EVT-02', 'EVT-03', 'EVT-04', 'EVT-05', 'EVT-06'],
-                temporalInconsistency: 'EVT-03 (09:04 EST = 14:04 UTC) references ticket EM-882 created later in EVT-04 (14:10 UTC).',
-                timestampSemantics: 'Distinguishes EST/IST/CET/PST local offsets vs UTC execution and ingestion creation times.',
-                reasoning: 'Patch and manual valve override happened before micro-dust ping.',
+                inconsistencyChoiceId: 'INC_PRE_STAGED_TICKET',
               },
             }),
             sq.agent.put('/api/v1/round3/bureau/workspace/case4').set('X-CSRF-Token', sq.csrf).send({
@@ -460,18 +441,7 @@ describe('Round 3 — Avengers Intelligence Bureau Full Competition, OCC, Securi
               data: {
                 classifications: { 'WIT-4A': 'CONTRADICTED', 'WIT-4B': 'SUPPORTED', 'WIT-4C': 'NOT_RELEVANT', 'WIT-4D': 'INSUFFICIENT_EVIDENCE' },
                 citedEvidenceIds: ['SRC-2A', 'SRC-2E'],
-                coexistenceAnalysis: 'WIT-4B green ground console coexists with orbital blackout.',
-                reasoning: 'Ground bus stayed healthy while Sector-4 dropped.',
-              },
-            }),
-            sq.agent.put('/api/v1/round3/bureau/workspace/case5').set('X-CSRF-Token', sq.csrf).send({
-              expectedVersion: 1,
-              data: {
-                overallConclusion: 'Pre-staged internal Patch-44B (SRC-2A, EVT-02) and Valve V-B3 override (EV-1B, EVT-03) caused blackout; 42N claim (SRC-2C) is fabricated.',
-                crossCaseConnections: 'EV-1B checksum & EVT-03 #EM-882 align with SRC-2E Watchdog recovery.',
-                remainingUncertainties: 'SRC-2D anonymous voice snippet & WIT-4D tip leave insider identity open.',
-                confidenceLevel: 'MODERATE',
-                confidenceJustification: 'Technical sequence proven; attribution incomplete.',
+                reconciliationChoiceId: 'REC_ISOLATED_CIRCUIT',
               },
             }),
           ]);
@@ -536,18 +506,16 @@ describe('Round 3 — Avengers Intelligence Bureau Full Competition, OCC, Securi
     expect(partialSub).toBeDefined();
     expect(partialSub.incompleteFieldsCount).toBeGreaterThan(0);
 
-    // Judge 1 finalizes score (expectedJudgeVersion: 1) -> succeeds, advances judgeVersion to 2
+    // Judge 1 finalizes Case 1 Technical Explanation (0-25 -> 25 + 75 auto = 100) -> advances judgeVersion to 2
     const j1Save = await judge1.agent
       .post(`/api/v1/round3/judge/bureau/submissions/${officialSub.submissionId}/score`)
       .set('X-CSRF-Token', judge1.csrf)
       .send({
         expectedJudgeVersion: 1,
         freeTextScores: {
-          c1_explanation: 3, c1_rendering: 2, c2_justification: 3, c3_semantics: 3, c3_reasoning: 4,
-          c4_coexistence: 5, c4_reasoning: 4, c5_conclusion: 6, c5_crossCase: 6, c5_uncertainties: 4,
-          c5_consistency: 4, c5_justification: 4,
+          c1_explanation: 25,
         },
-        judgeComments: 'Complete forensic synthesis.',
+        judgeComments: 'Complete Case 1 technical forensic synthesis.',
       });
     expect(j1Save.status).toBe(200);
     expect(Number(j1Save.body.submission.final_total_score)).toBe(100);
@@ -558,7 +526,7 @@ describe('Round 3 — Avengers Intelligence Bureau Full Competition, OCC, Securi
       .set('X-CSRF-Token', judge2.csrf)
       .send({
         expectedJudgeVersion: 1,
-        freeTextScores: { c1_explanation: 2, c1_rendering: 2 },
+        freeTextScores: { c1_explanation: 20 },
         judgeComments: 'Stale collision',
       });
     expect(j2Collision.status).toBe(409);
@@ -570,7 +538,7 @@ describe('Round 3 — Avengers Intelligence Bureau Full Competition, OCC, Securi
       .set('X-CSRF-Token', judge2.csrf)
       .send({
         expectedJudgeVersion: 2,
-        freeTextScores: { c1_explanation: 2, c1_rendering: 2, c2_justification: 3, c3_semantics: 3, c3_reasoning: 4, c4_coexistence: 5, c4_reasoning: 4, c5_conclusion: 6, c5_crossCase: 6, c5_uncertainties: 4, c5_consistency: 4, c5_justification: 4 },
+        freeTextScores: { c1_explanation: 24 },
         judgeComments: 'Minor deduction.',
       });
     expect(j2NoReason.status).toBe(400);
@@ -581,7 +549,7 @@ describe('Round 3 — Avengers Intelligence Bureau Full Competition, OCC, Securi
       .set('X-CSRF-Token', judge2.csrf)
       .send({
         expectedJudgeVersion: 2,
-        freeTextScores: { c1_explanation: 2, c1_rendering: 2, c2_justification: 3, c3_semantics: 3, c3_reasoning: 4, c4_coexistence: 5, c4_reasoning: 4, c5_conclusion: 6, c5_crossCase: 6, c5_uncertainties: 4, c5_consistency: 4, c5_justification: 4 },
+        freeTextScores: { c1_explanation: 24 },
         judgeComments: 'Adjusted -1 pt on checksum detail.',
         overrideReason: 'Calibration check confirmed 1pt deduction on checksum naming.',
       });

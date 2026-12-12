@@ -17,7 +17,13 @@ import {
 } from './shared/geminiOnboardingService';
 import { notifyLeaderboardUpdate } from './shared/scoringService';
 import { sseHub } from './shared/sseHubService';
-import { assertRoundActiveAndUnpaused, getPublicEventSnapshot, invalidateSnapshotCache } from './shared/stateMachineService';
+import {
+  assertRoundActiveAndUnpaused,
+  computeRound1Schedule,
+  getPublicEventSnapshot,
+  invalidateSnapshotCache,
+  Round1SlotRow,
+} from './shared/stateMachineService';
 import { assignBlindAliasesForRound1 } from './round1Service';
 import { ingestRound1GeneratedImage } from './round1MediaService';
 import {
@@ -43,7 +49,11 @@ export const DEFAULT_R1_RUBRIC_DIMENSIONS: RubricDimensionConfig[] = [
 ];
 
 export interface ParsedRound1Config {
-  maxGenerations: number | null; // Strictly null unless Admin configured in CMS
+  slotCount: number;
+  slotDurationSeconds: number;
+  durationSeconds: number;
+  maxGenerationsPerSlot: number;
+  maxGenerations: number | null; // Strictly null unless Admin configured in CMS (default 6*3=18)
   imageProvider: Round1ImageProviderMode;
   cloudflareImageModel: string;
   requiredTextModel: string;
@@ -65,9 +75,23 @@ export interface ParsedRound1Config {
 
 export function parseRound1Config(rawConfig: any): ParsedRound1Config {
   const cfg = rawConfig && typeof rawConfig === 'object' ? rawConfig : {};
+  const slotCount = Math.min(6, Math.max(1, Number(cfg.slot_count ?? cfg.slotCount ?? 6) || 6));
+  const slotDurationSeconds = Math.max(10, Number(cfg.slot_duration_seconds ?? cfg.slotDurationSeconds ?? 300) || 300);
+  const maxGenerationsPerSlot = Math.max(
+    1,
+    Math.min(20, Number(cfg.max_generations_per_slot ?? cfg.maxGenerationsPerSlot ?? 3) || 3)
+  );
+  const durationSeconds = Math.max(
+    slotCount * slotDurationSeconds,
+    Number(cfg.duration_seconds ?? cfg.durationSeconds ?? slotCount * slotDurationSeconds) || slotCount * slotDurationSeconds
+  );
+  const hasExplicitNullMax = cfg.max_generations === null || cfg.maxGenerations === null;
   const rawMaxGen = cfg.max_generations ?? cfg.maxGenerations;
-  const maxGenerations =
-    typeof rawMaxGen === 'number' && Number.isInteger(rawMaxGen) && rawMaxGen > 0 ? rawMaxGen : null;
+  const maxGenerations = hasExplicitNullMax
+    ? null
+    : typeof rawMaxGen === 'number' && Number.isInteger(rawMaxGen) && rawMaxGen > 0
+    ? rawMaxGen
+    : slotCount * maxGenerationsPerSlot;
 
   const rawProvider = String(cfg.image_provider ?? cfg.imageProvider ?? '').trim().toLowerCase();
   const imageProvider: Round1ImageProviderMode =
@@ -143,6 +167,10 @@ export function parseRound1Config(rawConfig: any): ParsedRound1Config {
       : DEFAULT_R1_RUBRIC_DIMENSIONS;
 
   return {
+    slotCount,
+    slotDurationSeconds,
+    durationSeconds,
+    maxGenerationsPerSlot,
     maxGenerations,
     imageProvider,
     cloudflareImageModel,
@@ -203,21 +231,290 @@ async function getOrCreateSession(client: DbQueryable, teamId: string, userId: s
   return res.rows[0];
 }
 
+const MAX_CONCURRENT_IMAGE_API = Math.max(4, Math.min(24, Number(process.env.R1_IMAGE_CONCURRENCY || 12)));
+let activeImageCalls = 0;
+const imageQueue: Array<() => void> = [];
+
+async function withImageProviderSemaphore<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeImageCalls >= MAX_CONCURRENT_IMAGE_API) {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = imageQueue.indexOf(wake);
+        if (idx >= 0) imageQueue.splice(idx, 1);
+        reject(Object.assign(new Error('Image generation queue is busy. Please retry in a few seconds.'), {
+          statusCode: 503,
+          code: 'IMAGE_QUEUE_TIMEOUT',
+        }));
+      }, 25_000);
+      const wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      imageQueue.push(wake);
+    });
+  }
+  activeImageCalls += 1;
+  try {
+    return await fn();
+  } finally {
+    activeImageCalls = Math.max(0, activeImageCalls - 1);
+    const next = imageQueue.shift();
+    if (next) next();
+  }
+}
+
+async function runImageProviderWithThrottleAndRetry<T>(fn: () => Promise<T>): Promise<T> {
+  return withImageProviderSemaphore(async () => {
+    const maxAttempts = 3;
+    const baseDelay = process.env.VITEST === 'true' ? 60 : 750;
+    let lastErr: any = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await fn();
+      } catch (err: any) {
+        lastErr = err;
+        const code = String(err?.code || '');
+        const status = Number(err?.statusCode || err?.status || 0);
+        const transient =
+          status === 429 ||
+          status === 503 ||
+          status === 502 ||
+          status === 504 ||
+          code === 'RATE_LIMITED' ||
+          code === 'NETWORK_ERROR' ||
+          code === 'PROVIDER_TIMEOUT';
+        if (!transient || attempt >= maxAttempts) {
+          throw err;
+        }
+        const jitter = Math.floor(Math.random() * baseDelay);
+        await new Promise((r) => setTimeout(r, baseDelay * attempt + jitter));
+      }
+    }
+    throw lastErr;
+  });
+}
+
+async function fetchRound1Slots(db: DbQueryable): Promise<Round1SlotRow[]> {
+  try {
+    const res = await db.query<Round1SlotRow>(
+      `SELECT slot_number, title, reference_asset_id, observation_seconds
+         FROM r1_reference_slots
+        ORDER BY slot_number ASC`
+    );
+    return res.rows;
+  } catch {
+    return [];
+  }
+}
+
+export async function reconcileAllRound1SlotsWithClient(client: DbQueryable, finalizeAggregate = false) {
+  const roundRes = await client.query(`SELECT * FROM rounds WHERE id = 1`);
+  const roundRow = roundRes.rows[0];
+  if (!roundRow) return { autoSavedCount: 0, lockedAggregateCount: 0, activeSlotNumber: 1 };
+
+  const cfg = parseRound1Config(roundRow.config_json);
+  const slotRows = await fetchRound1Slots(client);
+  const schedule = computeRound1Schedule(roundRow, slotRows, Date.now());
+
+  const eligibleMaxSlot =
+    finalizeAggregate || schedule.allSlotsExpired
+      ? cfg.slotCount
+      : roundRow.status === 'ACTIVE'
+      ? Math.max(0, schedule.activeSlotNumber - 1)
+      : 0;
+
+  let autoSavedCount = 0;
+  let lockedAggregateCount = 0;
+
+  if (eligibleMaxSlot >= 1) {
+    const teamsRes = await client.query<{ team_id: string }>(
+      `SELECT DISTINCT team_id FROM (
+         SELECT team_id FROM r1_generations WHERE round_id = 1
+         UNION
+         SELECT team_id FROM r1_generation_sessions WHERE round_id = 1
+       ) t`
+    );
+
+    for (const { team_id: teamId } of teamsRes.rows) {
+      for (let slotNum = 1; slotNum <= eligibleMaxSlot; slotNum++) {
+        const existingSlot = await client.query(
+          `SELECT id FROM r1_slot_submissions WHERE team_id = $1 AND slot_number = $2`,
+          [teamId, slotNum]
+        );
+        if (existingSlot.rows.length > 0) continue;
+
+        const latestGenRes = await client.query(
+          `SELECT id, full_asset_id, prompt_text
+             FROM r1_generations
+            WHERE team_id = $1 AND slot_number = $2 AND status = 'SUCCEEDED'
+            ORDER BY generation_number DESC
+            LIMIT 1`,
+          [teamId, slotNum]
+        );
+        if (latestGenRes.rows.length > 0) {
+          const gen = latestGenRes.rows[0];
+          const ins = await client.query(
+            `INSERT INTO r1_slot_submissions
+               (round_id, team_id, slot_number, selected_generation_id, final_asset_id, prompt_text, status, auto_saved, submitted_at)
+             VALUES (1, $1, $2, $3, $4, $5, 'AUTO_SAVED', TRUE, NOW())
+             ON CONFLICT (team_id, slot_number) DO NOTHING`,
+            [teamId, slotNum, gen.id, gen.full_asset_id, gen.prompt_text]
+          );
+          if ((ins.rowCount ?? 0) > 0) autoSavedCount += 1;
+        } else if (finalizeAggregate || schedule.allSlotsExpired) {
+          await client.query(
+            `INSERT INTO r1_slot_submissions
+               (round_id, team_id, slot_number, selected_generation_id, final_asset_id, prompt_text, status, auto_saved, submitted_at)
+             VALUES (1, $1, $2, NULL, NULL, '', 'MISSING', FALSE, NOW())
+             ON CONFLICT (team_id, slot_number) DO NOTHING`,
+            [teamId, slotNum]
+          );
+        }
+      }
+    }
+  }
+
+  if (finalizeAggregate || (schedule.allSlotsExpired && roundRow.status === 'ACTIVE')) {
+    const teamsWithSlots = await client.query<{ team_id: string }>(
+      `SELECT DISTINCT team_id FROM r1_slot_submissions WHERE round_id = 1 AND status IN ('SUBMITTED', 'AUTO_SAVED')`
+    );
+    for (const { team_id: teamId } of teamsWithSlots.rows) {
+      const existingSub = await client.query<{ id: string; status: string }>(
+        `SELECT id, status FROM r1_submissions WHERE round_id = 1 AND team_id = $1`,
+        [teamId]
+      );
+      if (existingSub.rows[0]?.status === 'LOCKED' || existingSub.rows[0]?.status === 'VOIDED') continue;
+
+      const slotSubsRes = await client.query(
+        `SELECT s.*, g.generation_number
+           FROM r1_slot_submissions s
+           LEFT JOIN r1_generations g ON g.id = s.selected_generation_id
+          WHERE s.team_id = $1 AND s.status IN ('SUBMITTED', 'AUTO_SAVED')
+          ORDER BY s.slot_number ASC`,
+        [teamId]
+      );
+      if (slotSubsRes.rows.length === 0) continue;
+
+      const primary = slotSubsRes.rows[0];
+      const genStats = await client.query<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt FROM r1_generations WHERE team_id = $1 AND status = 'SUCCEEDED'`,
+        [teamId]
+      );
+      const summaryPrompt = slotSubsRes.rows
+        .map((r: any) => `[Slot ${r.slot_number}] ${String(r.prompt_text || '').trim()}`)
+        .join('\n')
+        .slice(0, 8000);
+      const promptSha = crypto.createHash('sha256').update(summaryPrompt).digest('hex');
+
+      const orderRes = await client.query<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt FROM r1_submissions WHERE round_id = 1 AND status = 'LOCKED'`
+      );
+      const submissionOrder = (orderRes.rows[0]?.cnt ?? 0) + 1;
+
+      await client.query(
+        `INSERT INTO r1_submissions
+           (round_id, team_id, prompt_text, prompt_sha256, char_count, status, idempotency_key,
+            submitted_at, selected_generation_id, final_asset_id, generation_number_used,
+            generation_count_used, max_generations_allowance, submission_order, locked_at)
+         VALUES (1, $1, $2, $3, $4, 'LOCKED', $5, NOW(), $6, $7, $8, $9, $10, $11, NOW())
+         ON CONFLICT (round_id, team_id) DO UPDATE
+           SET prompt_text = EXCLUDED.prompt_text,
+               prompt_sha256 = EXCLUDED.prompt_sha256,
+               char_count = EXCLUDED.char_count,
+               status = 'LOCKED',
+               selected_generation_id = EXCLUDED.selected_generation_id,
+               final_asset_id = EXCLUDED.final_asset_id,
+               generation_number_used = EXCLUDED.generation_number_used,
+               generation_count_used = EXCLUDED.generation_count_used,
+               max_generations_allowance = EXCLUDED.max_generations_allowance,
+               submission_order = COALESCE(r1_submissions.submission_order, EXCLUDED.submission_order),
+               locked_at = COALESCE(r1_submissions.locked_at, NOW())`,
+        [
+          teamId,
+          summaryPrompt || 'Slot submission recorded',
+          promptSha,
+          summaryPrompt.length,
+          `slots-auto-${teamId}`,
+          primary.selected_generation_id ?? null,
+          primary.final_asset_id ?? null,
+          primary.generation_number ?? 1,
+          Number(genStats.rows[0]?.cnt ?? 0),
+          cfg.maxGenerations,
+          submissionOrder,
+        ]
+      );
+      await client.query(
+        `UPDATE r1_generation_sessions SET workflow_status = 'LOCKED', locked_at = COALESCE(locked_at, NOW()), updated_at = NOW() WHERE team_id = $1`,
+        [teamId]
+      );
+      lockedAggregateCount += 1;
+    }
+  }
+
+  return { autoSavedCount, lockedAggregateCount, activeSlotNumber: schedule.activeSlotNumber };
+}
+
+let r1SweeperStarted = false;
+let r1LastObservedSlot = 0;
+
+export function startRound1SlotSweeper() {
+  if (r1SweeperStarted) return;
+  r1SweeperStarted = true;
+  let busy = false;
+  setInterval(() => {
+    if (busy) return;
+    busy = true;
+    void (async () => {
+      try {
+        const roundCheck = await pool.query(`SELECT status FROM rounds WHERE id = 1`);
+        if (roundCheck.rows[0]?.status !== 'ACTIVE') {
+          r1LastObservedSlot = 0;
+          return;
+        }
+        const out = await withTransaction((client) => reconcileAllRound1SlotsWithClient(client, false));
+        const slotChanged = r1LastObservedSlot !== 0 && r1LastObservedSlot !== out.activeSlotNumber;
+        r1LastObservedSlot = out.activeSlotNumber;
+        if (slotChanged || out.autoSavedCount > 0 || out.lockedAggregateCount > 0) {
+          invalidateSnapshotCache();
+          const snapshot = await getPublicEventSnapshot();
+          sseHub.broadcastPublicState(snapshot);
+          sseHub.emit('event:auth', 'state_update', {
+            type: 'R1_SLOT_ADVANCED',
+            roundId: 1,
+            activeSlotNumber: out.activeSlotNumber,
+          });
+        }
+      } catch {
+        // non-fatal background tick
+      } finally {
+        busy = false;
+      }
+    })();
+  }, 5000).unref();
+}
+
 export async function getRound1Workspace(params: {
   teamId: string;
   userId: string;
   page?: number;
   pageSize?: number;
+  slotNumber?: number;
 }) {
   const page = Math.max(1, Number(params.page || 1));
-  const pageSize = Math.min(24, Math.max(4, Number(params.pageSize || 12)));
+  const pageSize = Math.min(36, Math.max(4, Number(params.pageSize || 18)));
   const offset = (page - 1) * pageSize;
+
+  // Ensure any expired 5-minute slots auto-save immediately when participant loads workspace
+  await withTransaction((client) => reconcileAllRound1SlotsWithClient(client, false)).catch(() => {});
 
   const snap = process.env.VITEST !== 'true' ? await getPublicEventSnapshot() : null;
   const round =
     snap?.rounds?.find((r: any) => r.id === 1) ??
     (await pool.query(`SELECT * FROM rounds WHERE id = 1`)).rows[0];
   const cfg = parseRound1Config(round?.config_json);
+  const slotRows: Round1SlotRow[] = snap?.round1Slots ?? (await fetchRound1Slots(pool));
+  const schedule = computeRound1Schedule(round, slotRows, Date.now());
+  const canRevealRefs = round.status === 'OBSERVATION' || round.status === 'REVEAL' || round.status === 'FINALIZED';
 
   const existingSession = (
     await pool.query(`SELECT * FROM r1_generation_sessions WHERE round_id = 1 AND team_id = $1`, [params.teamId])
@@ -230,20 +527,53 @@ export async function getRound1Workspace(params: {
     ? await withTransaction((client) => getOrCreateSession(client, params.teamId, params.userId, cfg.maxGenerations))
     : existingSession;
 
-  const [genCountRes, genRowsRes, subRes, chatRes, userModelRes, cfCreds] = await Promise.all([
+  const slotFilter =
+    Number.isInteger(params.slotNumber) && Number(params.slotNumber) >= 1 && Number(params.slotNumber) <= cfg.slotCount
+      ? Number(params.slotNumber)
+      : null;
+
+  const [genCountRes, genRowsRes, allSlotUsageRes, slotSubsRes, subRes, chatRes, userModelRes, cfCreds] = await Promise.all([
     pool.query<{ total: number }>(
-      `SELECT COUNT(*)::int AS total FROM r1_generations WHERE session_id = $1 AND status <> 'RESERVED'`,
-      [session.id]
+      slotFilter
+        ? `SELECT COUNT(*)::int AS total FROM r1_generations WHERE session_id = $1 AND status <> 'RESERVED' AND slot_number = $2`
+        : `SELECT COUNT(*)::int AS total FROM r1_generations WHERE session_id = $1 AND status <> 'RESERVED'`,
+      slotFilter ? [session.id, slotFilter] : [session.id]
     ),
     pool.query(
-      `SELECT g.id, g.generation_number, g.prompt_text, g.model_name, g.status,
-              g.full_asset_id, g.thumbnail_asset_id, g.error_code, g.error_message,
-              g.provider_latency_ms, g.created_at, g.completed_at
-         FROM r1_generations g
-        WHERE g.session_id = $1 AND g.status <> 'RESERVED'
-        ORDER BY g.generation_number DESC
-        LIMIT $2 OFFSET $3`,
-      [session.id, pageSize, offset]
+      slotFilter
+        ? `SELECT g.id, g.slot_number, g.generation_number, g.prompt_text, g.model_name, g.status,
+                  g.full_asset_id, g.thumbnail_asset_id, g.error_code, g.error_message,
+                  g.provider_latency_ms, g.created_at, g.completed_at
+             FROM r1_generations g
+            WHERE g.session_id = $1 AND g.status <> 'RESERVED' AND g.slot_number = $4
+            ORDER BY g.generation_number DESC
+            LIMIT $2 OFFSET $3`
+        : `SELECT g.id, g.slot_number, g.generation_number, g.prompt_text, g.model_name, g.status,
+                  g.full_asset_id, g.thumbnail_asset_id, g.error_code, g.error_message,
+                  g.provider_latency_ms, g.created_at, g.completed_at
+             FROM r1_generations g
+            WHERE g.session_id = $1 AND g.status <> 'RESERVED'
+            ORDER BY g.generation_number DESC
+            LIMIT $2 OFFSET $3`,
+      slotFilter ? [session.id, pageSize, offset, slotFilter] : [session.id, pageSize, offset]
+    ),
+    pool.query<{ slot_number: number; used: number; reserved: number; failed: number }>(
+      `SELECT slot_number,
+              COUNT(*) FILTER (WHERE status = 'SUCCEEDED')::int AS used,
+              COUNT(*) FILTER (WHERE status = 'RESERVED')::int AS reserved,
+              COUNT(*) FILTER (WHERE status = 'FAILED')::int AS failed
+         FROM r1_generations
+        WHERE team_id = $1
+        GROUP BY slot_number`,
+      [params.teamId]
+    ),
+    pool.query(
+      `SELECT s.*, g.generation_number
+         FROM r1_slot_submissions s
+         LEFT JOIN r1_generations g ON g.id = s.selected_generation_id
+        WHERE s.team_id = $1
+        ORDER BY s.slot_number ASC`,
+      [params.teamId]
     ),
     pool.query(
       `SELECT id, prompt_text, status, blind_alias, submitted_at, locked_at,
@@ -279,13 +609,29 @@ export async function getRound1Workspace(params: {
   let selectedGeneration = null;
   if (session.selected_generation_id) {
     const selRes = await pool.query(
-      `SELECT id, generation_number, prompt_text, model_name, status,
+      `SELECT id, slot_number, generation_number, prompt_text, model_name, status,
               full_asset_id, thumbnail_asset_id, created_at, completed_at
          FROM r1_generations
         WHERE id = $1 AND team_id = $2`,
       [session.selected_generation_id, params.teamId]
     );
     selectedGeneration = selRes.rows[0] ?? null;
+  }
+
+  const slotUsageMap: Record<number, { used: number; reserved: number; failed: number; remaining: number; maxPerSlot: number }> = {};
+  const usageLookup = new Map<number, { used: number; reserved: number; failed: number }>();
+  for (const r of allSlotUsageRes.rows) {
+    usageLookup.set(Number(r.slot_number), { used: Number(r.used), reserved: Number(r.reserved), failed: Number(r.failed) });
+  }
+  for (let i = 1; i <= cfg.slotCount; i++) {
+    const u = usageLookup.get(i) ?? { used: 0, reserved: 0, failed: 0 };
+    slotUsageMap[i] = {
+      used: u.used,
+      reserved: u.reserved,
+      failed: u.failed,
+      maxPerSlot: cfg.maxGenerationsPerSlot,
+      remaining: Math.max(0, cfg.maxGenerationsPerSlot - u.used - u.reserved),
+    };
   }
 
   const finalSub = subRes.rows[0] ?? null;
@@ -304,9 +650,13 @@ export async function getRound1Workspace(params: {
       opensAt: round.opens_at,
       closesAt: round.closes_at,
       pausedAt: round.paused_at,
-      referenceAssetId: round.status === 'OBSERVATION' || round.status === 'REVEAL' || round.status === 'FINALIZED' ? round.reference_asset_id : null,
+      referenceAssetId: canRevealRefs ? schedule.activeReferenceAssetId ?? round.reference_asset_id : null,
     },
     config: {
+      slotCount: cfg.slotCount,
+      slotDurationSeconds: cfg.slotDurationSeconds,
+      durationSeconds: cfg.durationSeconds,
+      maxGenerationsPerSlot: cfg.maxGenerationsPerSlot,
       maxGenerations: totalAllowance,
       imageProvider: cfg.imageProvider,
       cloudflareImageModel: cfg.cloudflareImageModel,
@@ -319,7 +669,18 @@ export async function getRound1Workspace(params: {
       submissionLocked: cfg.submissionLocked,
       minPromptChars: cfg.minPromptChars,
       maxPromptChars: cfg.maxPromptChars,
+      challengeBrief: typeof round.config_json?.challenge_brief === 'string' ? round.config_json.challenge_brief : '',
     },
+    schedule: {
+      ...schedule,
+      activeReferenceAssetId: canRevealRefs ? schedule.activeReferenceAssetId : null,
+      slots: schedule.slots.map((s) => ({
+        ...s,
+        reference_asset_id: canRevealRefs ? s.reference_asset_id : null,
+      })),
+    },
+    slotUsage: slotUsageMap,
+    slotSubmissions: slotSubsRes.rows,
     session: {
       id: session.id,
       workflowStatus: effectiveSub ? 'LOCKED' : session.workflow_status,
@@ -358,6 +719,7 @@ export async function generateRound1ImageForTeam(params: {
   userId: string;
   promptText: string;
   idempotencyKey: string;
+  slotNumber?: number;
   clientIp?: string;
 }) {
   const cleanPrompt = params.promptText.trim();
@@ -388,6 +750,35 @@ export async function generateRound1ImageForTeam(params: {
   const reservation = await withTransaction(async (client) => {
     const roundRow = await assertRoundActiveAndUnpaused(client, 1);
     const cfg = parseRound1Config(roundRow.config_json);
+    const slotRows = await fetchRound1Slots(client);
+    const schedule = computeRound1Schedule(roundRow, slotRows, Date.now());
+    const targetSlot = params.slotNumber ?? schedule.activeSlotNumber;
+
+    if (schedule.allSlotsExpired || targetSlot !== schedule.activeSlotNumber) {
+      throw Object.assign(
+        new Error(
+          schedule.allSlotsExpired
+            ? 'All 6 Round 1 5-minute generation slots have expired.'
+            : `Slot #${targetSlot} is locked. Only the active 5-minute Reference Slot (#${schedule.activeSlotNumber}) is accepting generations.`
+        ),
+        {
+          statusCode: 409,
+          code: 'R1_SLOT_LOCKED',
+          details: { activeSlotNumber: schedule.activeSlotNumber, requestedSlot: targetSlot },
+        }
+      );
+    }
+
+    const slotSubCheck = await client.query<{ status: string }>(
+      `SELECT status FROM r1_slot_submissions WHERE team_id = $1 AND slot_number = $2`,
+      [params.teamId, targetSlot]
+    );
+    if (slotSubCheck.rows[0]?.status === 'SUBMITTED') {
+      throw Object.assign(new Error(`Slot #${targetSlot} is already submitted and locked for your squad.`), {
+        statusCode: 409,
+        code: 'R1_SLOT_ALREADY_SUBMITTED',
+      });
+    }
 
     if (cfg.submissionLocked) {
       throw Object.assign(new Error('Round 1 workspace has been locked by administrator.'), {
@@ -498,6 +889,28 @@ export async function generateRound1ImageForTeam(params: {
       );
     }
 
+    const slotUsageRes = await client.query<{ used: number; reserved: number }>(
+      `SELECT COUNT(*) FILTER (WHERE status = 'SUCCEEDED')::int AS used,
+              COUNT(*) FILTER (WHERE status = 'RESERVED')::int AS reserved
+         FROM r1_generations
+        WHERE team_id = $1 AND slot_number = $2`,
+      [params.teamId, targetSlot]
+    );
+    const slotUsed = Number(slotUsageRes.rows[0]?.used ?? 0);
+    const slotReserved = Number(slotUsageRes.rows[0]?.reserved ?? 0);
+    if (slotUsed + slotReserved >= cfg.maxGenerationsPerSlot) {
+      throw Object.assign(
+        new Error(
+          `Slot #${targetSlot} limit (${cfg.maxGenerationsPerSlot} images per 5-minute window) reached. Select & Submit one image or wait for the next reference slot.`
+        ),
+        {
+          statusCode: 409,
+          code: 'R1_SLOT_GENERATION_LIMIT_EXHAUSTED',
+          details: { slotNumber: targetSlot, used: slotUsed, reserved: slotReserved, maxPerSlot: cfg.maxGenerationsPerSlot },
+        }
+      );
+    }
+
     const used = Number(session.successful_generations ?? 0);
     const reserved = Number(session.reserved_generations ?? 0);
     if (used + reserved >= cfg.maxGenerations) {
@@ -534,10 +947,10 @@ export async function generateRound1ImageForTeam(params: {
 
     const insRes = await client.query(
       `INSERT INTO r1_generations
-         (session_id, round_id, team_id, user_id, generation_number, prompt_text, prompt_sha256, idempotency_key, model_name, status)
-       VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8, 'RESERVED')
+         (session_id, round_id, team_id, user_id, slot_number, generation_number, prompt_text, prompt_sha256, idempotency_key, model_name, status)
+       VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8, $9, 'RESERVED')
        RETURNING *`,
-      [session.id, params.teamId, params.userId, nextNum, cleanPrompt, promptSha, cleanIdem, targetImageModel]
+      [session.id, params.teamId, params.userId, targetSlot, nextNum, cleanPrompt, promptSha, cleanIdem, targetImageModel]
     );
 
     return {
@@ -562,10 +975,12 @@ export async function generateRound1ImageForTeam(params: {
     let genOut: { buffer: Buffer; mimeType: string; model: string; latencyMs: number };
 
     if (reservation.useCloudflare) {
-      genOut = await generateImageWithCloudflareWorkersAi({
-        prompt: cleanPrompt,
-        model: reservation.targetImageModel,
-      });
+      genOut = await runImageProviderWithThrottleAndRetry(() =>
+        generateImageWithCloudflareWorkersAi({
+          prompt: cleanPrompt,
+          model: reservation.targetImageModel,
+        })
+      );
     } else {
       const ctx = await getDecryptedParticipantGeminiContext(params.userId);
       if (!ctx?.apiKey) {
@@ -574,11 +989,13 @@ export async function generateRound1ImageForTeam(params: {
           code: 'API_ONBOARDING_REQUIRED',
         });
       }
-      genOut = await generateRound1ImageWithGemini({
-        apiKey: ctx.apiKey,
-        model: reservation.targetImageModel,
-        prompt: cleanPrompt,
-      });
+      genOut = await runImageProviderWithThrottleAndRetry(() =>
+        generateRound1ImageWithGemini({
+          apiKey: ctx.apiKey,
+          model: reservation.targetImageModel,
+          prompt: cleanPrompt,
+        })
+      );
     }
 
     const stored = await ingestRound1GeneratedImage({
@@ -766,6 +1183,93 @@ async function recomputeFirstFinisherFlags(client: DbQueryable) {
       [tiedFirstIds, tieGroup]
     );
   }
+}
+
+export async function submitRound1SlotSelection(params: {
+  teamId: string;
+  userId: string;
+  slotNumber: number;
+  generationId: string;
+  clientIp?: string;
+}) {
+  const result = await withTransaction(async (client) => {
+    const roundRow = await assertRoundActiveAndUnpaused(client, 1);
+    const cfg = parseRound1Config(roundRow.config_json);
+    const slotRows = await fetchRound1Slots(client);
+    const schedule = computeRound1Schedule(roundRow, slotRows, Date.now());
+
+    if (params.slotNumber < 1 || params.slotNumber > cfg.slotCount) {
+      throw Object.assign(new Error(`Invalid Round 1 slot number ${params.slotNumber}.`), {
+        statusCode: 422,
+        code: 'INVALID_SLOT_NUMBER',
+      });
+    }
+
+    if (schedule.allSlotsExpired || params.slotNumber !== schedule.activeSlotNumber) {
+      throw Object.assign(
+        new Error(
+          `Slot #${params.slotNumber} 5-minute window is locked. Any generated image in a closed slot is auto-saved automatically.`
+        ),
+        {
+          statusCode: 409,
+          code: 'R1_SLOT_LOCKED',
+        }
+      );
+    }
+
+    const genRes = await client.query(
+      `SELECT * FROM r1_generations WHERE id = $1 AND team_id = $2 AND status = 'SUCCEEDED'`,
+      [params.generationId, params.teamId]
+    );
+    if (genRes.rows.length === 0) {
+      throw Object.assign(new Error('Selected image does not exist or failed generation.'), {
+        statusCode: 404,
+        code: 'GENERATION_NOT_FOUND',
+      });
+    }
+    const gen = genRes.rows[0];
+    if (Number(gen.slot_number) !== params.slotNumber) {
+      throw Object.assign(new Error(`Selected image belongs to Slot #${gen.slot_number}, not Slot #${params.slotNumber}.`), {
+        statusCode: 422,
+        code: 'SLOT_MISMATCH',
+      });
+    }
+
+    const upRes = await client.query(
+      `INSERT INTO r1_slot_submissions
+         (round_id, team_id, slot_number, selected_generation_id, final_asset_id, prompt_text, status, auto_saved, submitted_at, submitted_by_user_id)
+       VALUES (1, $1, $2, $3, $4, $5, 'SUBMITTED', FALSE, NOW(), $6)
+       ON CONFLICT (team_id, slot_number) DO UPDATE
+         SET selected_generation_id = EXCLUDED.selected_generation_id,
+             final_asset_id = EXCLUDED.final_asset_id,
+             prompt_text = EXCLUDED.prompt_text,
+             status = 'SUBMITTED',
+             auto_saved = FALSE,
+             submitted_at = NOW(),
+             submitted_by_user_id = EXCLUDED.submitted_by_user_id,
+             updated_at = NOW()
+       RETURNING *`,
+      [params.teamId, params.slotNumber, gen.id, gen.full_asset_id, gen.prompt_text, params.userId]
+    );
+
+    await writeAuditLog(
+      {
+        actorUserId: params.userId,
+        actorRole: 'TEAM',
+        actionType: 'R1_SLOT_SUBMITTED',
+        targetEntity: 'R1_SLOT_SUBMISSION',
+        targetId: upRes.rows[0].id,
+        ipAddress: params.clientIp,
+        details: { teamId: params.teamId, slotNumber: params.slotNumber, generationId: gen.id },
+      },
+      client
+    );
+
+    return upRes.rows[0];
+  });
+
+  sseHub.emit('event:auth', 'state_update', { type: 'EVALUATION_DATA_UPDATED', roundId: 1 });
+  return result;
 }
 
 export async function submitFinalRound1Selection(params: {
@@ -1210,7 +1714,30 @@ export async function getEnhancedRound1EntriesForJudge(judgeUserId: string) {
   }
 
   const entriesRes = await pool.query(
-    `SELECT s.id AS submission_id,
+    `WITH slot_avgs AS (
+       SELECT submission_id,
+              slot_number,
+              AVG(total_score)::numeric AS slot_avg_total
+         FROM r1_judge_scores
+        GROUP BY submission_id, slot_number
+     ),
+     slot_summary AS (
+       SELECT submission_id,
+              CASE
+                WHEN COUNT(*) FILTER (WHERE slot_number BETWEEN 1 AND 6) > 0
+                  THEN ROUND((SUM(slot_avg_total) FILTER (WHERE slot_number BETWEEN 1 AND 6) / 6.0)::numeric, 2)
+                ELSE ROUND(AVG(slot_avg_total)::numeric, 2)
+              END AS avg_rubric,
+              COUNT(DISTINCT slot_number) FILTER (WHERE slot_number BETWEEN 1 AND 6)::int AS scored_slots_count
+         FROM slot_avgs
+        GROUP BY submission_id
+     ),
+     judge_counts AS (
+       SELECT submission_id, COUNT(DISTINCT judge_user_id)::int AS judge_count
+         FROM r1_judge_scores
+        GROUP BY submission_id
+     )
+     SELECT s.id AS submission_id,
             s.blind_alias,
             s.team_id,
             s.prompt_text,
@@ -1243,20 +1770,18 @@ export async function getEnhancedRound1EntriesForJudge(judgeUserId: string) {
             js.total_score,
             js.judge_notes,
             js.is_locked,
-            COALESCE(agg.avg_rubric, NULL) AS average_rubric_score,
-            COALESCE(agg.judge_count, 0)::int AS judge_score_count,
+            ss.avg_rubric AS average_rubric_score,
+            COALESCE(ss.scored_slots_count, 0)::int AS scored_slots_count,
+            COALESCE(jc.judge_count, 0)::int AS judge_score_count,
             COALESCE(b.bonus_total, 0)::numeric AS bonus_total
        FROM r1_submissions s
        JOIN teams t ON t.id = s.team_id
        LEFT JOIN users u ON u.id = s.submitted_by_user_id
        LEFT JOIN r1_generations g ON g.id = s.selected_generation_id
        LEFT JOIN r1_ai_jobs j ON j.submission_id = s.id AND j.status = 'SUCCEEDED'
-       LEFT JOIN r1_judge_scores js ON js.submission_id = s.id AND js.judge_user_id = $1
-       LEFT JOIN (
-         SELECT submission_id, ROUND(AVG(total_score)::numeric, 2) AS avg_rubric, COUNT(*)::int AS judge_count
-           FROM r1_judge_scores
-          GROUP BY submission_id
-       ) agg ON agg.submission_id = s.id
+       LEFT JOIN r1_judge_scores js ON js.submission_id = s.id AND js.judge_user_id = $1 AND js.slot_number = 0
+       LEFT JOIN slot_summary ss ON ss.submission_id = s.id
+       LEFT JOIN judge_counts jc ON jc.submission_id = s.id
        LEFT JOIN (
          SELECT submission_id, COALESCE(SUM(points), 0) AS bonus_total
            FROM r1_bonus_point_awards
@@ -1267,17 +1792,51 @@ export async function getEnhancedRound1EntriesForJudge(judgeUserId: string) {
     [judgeUserId]
   );
 
-  const bonusRes = await pool.query(
-    `SELECT a.id, a.submission_id, a.points, a.reason_code, a.justification, a.created_at, u.display_name AS judge_name
-       FROM r1_bonus_point_awards a
-       JOIN users u ON u.id = a.judge_user_id
-      ORDER BY a.created_at DESC`
-  );
+  const [bonusRes, slotDefsRes, slotSubsRes, allSlotScoresRes] = await Promise.all([
+    pool.query(
+      `SELECT a.id, a.submission_id, a.points, a.reason_code, a.justification, a.created_at, u.display_name AS judge_name
+         FROM r1_bonus_point_awards a
+         JOIN users u ON u.id = a.judge_user_id
+        ORDER BY a.created_at DESC`
+    ),
+    fetchRound1Slots(pool),
+    pool.query(
+      `SELECT ss.*, g.generation_number, g.thumbnail_asset_id
+         FROM r1_slot_submissions ss
+         LEFT JOIN r1_generations g ON g.id = ss.selected_generation_id
+        ORDER BY ss.slot_number ASC`
+    ).catch(() => ({ rows: [] as any[] })),
+    pool.query(
+      `SELECT submission_id, judge_user_id, slot_number,
+              score_subject, score_composition, score_spatial,
+              score_color_lighting, score_background, score_fine_details,
+              total_score, judge_notes, is_locked
+         FROM r1_judge_scores
+        WHERE slot_number BETWEEN 1 AND 6`
+    ).catch(() => ({ rows: [] as any[] })),
+  ]);
+
   const bonusBySub = new Map<string, any[]>();
   for (const row of bonusRes.rows) {
     const arr = bonusBySub.get(row.submission_id) ?? [];
     arr.push(row);
     bonusBySub.set(row.submission_id, arr);
+  }
+
+  const slotSubsByTeamSlot = new Map<string, any>();
+  for (const r of slotSubsRes.rows) {
+    slotSubsByTeamSlot.set(`${r.team_id}:${r.slot_number}`, r);
+  }
+  const slotDefsMap = new Map<number, Round1SlotRow>();
+  for (const d of slotDefsRes) {
+    slotDefsMap.set(Number(d.slot_number), d);
+  }
+  const slotScoreBySubSlot = new Map<string, any[]>();
+  for (const sc of allSlotScoresRes.rows) {
+    const key = `${sc.submission_id}:${sc.slot_number}`;
+    const arr = slotScoreBySubSlot.get(key) ?? [];
+    arr.push(sc);
+    slotScoreBySubSlot.set(key, arr);
   }
 
   // Detect ties on average/effective total score so tie-breaker evidence lights up cleanly
@@ -1297,6 +1856,44 @@ export async function getEnhancedRound1EntriesForJudge(judgeUserId: string) {
     const effective = row._effective;
     const isTiedScore = effective !== null && (scoreCounts.get(effective.toFixed(2)) ?? 0) > 1;
     const outputAssetId = row.final_asset_id ?? row.job_output_asset_id ?? null;
+
+    const slotsForEntry = [];
+    for (let sNum = 1; sNum <= cfg.slotCount; sNum++) {
+      const def = slotDefsMap.get(sNum);
+      const teamSlotSub = slotSubsByTeamSlot.get(`${row.team_id}:${sNum}`);
+      const slotScores = slotScoreBySubSlot.get(`${row.submission_id}:${sNum}`) ?? [];
+      const mySlotScore = slotScores.find((sc) => sc.judge_user_id === judgeUserId) ?? null;
+      const avgSlotScore =
+        slotScores.length > 0
+          ? Math.round((slotScores.reduce((acc, sc) => acc + Number(sc.total_score), 0) / slotScores.length) * 100) / 100
+          : null;
+      slotsForEntry.push({
+        slot_number: sNum,
+        slot_title: def?.title ?? `Reference Scene ${String(sNum).padStart(2, '0')}`,
+        reference_asset_id: def?.reference_asset_id ?? (sNum === 1 ? round?.reference_asset_id ?? null : null),
+        submission_status: teamSlotSub?.status ?? (outputAssetId && sNum === 1 ? 'SUBMITTED' : 'MISSING'),
+        auto_saved: Boolean(teamSlotSub?.auto_saved),
+        output_asset_id: teamSlotSub?.final_asset_id ?? (sNum === 1 ? outputAssetId : null),
+        thumbnail_asset_id: teamSlotSub?.thumbnail_asset_id ?? teamSlotSub?.final_asset_id ?? (sNum === 1 ? row.thumbnail_asset_id ?? outputAssetId : null),
+        prompt_text: teamSlotSub?.prompt_text ?? (sNum === 1 ? row.prompt_text : ''),
+        generation_number_used: teamSlotSub?.generation_number ?? (sNum === 1 ? row.generation_number_used : null),
+        submitted_at: teamSlotSub?.submitted_at ?? (sNum === 1 ? row.submitted_at : null),
+        my_score: mySlotScore
+          ? {
+              score_subject: Number(mySlotScore.score_subject),
+              score_composition: Number(mySlotScore.score_composition),
+              score_spatial: Number(mySlotScore.score_spatial),
+              score_color_lighting: Number(mySlotScore.score_color_lighting),
+              score_background: Number(mySlotScore.score_background),
+              score_fine_details: Number(mySlotScore.score_fine_details),
+              total_score: Number(mySlotScore.total_score),
+              judge_notes: mySlotScore.judge_notes ?? '',
+              is_locked: Boolean(mySlotScore.is_locked),
+            }
+          : null,
+        average_slot_score: avgSlotScore,
+      });
+    }
 
     const base: Record<string, any> = {
       submission_id: row.submission_id,
@@ -1326,6 +1923,7 @@ export async function getEnhancedRound1EntriesForJudge(judgeUserId: string) {
       score_fine_details: row.score_fine_details !== null ? Number(row.score_fine_details) : null,
       total_score: row.total_score !== null ? Number(row.total_score) : null,
       average_rubric_score: row.average_rubric_score !== null ? Number(row.average_rubric_score) : null,
+      scored_slots_count: Number(row.scored_slots_count ?? 0),
       bonus_total: row._bonusTotal,
       effective_total_score: effective,
       is_score_tied: isTiedScore,
@@ -1333,6 +1931,7 @@ export async function getEnhancedRound1EntriesForJudge(judgeUserId: string) {
       judge_notes: row.judge_notes ?? '',
       is_locked: Boolean(row.is_locked),
       bonus_awards: bonusBySub.get(row.submission_id) ?? [],
+      slots: slotsForEntry,
     };
 
     // Preserve strict blind-judging guarantees during blind EVALUATION, while surfacing

@@ -183,8 +183,12 @@ const roundConfigSchema = z.object({
   graceBufferSeconds: z.number().int().min(0).max(30).optional(),
   extendSeconds: z.number().int().min(10).max(3600).optional(),
   referenceAssetId: z.string().uuid().optional(),
-  // Round 1 CMS Controls (Part 8)
-  maxGenerations: z.number().int().min(1).max(50).nullable().optional(),
+  // Round 1 CMS Controls (Part 8 + 6-Slot Schedule)
+  slotCount: z.number().int().min(1).max(6).optional(),
+  slotDurationSeconds: z.number().int().min(10).max(900).optional(),
+  durationSeconds: z.number().int().min(30).max(7200).optional(),
+  maxGenerationsPerSlot: z.number().int().min(1).max(20).optional(),
+  maxGenerations: z.number().int().min(1).max(120).nullable().optional(),
   imageProvider: z.enum(['cloudflare', 'gemini', 'auto']).optional(),
   cloudflareImageModel: z.string().min(3).max(120).optional(),
   requiredTextModel: z.string().min(3).max(96).optional(),
@@ -242,7 +246,19 @@ adminRouter.patch('/rounds/:id/config', validateBody(roundConfigSchema), async (
     }
 
     const configPatch: Record<string, any> = {};
+    if (body.slotCount !== undefined) configPatch.slot_count = body.slotCount;
+    if (body.slotDurationSeconds !== undefined) configPatch.slot_duration_seconds = body.slotDurationSeconds;
+    if (body.maxGenerationsPerSlot !== undefined) configPatch.max_generations_per_slot = body.maxGenerationsPerSlot;
+    if (body.durationSeconds !== undefined) configPatch.duration_seconds = body.durationSeconds;
     if (body.maxGenerations !== undefined) configPatch.max_generations = body.maxGenerations;
+    if (id === 1 && (body.slotCount !== undefined || body.slotDurationSeconds !== undefined || body.maxGenerationsPerSlot !== undefined)) {
+      const existingR1 = (await pool.query(`SELECT config_json FROM rounds WHERE id = 1`)).rows[0]?.config_json ?? {};
+      const nextSlotCount = body.slotCount ?? Number(existingR1.slot_count ?? 6);
+      const nextSlotDur = body.slotDurationSeconds ?? Number(existingR1.slot_duration_seconds ?? 300);
+      const nextPerSlot = body.maxGenerationsPerSlot ?? Number(existingR1.max_generations_per_slot ?? 3);
+      if (body.durationSeconds === undefined) configPatch.duration_seconds = nextSlotCount * nextSlotDur;
+      if (body.maxGenerations === undefined) configPatch.max_generations = nextSlotCount * nextPerSlot;
+    }
     if (body.imageProvider !== undefined) configPatch.image_provider = body.imageProvider;
     if (body.cloudflareImageModel !== undefined) configPatch.cloudflare_image_model = body.cloudflareImageModel;
     if (body.requiredTextModel !== undefined) configPatch.required_text_model = body.requiredTextModel;
@@ -703,32 +719,219 @@ adminRouter.post('/round1/analyze-exceptional', async (req, res, next) => {
 });
 
 export async function ensureDefaultRound1CuratedScene(actorUserId?: string) {
-  const r1 = (await pool.query(`SELECT reference_asset_id FROM rounds WHERE id = 1`)).rows[0];
-  if (r1?.reference_asset_id) return null;
-  const srcPath = path.resolve(__dirname, '../../assets/competition/r1_scene_rooftop.webp');
-  if (!fs.existsSync(srcPath)) return null;
   let uploaderId = actorUserId ?? null;
   if (!uploaderId) {
     const adminUser = (await pool.query(`SELECT id FROM users WHERE role_code IN ('SUPER_ADMIN','ADMIN') ORDER BY created_at ASC LIMIT 1`)).rows[0];
     uploaderId = adminUser?.id ?? null;
   }
   if (!uploaderId) return null;
-  const asset = await ingestSanitizedImage({
-    buffer: fs.readFileSync(srcPath),
-    originalMime: 'image/webp',
-    assetType: 'IMAGE',
-    visibility: 'PUBLIC',
-    subfolder: 'round1_ref',
-    uploadedBy: uploaderId,
-  });
-  await pool.query(
-    `UPDATE rounds SET reference_asset_id = $1, version = version + 1, updated_at = NOW() WHERE id = 1 AND reference_asset_id IS NULL`,
-    [asset.id]
-  );
-  invalidateSnapshotCache();
-  clearMediaCache();
-  return asset;
+
+  const rooftopPath = path.resolve(__dirname, '../../assets/competition/r1_scene_rooftop.webp');
+  const labPath = path.resolve(__dirname, '../../assets/competition/r1_scene_lab.webp');
+
+  let rooftopAssetId: string | null = null;
+  let labAssetId: string | null = null;
+
+  const r1 = (await pool.query(`SELECT reference_asset_id FROM rounds WHERE id = 1`)).rows[0];
+  if (!r1?.reference_asset_id && fs.existsSync(rooftopPath)) {
+    const asset = await ingestSanitizedImage({
+      buffer: fs.readFileSync(rooftopPath),
+      originalMime: 'image/webp',
+      assetType: 'IMAGE',
+      visibility: 'PUBLIC',
+      subfolder: 'round1_ref',
+      uploadedBy: uploaderId,
+    });
+    rooftopAssetId = asset.id;
+    await pool.query(
+      `UPDATE rounds SET reference_asset_id = $1, version = version + 1, updated_at = NOW() WHERE id = 1 AND reference_asset_id IS NULL`,
+      [asset.id]
+    );
+  } else {
+    rooftopAssetId = r1?.reference_asset_id ?? null;
+  }
+
+  // Ensure all 6 r1_reference_slots have a curated image if still blank (never overwrite Admin uploads)
+  const emptySlots = await pool
+    .query<{ slot_number: number }>(`SELECT slot_number FROM r1_reference_slots WHERE reference_asset_id IS NULL ORDER BY slot_number ASC`)
+    .catch(() => ({ rows: [] as { slot_number: number }[] }));
+
+  if (emptySlots.rows.length > 0) {
+    if (!rooftopAssetId && fs.existsSync(rooftopPath)) {
+      const a = await ingestSanitizedImage({
+        buffer: fs.readFileSync(rooftopPath),
+        originalMime: 'image/webp',
+        assetType: 'IMAGE',
+        visibility: 'PUBLIC',
+        subfolder: 'round1_ref',
+        uploadedBy: uploaderId,
+      });
+      rooftopAssetId = a.id;
+    }
+    if (!labAssetId && fs.existsSync(labPath)) {
+      const b = await ingestSanitizedImage({
+        buffer: fs.readFileSync(labPath),
+        originalMime: 'image/webp',
+        assetType: 'IMAGE',
+        visibility: 'PUBLIC',
+        subfolder: 'round1_ref',
+        uploadedBy: uploaderId,
+      });
+      labAssetId = b.id;
+    }
+    for (const { slot_number } of emptySlots.rows) {
+      const targetAsset = slot_number % 2 === 1 ? rooftopAssetId : (labAssetId ?? rooftopAssetId);
+      if (targetAsset) {
+        await pool.query(
+          `UPDATE r1_reference_slots SET reference_asset_id = $2, updated_at = NOW() WHERE slot_number = $1 AND reference_asset_id IS NULL`,
+          [slot_number, targetAsset]
+        );
+      }
+    }
+    invalidateSnapshotCache();
+    clearMediaCache();
+  }
+
+  return rooftopAssetId ? { id: rooftopAssetId } : null;
 }
+
+adminRouter.get('/round1/slots', async (_req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT slot_number, title, reference_asset_id, observation_seconds, updated_at
+         FROM r1_reference_slots
+        ORDER BY slot_number ASC`
+    );
+    res.json({ slots: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.patch(
+  '/round1/slots/:slotNumber',
+  validateBody(
+    z.object({
+      title: z.string().min(1).max(120).optional(),
+      referenceAssetId: z.string().uuid().nullable().optional(),
+      observationSeconds: z.number().int().min(5).max(300).optional(),
+    }).strict()
+  ),
+  async (req, res, next) => {
+    try {
+      const slotNumber = Number(req.params.slotNumber);
+      if (!Number.isInteger(slotNumber) || slotNumber < 1 || slotNumber > 6) {
+        return res.status(400).json({ error: 'INVALID_SLOT_NUMBER' });
+      }
+      const { rows } = await pool.query(
+        `UPDATE r1_reference_slots
+            SET title = COALESCE($2, title),
+                reference_asset_id = CASE WHEN $3::boolean THEN $4 ELSE reference_asset_id END,
+                observation_seconds = COALESCE($5, observation_seconds),
+                updated_at = NOW()
+          WHERE slot_number = $1
+          RETURNING *`,
+        [
+          slotNumber,
+          req.body.title ?? null,
+          req.body.referenceAssetId !== undefined,
+          req.body.referenceAssetId ?? null,
+          req.body.observationSeconds ?? null,
+        ]
+      );
+      if (slotNumber === 1 && req.body.referenceAssetId !== undefined) {
+        await pool.query(
+          `UPDATE rounds SET reference_asset_id = $1, version = version + 1, updated_at = NOW() WHERE id = 1`,
+          [req.body.referenceAssetId]
+        );
+      }
+      invalidateSnapshotCache();
+      clearMediaCache();
+      const snapshot = await getPublicEventSnapshot();
+      sseHub.broadcastPublicState(snapshot);
+      res.json({ slot: rows[0] });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+adminRouter.post('/round1/slots/:slotNumber/upload', upload.single('file'), async (req, res, next) => {
+  try {
+    const slotNumber = Number(req.params.slotNumber);
+    if (!Number.isInteger(slotNumber) || slotNumber < 1 || slotNumber > 6) {
+      return res.status(400).json({ error: 'INVALID_SLOT_NUMBER' });
+    }
+    if (!req.file) return res.status(400).json({ error: 'FILE_REQUIRED' });
+    const asset = await ingestSanitizedImage({
+      buffer: req.file.buffer,
+      originalMime: req.file.mimetype,
+      assetType: 'IMAGE',
+      visibility: 'PUBLIC',
+      subfolder: 'round1_ref',
+      uploadedBy: req.auth!.userId,
+    });
+    const { rows } = await pool.query(
+      `UPDATE r1_reference_slots
+          SET reference_asset_id = $2,
+              title = COALESCE(NULLIF($3, ''), title),
+              updated_at = NOW()
+        WHERE slot_number = $1
+        RETURNING *`,
+      [slotNumber, asset.id, String((req.body as any)?.title || '').trim()]
+    );
+    if (slotNumber === 1) {
+      await pool.query(`UPDATE rounds SET reference_asset_id = $1, version = version + 1, updated_at = NOW() WHERE id = 1`, [asset.id]);
+    }
+    invalidateSnapshotCache();
+    clearMediaCache();
+    const snapshot = await getPublicEventSnapshot();
+    sseHub.broadcastPublicState(snapshot);
+    res.status(201).json({ slot: rows[0], referenceAssetId: asset.id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post(
+  '/round1/slots/:slotNumber/use-curated',
+  validateBody(z.object({ sceneId: z.enum(['rooftop', 'lab']) }).strict()),
+  async (req, res, next) => {
+    try {
+      const slotNumber = Number(req.params.slotNumber);
+      if (!Number.isInteger(slotNumber) || slotNumber < 1 || slotNumber > 6) {
+        return res.status(400).json({ error: 'INVALID_SLOT_NUMBER' });
+      }
+      const filename = req.body.sceneId === 'lab' ? 'r1_scene_lab.webp' : 'r1_scene_rooftop.webp';
+      const absPath = path.resolve(__dirname, '../../assets/competition', filename);
+      if (!fs.existsSync(absPath)) {
+        return res.status(404).json({ error: 'CURATED_ASSET_MISSING' });
+      }
+      const asset = await ingestSanitizedImage({
+        buffer: fs.readFileSync(absPath),
+        originalMime: 'image/webp',
+        assetType: 'IMAGE',
+        visibility: 'PUBLIC',
+        subfolder: 'round1_ref',
+        uploadedBy: req.auth!.userId,
+      });
+      const { rows } = await pool.query(
+        `UPDATE r1_reference_slots SET reference_asset_id = $2, updated_at = NOW() WHERE slot_number = $1 RETURNING *`,
+        [slotNumber, asset.id]
+      );
+      if (slotNumber === 1) {
+        await pool.query(`UPDATE rounds SET reference_asset_id = $1, version = version + 1, updated_at = NOW() WHERE id = 1`, [asset.id]);
+      }
+      invalidateSnapshotCache();
+      clearMediaCache();
+      const snapshot = await getPublicEventSnapshot();
+      sseHub.broadcastPublicState(snapshot);
+      res.json({ slot: rows[0], referenceAssetId: asset.id });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 adminRouter.post('/round1/use-curated-scene', validateBody(z.object({ sceneId: z.enum(['rooftop', 'lab']) }).strict()), async (req, res, next) => {
   try {
@@ -1061,11 +1264,11 @@ adminRouter.delete('/round2/sessions/:id', async (req, res, next) => {
 });
 
 const r2ChallengeConfigSchema = z.object({
-  challengeOrder: z.number().int().min(1).max(5),
+  challengeOrder: z.number().int().min(1).max(6),
   title: z.string().min(1).max(160),
   stageLabel: z.string().min(1).max(120),
-  difficultyLevel: z.number().int().min(1).max(5),
-  timeAllocationSeconds: z.number().int().min(120).max(1200),
+  difficultyLevel: z.number().int().min(1).max(6),
+  timeAllocationSeconds: z.number().int().min(60).max(1200),
   maxPoints: z.number().min(1).max(100),
   initialBrief: z.string().max(5000),
   evidenceMaterial: z.array(
@@ -1094,7 +1297,8 @@ const r2ChallengeConfigSchema = z.object({
 });
 
 const r2CmsUpdateSchema = z.object({
-  challengeCount: z.union([z.literal(3), z.literal(4), z.literal(5)]),
+  mode: z.enum(['ULTRON_BREACH_ONLY', 'CAMPAIGN']).optional(),
+  challengeCount: z.union([z.literal(3), z.literal(4), z.literal(5), z.literal(6)]),
   maxTotalScore: z.number().min(10).max(200),
   assistanceLevel: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
   progressiveReveal: z.boolean(),
@@ -1102,7 +1306,7 @@ const r2CmsUpdateSchema = z.object({
   durationSeconds: z.number().int().min(180).max(7200),
   reviewSeconds: z.number().int().min(0).max(1200),
   published: z.boolean(),
-  challenges: z.array(r2ChallengeConfigSchema).min(3).max(5),
+  challenges: z.array(r2ChallengeConfigSchema).min(3).max(6),
 }).strict();
 
 adminRouter.get('/round2/cms', async (_req, res, next) => {
@@ -1567,6 +1771,113 @@ adminRouter.patch('/round5/gates/:gateNumber', validateBody(r5GateUpdateSchema),
     next(err);
   }
 });
+
+adminRouter.patch(
+  '/round5/overhaul/questions/:gateNumber',
+  validateBody(
+    z.object({
+      questionId: z.string().uuid().optional(),
+      promptText: z.string().min(5).max(3000).optional(),
+      correctAnswer: z.string().min(1).max(300).optional(),
+      acceptedAliases: z.array(z.string().min(1).max(160)).max(20).optional(),
+      unlockedClueText: z.string().max(1500).optional(),
+      hintText: z.string().max(1000).optional(),
+    }).strict()
+  ),
+  async (req, res, next) => {
+    try {
+      const gateNum = Number(req.params.gateNumber);
+      if (!Number.isInteger(gateNum) || gateNum < 1 || gateNum > 5) {
+        return res.status(400).json({ error: 'INVALID_GATE_NUMBER' });
+      }
+      if (gateNum === 3 && req.body.correctAnswer !== undefined) {
+        const cleanDigits = req.body.correctAnswer.replace(/[^0-9]/g, '');
+        if (cleanDigits.length !== 6) {
+          return res.status(422).json({
+            error: 'INVALID_KEYPAD_CODE',
+            message: 'Gate 3 Sound of the Multiverse requires an exact 6-digit numeric code.',
+          });
+        }
+      }
+      const qRes = req.body.questionId
+        ? await pool.query(`SELECT id FROM r5_questions WHERE id = $1 AND gate_number = $2`, [req.body.questionId, gateNum])
+        : await pool.query(
+            `SELECT id FROM r5_questions WHERE gate_number = $1 AND COALESCE(question_role, 'CORE') = 'CORE' AND is_active = TRUE ORDER BY display_order ASC LIMIT 1`,
+            [gateNum]
+          );
+      if (qRes.rows.length === 0) return res.status(404).json({ error: 'QUESTION_NOT_FOUND' });
+      const qId = qRes.rows[0].id;
+      const upd = await pool.query(
+        `UPDATE r5_questions
+            SET prompt_text = COALESCE($2, prompt_text),
+                correct_answer_json = CASE WHEN $3::boolean THEN to_jsonb($4::text) ELSE correct_answer_json END,
+                accepted_aliases_json = CASE WHEN $5::boolean THEN $6::jsonb ELSE accepted_aliases_json END,
+                unlocked_clue_text = COALESCE($7, unlocked_clue_text),
+                hint_text = COALESCE($8, hint_text)
+          WHERE id = $1
+          RETURNING *`,
+        [
+          qId,
+          req.body.promptText ?? null,
+          req.body.correctAnswer !== undefined,
+          req.body.correctAnswer !== undefined
+            ? gateNum === 3
+              ? req.body.correctAnswer.replace(/[^0-9]/g, '').slice(0, 6)
+              : req.body.correctAnswer.trim()
+            : '',
+          req.body.acceptedAliases !== undefined,
+          JSON.stringify(req.body.acceptedAliases ?? []),
+          req.body.unlockedClueText ?? null,
+          req.body.hintText ?? null,
+        ]
+      );
+      const { invalidateRound5MediaCache } = await import('../services/round5MediaAssets');
+      invalidateRound5MediaCache();
+      invalidateSnapshotCache();
+      res.json({ question: upd.rows[0] });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+adminRouter.put(
+  '/round5/overhaul/characters',
+  validateBody(
+    z.object({
+      characters: z.array(z.object({ id: z.string().min(1).max(64), name: z.string().min(2).max(120) })).min(2).max(12),
+      culpritCharacterId: z.string().min(1).max(64).optional(),
+    }).strict()
+  ),
+  async (req, res, next) => {
+    try {
+      const cleanChars = req.body.characters.map((c: { id: string; name: string }) => ({ id: c.id.trim(), name: c.name.trim() }));
+      await pool.query(
+        `UPDATE r5_narrative_versions
+            SET characters_json = $1::jsonb
+          WHERE version_number = (SELECT MAX(version_number) FROM r5_narrative_versions)`,
+        [JSON.stringify(cleanChars)]
+      );
+      if (req.body.culpritCharacterId) {
+        const chosen = cleanChars.find((c: { id: string; name: string }) => c.id === req.body.culpritCharacterId);
+        if (!chosen) {
+          return res.status(422).json({ error: 'INVALID_CULPRIT_ID', message: 'Culprit ID must exist in characters roster.' });
+        }
+        await pool.query(
+          `UPDATE r5_questions
+              SET correct_answer_json = to_jsonb($1::text),
+                  accepted_aliases_json = $2::jsonb
+            WHERE gate_number = 5 AND COALESCE(question_role, 'CORE') = 'CORE' AND is_active = TRUE`,
+          [chosen.id, JSON.stringify([chosen.id, chosen.name])]
+        );
+      }
+      invalidateSnapshotCache();
+      res.json({ ok: true, characters: cleanChars });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 adminRouter.post('/round5/overhaul/recap-toggle', validateBody(z.object({ released: z.boolean() }).strict()), async (req, res, next) => {
   try {

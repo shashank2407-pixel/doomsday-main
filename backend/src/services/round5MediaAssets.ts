@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import sharp from 'sharp';
+import { pool } from '../db/pool';
 
 export interface GeneratedRound5Asset {
   mediaKey: 'vault-img-01' | 'vault-aud-01';
@@ -13,8 +14,26 @@ export interface GeneratedRound5Asset {
   licenseNote: string;
 }
 
+export const R5_KEYPAD_DIGIT_FREQUENCIES: Record<string, number> = {
+  '0': 293.66, // D4
+  '1': 329.63, // E4
+  '2': 369.99, // F#4
+  '3': 415.30, // G#4
+  '4': 466.16, // A#4
+  '5': 523.25, // C5
+  '6': 587.33, // D5
+  '7': 659.25, // E5
+  '8': 739.99, // F#5
+  '9': 830.61, // G#5
+};
+export const R5_KEYPAD_OPEN_FREQUENCY = 1174.66; // D6 confirmation chime
+
 const cachedAssets = new Map<string, GeneratedRound5Asset>();
 const inFlightAssets = new Map<string, Promise<GeneratedRound5Asset | null>>();
+
+export function invalidateRound5MediaCache() {
+  cachedAssets.clear();
+}
 
 function buildAtriumOverlaySvg(): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="640" viewBox="0 0 960 640">
@@ -45,50 +64,60 @@ function buildFallbackAtriumSvg(): string {
 }
 
 /**
- * Generates an uncompressed 8kHz 16-bit mono WAV (~99 KB) encoding a warm musical
- * 3-cluster Citadel emergency chime beacon: 4 chimes, pause, 1 chime, pause, 7 chimes (= 4-1-7).
+ * Generates an uncompressed 8kHz 16-bit mono WAV encoding a 6-digit telephone/locker keypad sequence
+ * (one distinct harmonic tone per digit 0..9) followed by a 7th distinct high OPEN confirmation chime.
  */
-function buildVaultBeaconWav(): Buffer {
+function buildVaultBeaconWav(pinCode = '417925'): Buffer {
+  const digits = String(pinCode || '417925')
+    .replace(/[^0-9]/g, '')
+    .slice(0, 6)
+    .padEnd(6, '0')
+    .split('');
+
   const sampleRate = 8000;
-  const durationSec = 6.2;
+  const toneDur = 0.52;
+  const gapDur = 0.24;
+  const startLead = 0.35;
+  const openPause = 0.45;
+  const openDur = 0.72;
+  const durationSec = startLead + digits.length * (toneDur + gapDur) + openPause + openDur + 0.35;
   const totalSamples = Math.floor(sampleRate * durationSec);
   const pcm = Buffer.alloc(totalSamples * 2);
 
-  const pulses: Array<[number, number]> = [
-    // Cluster A: 4 resonant chimes (0.40s - 1.75s)
-    [0.42, 0.62],
-    [0.74, 0.94],
-    [1.06, 1.26],
-    [1.38, 1.58],
-    // Cluster B: 1 resonant chime (2.55s - 2.85s)
-    [2.58, 2.82],
-    // Cluster C: 7 resonant chimes (3.65s - 5.85s)
-    [3.68, 3.86],
-    [3.96, 4.14],
-    [4.24, 4.42],
-    [4.52, 4.70],
-    [4.80, 4.98],
-    [5.08, 5.26],
-    [5.36, 5.54],
-  ];
+  const segments: Array<{ start: number; end: number; freq: number; isOpen: boolean }> = [];
+  let cursor = startLead;
+  for (const d of digits) {
+    segments.push({
+      start: cursor,
+      end: cursor + toneDur,
+      freq: R5_KEYPAD_DIGIT_FREQUENCIES[d] ?? 466.16,
+      isOpen: false,
+    });
+    cursor += toneDur + gapDur;
+  }
+  cursor += openPause;
+  segments.push({
+    start: cursor,
+    end: cursor + openDur,
+    freq: R5_KEYPAD_OPEN_FREQUENCY,
+    isOpen: true,
+  });
 
   for (let i = 0; i < totalSamples; i++) {
     const t = i / sampleRate;
-    let sampleVal = Math.sin(2 * Math.PI * 196 * t) * 0.025; // gentle warm room hum
+    let sampleVal = Math.sin(2 * Math.PI * 140 * t) * 0.015; // subtle warm floor hum
 
-    for (const [s, e] of pulses) {
-      if (t >= s && t <= e) {
-        const localT = t - s;
-        const len = e - s;
-        // Bell chime attack + exponential harmonic tail (cleanly audible on laptop speakers)
-        const attack = Math.min(1, localT / 0.012);
-        const decay = Math.exp(-3.8 * (localT / Math.max(0.05, len)));
-        const env = attack * decay * Math.min(1, (len - localT) / 0.015);
-        const bell =
-          Math.sin(2 * Math.PI * 523.25 * t) * 0.50 + // C5 fundamental
-          Math.sin(2 * Math.PI * 783.99 * t) * 0.25 + // G5 harmonic fifth
-          Math.sin(2 * Math.PI * 1046.5 * t) * 0.12;  // C6 shimmer
-        sampleVal += bell * env * 0.72;
+    for (const seg of segments) {
+      if (t >= seg.start && t <= seg.end) {
+        const localT = t - seg.start;
+        const len = seg.end - seg.start;
+        const attack = Math.min(1, localT / 0.015);
+        const decay = Math.exp((seg.isOpen ? -2.2 : -3.0) * (localT / Math.max(0.05, len)));
+        const env = attack * decay * Math.min(1, (len - localT) / 0.02);
+        const tone = seg.isOpen
+          ? Math.sin(2 * Math.PI * seg.freq * t) * 0.50 + Math.sin(2 * Math.PI * (seg.freq * 1.25) * t) * 0.35
+          : Math.sin(2 * Math.PI * seg.freq * t) * 0.65 + Math.sin(2 * Math.PI * (seg.freq * 1.5) * t) * 0.14;
+        sampleVal += tone * env * 0.75;
         break;
       }
     }
@@ -115,11 +144,31 @@ function buildVaultBeaconWav(): Buffer {
   return Buffer.concat([header, pcm]);
 }
 
+async function resolveConfiguredGate3Pin(): Promise<string> {
+  try {
+    const res = await pool.query<{ correct_answer_json: any }>(
+      `SELECT correct_answer_json
+         FROM r5_questions
+        WHERE gate_number = 3 AND COALESCE(question_role, 'CORE') = 'CORE' AND is_active = TRUE
+        ORDER BY display_order ASC LIMIT 1`
+    );
+    const raw = String(res.rows[0]?.correct_answer_json ?? '');
+    const digits = raw.replace(/[^0-9]/g, '');
+    return digits.length >= 6 ? digits.slice(0, 6) : '417925';
+  } catch {
+    return '417925';
+  }
+}
+
 export async function getRound5NarrativeAsset(mediaKey: string): Promise<GeneratedRound5Asset | null> {
   if (mediaKey !== 'vault-img-01' && mediaKey !== 'vault-aud-01') return null;
-  const cached = cachedAssets.get(mediaKey);
+
+  const pinCode = mediaKey === 'vault-aud-01' ? await resolveConfiguredGate3Pin() : '';
+  const cacheKey = mediaKey === 'vault-aud-01' ? `vault-aud-01:${pinCode}` : 'vault-img-01';
+
+  const cached = cachedAssets.get(cacheKey);
   if (cached) return cached;
-  const pending = inFlightAssets.get(mediaKey);
+  const pending = inFlightAssets.get(cacheKey);
   if (pending) return pending;
 
   const loader = (async (): Promise<GeneratedRound5Asset | null> => {
@@ -149,11 +198,11 @@ export async function getRound5NarrativeAsset(mediaKey: string): Promise<Generat
         opaqueFilename: 'vault-img-01.png',
         licenseNote: 'Original generated Citadel Atrium mystery scene (960x640 lossless PNG, zero external deps).',
       };
-      cachedAssets.set(mediaKey, asset);
+      cachedAssets.set(cacheKey, asset);
       return asset;
     }
 
-    const wavBuffer = buildVaultBeaconWav();
+    const wavBuffer = buildVaultBeaconWav(pinCode);
     const asset: GeneratedRound5Asset = {
       mediaKey: 'vault-aud-01',
       mimeType: 'audio/wav',
@@ -161,15 +210,15 @@ export async function getRound5NarrativeAsset(mediaKey: string): Promise<Generat
       sha256: crypto.createHash('sha256').update(wavBuffer).digest('hex'),
       byteLength: wavBuffer.byteLength,
       opaqueFilename: 'vault-aud-01.wav',
-      licenseNote: 'Programmatic 8kHz 16-bit mono harmonic chime beacon (~99 KB WAV, offline-capable).',
+      licenseNote: 'Programmatic 8kHz 16-bit mono 7-tone Locker Keypad WAV (6 digit tones + OPEN chime).',
     };
-    cachedAssets.set(mediaKey, asset);
+    cachedAssets.set(cacheKey, asset);
     return asset;
   })().finally(() => {
-    inFlightAssets.delete(mediaKey);
+    inFlightAssets.delete(cacheKey);
   });
 
-  inFlightAssets.set(mediaKey, loader);
+  inFlightAssets.set(cacheKey, loader);
   return loader;
 }
 

@@ -132,7 +132,7 @@ export function computePairwiseTimelineAccuracy(submittedOrder: unknown, correct
       }
     }
   }
-  const orderingScore = Math.round(((correctPairs / totalPairs) * 8) * 100) / 100;
+  const orderingScore = Math.round(((correctPairs / totalPairs) * 15) * 100) / 100;
   return { correctPairs, totalPairs, orderingScore };
 }
 
@@ -143,29 +143,16 @@ export function computeRound3LayerADeterministicScores(
   deterministicTotal: number;
   breakdown: Record<string, any>;
 } {
-  const c1 = snapshot.case1 ?? {};
   const c2 = snapshot.case2 ?? {};
   const c3 = snapshot.case3 ?? {};
   const c4 = snapshot.case4 ?? {};
-  const c5 = snapshot.case5 ?? {};
 
-  const k1 = cases.find((c) => Number(c.case_number) === 1)?.answer_key_json ?? {};
   const k2 = cases.find((c) => Number(c.case_number) === 2)?.answer_key_json ?? {};
   const k3 = cases.find((c) => Number(c.case_number) === 3)?.answer_key_json ?? {};
   const k4 = cases.find((c) => Number(c.case_number) === 4)?.answer_key_json ?? {};
-  const k5 = cases.find((c) => Number(c.case_number) === 5)?.answer_key_json ?? {};
 
-  // Case 1 Deterministic (6 + 4 = 10 pts)
-  const acceptedVerdicts: string[] = Array.isArray(k1.acceptedVerdicts) ? k1.acceptedVerdicts : ['ALTERED'];
-  const c1Verdict = String(c1.verdict ?? '').trim().toUpperCase();
-  const c1AlterationPts = acceptedVerdicts.includes(c1Verdict) ? 6 : 0;
-
-  const propText = (String(c1.alteredProperty ?? '') + ' ' + String(c1.location ?? '') + ' ' + String(c1.explanation ?? '')).toLowerCase();
-  const targetProps: string[] = Array.isArray(k1.targetProperties) ? k1.targetProperties : [];
-  const propHits = targetProps.filter((tok) => propText.includes(tok.toLowerCase())).length;
-  const c1PropertyPts = c1AlterationPts === 0 ? 0 : propHits >= 2 ? 4 : propHits === 1 ? 2 : 0;
-
-  // Case 2 Deterministic (5 + 4 + 3 = 12 pts)
+  // Case 1 (25 pts) is evaluated strictly by Judges on Visual Overlay + Technical Explanation
+  // Case 2 Automated Objective (15 + 5 + 3 + 2 = 25 pts)
   const k2Map: Record<string, string> = k2.classifications ?? {};
   const c2Class: Record<string, string> = c2.classifications ?? {};
   let c2ClassPts = 0;
@@ -174,25 +161,25 @@ export function computeRound3LayerADeterministicScores(
     const got = String(c2Class[srcId] ?? '').trim().toUpperCase();
     const ok = got === expectedClass;
     c2ItemResults[srcId] = ok;
-    if (ok) c2ClassPts += 1;
+    if (ok) c2ClassPts += 3;
   }
   const supPick = String(c2.strongestSupport ?? '').trim().toUpperCase();
   const misPick = String(c2.misleadingSource ?? '').trim().toUpperCase();
   const supOk = (Array.isArray(k2.acceptedStrongestSupport) ? k2.acceptedStrongestSupport : ['SRC-2A', 'SRC-2E']).includes(supPick);
   const misOk = (Array.isArray(k2.acceptedMisleading) ? k2.acceptedMisleading : ['SRC-2C']).includes(misPick);
-  const c2RelationPts = (supOk ? 2 : 0) + (misOk ? 2 : 0);
+  const c2RelationPts = (supOk ? 5 : 0) + (misOk ? 3 : 0);
   const c2Conc = String(c2.overallConclusion ?? '').trim().toUpperCase();
-  const c2ConclusionPts = (Array.isArray(k2.acceptedConclusions) ? k2.acceptedConclusions : ['CONTRADICTED']).includes(c2Conc) ? 3 : 0;
+  const c2ConclusionPts = (Array.isArray(k2.acceptedConclusions) ? k2.acceptedConclusions : ['CONTRADICTED']).includes(c2Conc) ? 2 : 0;
 
-  // Case 3 Deterministic (8 + 5 = 13 pts)
+  // Case 3 Automated Objective (15 timeline + 10 objective inconsistency choice = 25 pts)
   const correctOrder: string[] = Array.isArray(k3.correctOrder) ? k3.correctOrder : ['EVT-01', 'EVT-02', 'EVT-03', 'EVT-04', 'EVT-05', 'EVT-06'];
   const pairEval = computePairwiseTimelineAccuracy(c3.orderedEventIds, correctOrder);
-  const incText = String(c3.temporalInconsistency ?? '').toLowerCase();
-  const clusters: string[][] = Array.isArray(k3.inconsistencyKeywords) ? k3.inconsistencyKeywords : [];
-  const clusterHits = clusters.filter((grp) => grp.some((kw) => incText.includes(kw.toLowerCase()))).length;
-  const c3InconsistencyPts = clusterHits >= 3 ? 5 : clusterHits === 2 ? 3.5 : clusterHits === 1 ? 1.5 : 0;
+  const acceptedIncChoice = String(k3.acceptedInconsistencyChoiceId || 'INC_PRE_STAGED_TICKET').trim();
+  const incChoice = String(c3.inconsistencyChoiceId ?? '').trim();
+  const incChoiceOk = incChoice.length > 0 && incChoice === acceptedIncChoice;
+  const c3InconsistencyPts = incChoiceOk ? 10 : 0;
 
-  // Case 4 Deterministic (8 + 3 = 11 pts)
+  // Case 4 Automated Objective (4 x 4 = 16 witness + 5 evidence citation + 4 objective reconciliation = 25 pts)
   const k4Map: Record<string, string> = k4.classifications ?? {};
   const c4Class: Record<string, string> = c4.classifications ?? {};
   let c4ClassPts = 0;
@@ -201,66 +188,21 @@ export function computeRound3LayerADeterministicScores(
     const got = String(c4Class[witId] ?? '').trim().toUpperCase();
     const ok = got === expectedClass;
     c4ItemResults[witId] = ok;
-    if (ok) c4ClassPts += 2;
+    if (ok) c4ClassPts += 4;
   }
   const c4RawRefs = Array.isArray(c4.citedEvidenceIds)
     ? c4.citedEvidenceIds.map((x: any) => String(x || '').trim().toUpperCase())
     : [];
   const validCanonRefs = new Set(['SRC-2A', 'SRC-2C', 'SRC-2D', 'SRC-2E', 'EVT-02', 'EVT-03', 'EVT-04', 'EVT-06', 'EV-1B']);
   const c4UniqueValid = Array.from(new Set(c4RawRefs.filter((r: string) => validCanonRefs.has(r))));
-  const c4RefPts = Math.min(3, Number((c4UniqueValid.length * 1.5).toFixed(2)));
-
-  // Case 5 Deterministic Evidence References (max 6 pts: min 4 distinct valid IDs x 1.5 pts)
-  const validInventory = new Set<string>(Array.isArray(k5.validEvidenceIds) ? k5.validEvidenceIds.map((x: string) => x.toUpperCase()) : []);
-  const relevantCanonIds = new Set<string>(['EV-1A', 'EV-1B', 'EV-1DIFF', 'SRC-2A', 'SRC-2C', 'SRC-2D', 'SRC-2E', 'EVT-01', 'EVT-02', 'EVT-03', 'EVT-04', 'EVT-05', 'EVT-06', 'WIT-4A', 'WIT-4B', 'WIT-4D']);
-  const reportTextCombined = [
-    c5.overallConclusion,
-    c5.strongestSupportingEvidence,
-    c5.misleadingEvidence,
-    c5.crossCaseConnections,
-    c5.mostImportantContradiction,
-    c5.reconstructedSequence,
-    c5.remainingUncertainties,
-    c5.confidenceJustification,
-  ]
-    .map((x) => String(x || '').toUpperCase())
-    .join(' ');
-
-  const submittedRefs: Array<{ id: string; usageNote?: string }> = Array.isArray(c5.evidenceReferences)
-    ? c5.evidenceReferences.map((item: any) =>
-        typeof item === 'string'
-          ? { id: item.trim().toUpperCase(), usageNote: '' }
-          : { id: String(item?.id ?? '').trim().toUpperCase(), usageNote: String(item?.note ?? '').trim() }
-      )
-    : [];
-
-  const seenValidIds = new Set<string>();
-  const rejectedRefs: string[] = [];
-  for (const ref of submittedRefs) {
-    if (!ref.id) continue;
-    if (!validInventory.has(ref.id) || !relevantCanonIds.has(ref.id)) {
-      rejectedRefs.push(ref.id);
-      continue;
-    }
-    // Check either usageNote provided (>= 5 chars) OR evidence ID explicitly integrated inside written report narrative
-    const explained = (ref.usageNote && ref.usageNote.length >= 5) || reportTextCombined.includes(ref.id);
-    if (explained) {
-      seenValidIds.add(ref.id);
-    }
-  }
-  // Also auto-detect distinct valid IDs cited directly inside strong narrative sections if evidenceReferences list wasn't used standalone
-  for (const id of validInventory) {
-    if (relevantCanonIds.has(id) && reportTextCombined.includes(id)) {
-      seenValidIds.add(id);
-    }
-  }
-  const c5ValidRefCount = seenValidIds.size;
-  const c5EvidencePts = Math.min(6, Number((c5ValidRefCount * 1.5).toFixed(2)));
+  const c4RefPts = Math.min(5, Number((c4UniqueValid.length * 2.5).toFixed(2)));
+  const acceptedRecChoice = String(k4.acceptedReconciliationChoiceId || 'REC_ISOLATED_CIRCUIT').trim();
+  const recChoice = String(c4.reconciliationChoiceId ?? '').trim();
+  const recChoiceOk = recChoice.length > 0 && recChoice === acceptedRecChoice;
+  const c4RecPts = recChoiceOk ? 4 : 0;
 
   const deterministicTotal = Number(
     (
-      c1AlterationPts +
-      c1PropertyPts +
       c2ClassPts +
       c2RelationPts +
       c2ConclusionPts +
@@ -268,18 +210,17 @@ export function computeRound3LayerADeterministicScores(
       c3InconsistencyPts +
       c4ClassPts +
       c4RefPts +
-      c5EvidencePts
+      c4RecPts
     ).toFixed(2)
   );
 
   return {
     deterministicTotal,
     breakdown: {
-      case1: { alterationId: c1AlterationPts, locationProperty: c1PropertyPts, subtotalDeterministic: c1AlterationPts + c1PropertyPts, maxDeterministic: 10 },
-      case2: { classifications: c2ClassPts, itemResults: c2ItemResults, claimRelation: c2RelationPts, conclusion: c2ConclusionPts, subtotalDeterministic: c2ClassPts + c2RelationPts + c2ConclusionPts, maxDeterministic: 12 },
-      case3: { ...pairEval, inconsistency: c3InconsistencyPts, subtotalDeterministic: Number((pairEval.orderingScore + c3InconsistencyPts).toFixed(2)), maxDeterministic: 13 },
-      case4: { classifications: c4ClassPts, itemResults: c4ItemResults, evidenceRefs: c4RefPts, subtotalDeterministic: c4ClassPts + c4RefPts, maxDeterministic: 11 },
-      case5: { validDistinctRefCount: c5ValidRefCount, validIds: Array.from(seenValidIds), rejectedIds: rejectedRefs, evidenceRefs: c5EvidencePts, subtotalDeterministic: c5EvidencePts, maxDeterministic: 6 },
+      case1: { subtotalDeterministic: 0, maxDeterministic: 0, judgeMax: 25 },
+      case2: { classifications: c2ClassPts, itemResults: c2ItemResults, claimRelation: c2RelationPts, conclusion: c2ConclusionPts, subtotalDeterministic: c2ClassPts + c2RelationPts + c2ConclusionPts, maxDeterministic: 25 },
+      case3: { ...pairEval, inconsistencyChoiceOk: incChoiceOk, inconsistency: c3InconsistencyPts, subtotalDeterministic: Number((pairEval.orderingScore + c3InconsistencyPts).toFixed(2)), maxDeterministic: 25 },
+      case4: { classifications: c4ClassPts, itemResults: c4ItemResults, evidenceRefs: c4RefPts, reconciliationChoiceOk: recChoiceOk, reconciliationPts: c4RecPts, subtotalDeterministic: Number((c4ClassPts + c4RefPts + c4RecPts).toFixed(2)), maxDeterministic: 25 },
     },
   };
 }
@@ -303,24 +244,24 @@ async function ensureWorkspaceRow(teamId: string, db: DbQueryable = pool) {
 }
 
 function buildSnapshotPayload(ws: any) {
+  const c1Tech = String(ws.case1_json?.technicalExplanation || ws.case1_json?.explanation || '').trim();
   return {
     case1: ws.case1_json ?? {},
     case2: ws.case2_json ?? {},
     case3: ws.case3_json ?? {},
     case4: ws.case4_json ?? {},
-    case5: ws.case5_json ?? {},
     notesText: ws.notes_text ?? '',
     bookmarks: Array.isArray(ws.bookmarks_json) ? ws.bookmarks_json : [],
     incompleteFields: [
-      !ws.case1_json?.verdict ? 'Case 1: Alteration Verdict' : null,
-      !ws.case1_json?.explanation ? 'Case 1: Alteration Explanation' : null,
+      !c1Tech ? 'Case 1: Visual Overlay Technical Explanation' : null,
       Object.keys(ws.case2_json?.classifications ?? {}).length < 5 ? 'Case 2: Missing Source Classifications' : null,
-      !ws.case2_json?.overallConclusion ? 'Case 2: Sufficiency Conclusion' : null,
+      !ws.case2_json?.strongestSupport || !ws.case2_json?.misleadingSource || !ws.case2_json?.overallConclusion
+        ? 'Case 2: Objective Source Relationship Selection'
+        : null,
       !Array.isArray(ws.case3_json?.orderedEventIds) || ws.case3_json.orderedEventIds.length < 6 ? 'Case 3: Complete 6-Event Timeline' : null,
-      !ws.case3_json?.temporalInconsistency ? 'Case 3: Temporal Inconsistency' : null,
+      !ws.case3_json?.inconsistencyChoiceId ? 'Case 3: Temporal Contradiction Selection' : null,
       Object.keys(ws.case4_json?.classifications ?? {}).length < 4 ? 'Case 4: Missing Witness Classifications' : null,
-      !ws.case5_json?.overallConclusion ? 'Case 5: Overall Conclusion' : null,
-      !ws.case5_json?.confidenceLevel ? 'Case 5: Confidence Assessment' : null,
+      !ws.case4_json?.reconciliationChoiceId ? 'Case 4: Objective Reconciliation Selection' : null,
     ].filter(Boolean),
   };
 }
@@ -390,6 +331,24 @@ export async function autoSubmitExpiredRound3Workspaces(reason = 'DEADLINE_EXPIR
         await client.query(
           `INSERT INTO r3_bureau_ai_grading_jobs (submission_id, status) VALUES ($1, 'QUEUED')`,
           [subId]
+        );
+        const autoScoreIns = await client.query<{ id: string }>(
+          `INSERT INTO score_entries
+            (team_id, round_id, category, points_delta, score_source, reason)
+           VALUES ($1, 3, 'R3_BUREAU_FORENSICS', $2, 'AUTO_CALC', 'Cases 2-4 Automated Objective Score (deadline lock)')
+           RETURNING id`,
+          [ws.team_id, det.deterministicTotal]
+        );
+        await client.query(`UPDATE r3_bureau_submissions SET score_entry_id = $2 WHERE id = $1`, [subId, autoScoreIns.rows[0].id]);
+        await client.query(
+          `INSERT INTO round_participation (round_id, team_id, computed_total_score)
+           VALUES (3, $1, $2)
+           ON CONFLICT (round_id, team_id)
+           DO UPDATE SET computed_total_score = COALESCE((
+             SELECT SUM(points_delta) FROM score_entries WHERE round_id = 3 AND team_id = $1
+                AND id NOT IN (SELECT supersedes_entry_id FROM score_entries WHERE supersedes_entry_id IS NOT NULL)
+           ), 0)`,
+          [ws.team_id, det.deterministicTotal]
         );
       }
 
@@ -538,14 +497,18 @@ async function getCachedR3BureauCatalog() {
   if (r3BureauCatalogInFlight) return r3BureauCatalogInFlight;
   const gen = r3BureauCacheGen;
   const loader = Promise.all([
-    // STRICT SECURITY: NEVER select answer_key_json for participants!
+    // STRICT SECURITY: NEVER select secret answer keys for participants — only public choice lists for Cases 3 & 4!
     pool.query(
-      `SELECT case_number, code, title, category, suggested_seconds, max_points, briefing_md, objective, prompt_config_json, public_rubric_json
-         FROM r3_bureau_cases WHERE is_active = TRUE ORDER BY case_number ASC`
+      `SELECT case_number, code, title, category, suggested_seconds, max_points, briefing_md, objective, prompt_config_json, public_rubric_json,
+              jsonb_build_object(
+                'inconsistencyChoices', answer_key_json->'inconsistencyChoices',
+                'reconciliationChoices', answer_key_json->'reconciliationChoices'
+              ) AS public_choices_json
+         FROM r3_bureau_cases WHERE is_active = TRUE AND case_number <= 4 ORDER BY case_number ASC`
     ),
     pool.query(
       `SELECT id, evidence_code, case_number, evidence_type, title, subtitle, content_body, metadata_json, programmatic_variant, display_order
-         FROM r3_bureau_evidence WHERE is_active = TRUE ORDER BY case_number ASC, display_order ASC`
+         FROM r3_bureau_evidence WHERE is_active = TRUE AND case_number <= 4 ORDER BY case_number ASC, display_order ASC`
     ),
   ])
     .then(([casesRes, evidenceRes]) => {
@@ -651,6 +614,7 @@ export async function getRound3BureauWorkspace(params: { teamId: string; userId:
       briefing: c.briefing_md,
       objective: c.objective,
       publicRubric: c.public_rubric_json,
+      publicChoices: c.public_choices_json ?? {},
     })),
     evidence: evidenceRes.rows.map((e) => ({
       id: e.id,
@@ -907,6 +871,26 @@ export async function submitRound3BureauFinal(params: {
 
     await client.query(`INSERT INTO r3_bureau_ai_grading_jobs (submission_id, status) VALUES ($1, 'QUEUED')`, [insSub.id]);
 
+    // Immediately commit automated Cases 2-4 deterministic score into score_entries & round_participation
+    const autoEntryRes = await client.query<{ id: string }>(
+      `INSERT INTO score_entries
+        (team_id, round_id, category, points_delta, score_source, actor_user_id, reason)
+       VALUES ($1, 3, 'R3_BUREAU_FORENSICS', $2, 'AUTO_CALC', $3, 'Cases 2-4 Automated Objective Score')
+       RETURNING id`,
+      [params.teamId, det.deterministicTotal, params.userId]
+    );
+    await client.query(`UPDATE r3_bureau_submissions SET score_entry_id = $2 WHERE id = $1`, [insSub.id, autoEntryRes.rows[0].id]);
+    await client.query(
+      `INSERT INTO round_participation (round_id, team_id, eligibility_status, computed_total_score)
+       VALUES (3, $1, 'ELIGIBLE', $2)
+       ON CONFLICT (round_id, team_id)
+       DO UPDATE SET computed_total_score = COALESCE((
+         SELECT SUM(points_delta) FROM score_entries WHERE round_id = 3 AND team_id = $1
+            AND id NOT IN (SELECT supersedes_entry_id FROM score_entries WHERE supersedes_entry_id IS NOT NULL)
+       ), 0)`,
+      [params.teamId, det.deterministicTotal]
+    );
+
     await writeAuditLog(
       {
         actorUserId: params.userId,
@@ -1146,19 +1130,9 @@ export async function saveRound3BureauJudgeScore(params: {
   judgeComments: string;
   overrideReason?: string;
 }) {
+  // Judges evaluate ONLY Case 1 Technical Explanation (0..25 pts); Cases 2-4 (0..75 pts) are auto-scored!
   const MAX_BY_CRITERION: Record<string, number> = {
-    c1_explanation: 3,
-    c1_rendering: 2,
-    c2_justification: 3,
-    c3_semantics: 3,
-    c3_reasoning: 4,
-    c4_coexistence: 5,
-    c4_reasoning: 4,
-    c5_conclusion: 6,
-    c5_crossCase: 6,
-    c5_uncertainties: 4,
-    c5_consistency: 4,
-    c5_justification: 4,
+    c1_explanation: 25,
   };
 
   let freeTextTotal = 0;
@@ -1267,8 +1241,9 @@ export async function validateRound3BureauCms(): Promise<{ valid: boolean; check
 
   const checks: Array<{ name: string; ok: boolean; detail: string }> = [];
 
-  checks.push({ name: 'Five Cases Present', ok: cases.length === 5, detail: `Found ${cases.length}/5 active cases.` });
-  const sumMax = cases.reduce((s, c) => s + Number(c.max_points ?? 0), 0);
+  const activeCases = cases.filter((c) => Number(c.case_number) <= 4);
+  checks.push({ name: 'Cases 1–4 Present', ok: activeCases.length === 4, detail: `Found ${activeCases.length}/4 active cases (Case 5 disabled).` });
+  const sumMax = activeCases.reduce((s, c) => s + Number(c.max_points ?? 0), 0);
   checks.push({ name: 'Total Points Equal 100', ok: Math.abs(sumMax - 100) < 0.01, detail: `Total points = ${sumMax}/100.` });
 
   const case1Pair = await validateCase1ForensicPair();
@@ -1278,11 +1253,11 @@ export async function validateRound3BureauCms(): Promise<{ valid: boolean; check
     detail: case1Pair.valid ? `Verified ${case1Pair.changedPixels} differing pixels on EV-1A vs EV-1B.` : (case1Pair.reason || 'Invalid'),
   });
 
-  const c2 = cases.find((c) => Number(c.case_number) === 2);
+  const c2 = activeCases.find((c) => Number(c.case_number) === 2);
   const c2Keys = Object.keys(c2?.answer_key_json?.classifications ?? {});
   checks.push({ name: 'Case 2 Five Source Keys', ok: c2Keys.length === 5, detail: `${c2Keys.length}/5 source classifications defined.` });
 
-  const c3 = cases.find((c) => Number(c.case_number) === 3);
+  const c3 = activeCases.find((c) => Number(c.case_number) === 3);
   const c3Order = c3?.answer_key_json?.correctOrder ?? [];
   const evtRows = evidence.filter((e) => Number(e.case_number) === 3 && e.evidence_type === 'TIMELINE_EVENT');
   const utcTimes = evtRows.map((e) => ({ id: e.evidence_code, ms: Date.parse(e.metadata_json?.occurredAtUtc ?? '') })).sort((a, b) => a.ms - b.ms);
@@ -1292,15 +1267,9 @@ export async function validateRound3BureauCms(): Promise<{ valid: boolean; check
     c3Order.every((id: string, idx: number) => utcTimes[idx]?.id === id && Number.isFinite(utcTimes[idx].ms));
   checks.push({ name: 'Case 3 Timeline UTC Consistency', ok: timelineConsistent, detail: timelineConsistent ? 'All 6 UTC timestamps strictly ordered and consistent.' : 'Timeline mismatch or missing UTC dates.' });
 
-  const c4 = cases.find((c) => Number(c.case_number) === 4);
+  const c4 = activeCases.find((c) => Number(c.case_number) === 4);
   const c4Keys = Object.keys(c4?.answer_key_json?.classifications ?? {});
   checks.push({ name: 'Case 4 Four Witness Keys', ok: c4Keys.length === 4, detail: `${c4Keys.length}/4 witness classifications defined.` });
-
-  const c5 = cases.find((c) => Number(c.case_number) === 5);
-  const evSet = new Set(evidence.map((e) => e.evidence_code));
-  const c5ValidRefs: string[] = c5?.answer_key_json?.validEvidenceIds ?? [];
-  const allRefsResolve = c5ValidRefs.length >= 4 && c5ValidRefs.every((id) => evSet.has(id));
-  checks.push({ name: 'Evidence References Resolve', ok: allRefsResolve, detail: `${c5ValidRefs.length} valid evidence IDs resolve cleanly.` });
 
   const pacSum =
     settings.phasePacingSeconds.briefing +
@@ -1308,7 +1277,6 @@ export async function validateRound3BureauCms(): Promise<{ valid: boolean; check
     settings.phasePacingSeconds.case2 +
     settings.phasePacingSeconds.case3 +
     settings.phasePacingSeconds.case4 +
-    settings.phasePacingSeconds.case5 +
     settings.phasePacingSeconds.review;
   checks.push({
     name: 'Duration & Phase Pacing Align',

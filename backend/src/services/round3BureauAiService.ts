@@ -359,31 +359,18 @@ export async function generateProvisionalReasoningEvaluations(params: {
   const specs: Array<{ caseNum: number; criterionId: string; label: string; maxScore: number; text: string; keySummary: string }> = [];
 
   const c1 = params.snapshot.case1 || {};
-  const c2 = params.snapshot.case2 || {};
-  const c3 = params.snapshot.case3 || {};
-  const c4 = params.snapshot.case4 || {};
-  const c5 = params.snapshot.case5 || {};
-
   const k1 = params.cases.find((c) => Number(c.case_number) === 1)?.answer_key_json ?? {};
-  const k2 = params.cases.find((c) => Number(c.case_number) === 2)?.answer_key_json ?? {};
-  const k3 = params.cases.find((c) => Number(c.case_number) === 3)?.answer_key_json ?? {};
-  const k4 = params.cases.find((c) => Number(c.case_number) === 4)?.answer_key_json ?? {};
-  const k5 = params.cases.find((c) => Number(c.case_number) === 5)?.answer_key_json ?? {};
+  const c1Text = String(c1.technicalExplanation || c1.explanation || '');
 
-  specs.push(
-    { caseNum: 1, criterionId: 'c1_explanation', label: 'Case 1: Explanation of alteration', maxScore: 3, text: String(c1.explanation || ''), keySummary: String(k1.idealExplanation || '') },
-    { caseNum: 1, criterionId: 'c1_rendering', label: 'Case 1: Distinguish from crop/scale/compression', maxScore: 2, text: String(c1.renderingDistinction || ''), keySummary: String(k1.idealRenderingDistinction || '') },
-    { caseNum: 2, criterionId: 'c2_justification', label: 'Case 2: Source verification justification', maxScore: 3, text: String(c2.justification || ''), keySummary: String(k2.idealJustification || '') },
-    { caseNum: 3, criterionId: 'c3_semantics', label: 'Case 3: Timestamp semantics analysis', maxScore: 3, text: String(c3.timestampSemantics || ''), keySummary: String(k3.idealSemantics || '') },
-    { caseNum: 3, criterionId: 'c3_reasoning', label: 'Case 3: Timeline reasoning', maxScore: 4, text: String(c3.reasoning || ''), keySummary: String(k3.idealInconsistency || '') },
-    { caseNum: 4, criterionId: 'c4_coexistence', label: 'Case 4: Contradiction & coexistence analysis', maxScore: 5, text: String(c4.coexistenceAnalysis || ''), keySummary: String(k4.idealCoexistence || '') },
-    { caseNum: 4, criterionId: 'c4_reasoning', label: 'Case 4: Statement classification reasoning', maxScore: 4, text: String(c4.reasoning || ''), keySummary: String(k4.idealCoexistence || '') },
-    { caseNum: 5, criterionId: 'c5_conclusion', label: 'Case 5: Overall forensic conclusion', maxScore: 6, text: String(c5.overallConclusion || ''), keySummary: String(k5.idealConclusion || '') },
-    { caseNum: 5, criterionId: 'c5_crossCase', label: 'Case 5: Cross-case analytical connections', maxScore: 6, text: String(c5.crossCaseConnections || ''), keySummary: String(k5.idealConclusion || '') },
-    { caseNum: 5, criterionId: 'c5_uncertainties', label: 'Case 5: Remaining uncertainties & limitations', maxScore: 4, text: String(c5.remainingUncertainties || ''), keySummary: 'Explicitly acknowledges SRC-2D / WIT-4D gaps without inventing facts.' },
-    { caseNum: 5, criterionId: 'c5_consistency', label: 'Case 5: Logical consistency', maxScore: 4, text: String(c5.mostImportantContradiction || '') + ' ' + String(c5.reconstructedSequence || ''), keySummary: String(k5.idealConclusion || '') },
-    { caseNum: 5, criterionId: 'c5_justification', label: 'Case 5: Confidence calibration & justification', maxScore: 4, text: String(c5.confidenceLevel || '') + ': ' + String(c5.confidenceJustification || ''), keySummary: 'Calibrated HIGH/MODERATE justified by empirical telemetry.' }
-  );
+  // Judges grade ONLY Case 1 Technical Explanation (0..25 pts); Cases 2-4 are 100% auto-scored!
+  specs.push({
+    caseNum: 1,
+    criterionId: 'c1_explanation',
+    label: 'Case 1: Visual Overlay Technical Explanation',
+    maxScore: 25,
+    text: c1Text,
+    keySummary: String(k1.idealExplanation || 'Identify chest emblem & crate seal alterations vs EV-1A baseline and distinguish deliberate image tampering from cropping/scaling/compression.'),
+  });
 
   const geminiCtx = params.submitterUserId
     ? await getDecryptedParticipantGeminiContext(params.submitterUserId).catch(() => null)

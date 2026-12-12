@@ -57,12 +57,49 @@ interface PendingConfirm {
 
 const FRAGMENTS = ['FRAG-01', 'FRAG-02', 'FRAG-03', 'FRAG-04'] as const;
 
+const KEYPAD_TONES: Record<string, number> = {
+  '0': 293.66,
+  '1': 329.63,
+  '2': 369.99,
+  '3': 415.3,
+  '4': 466.16,
+  '5': 523.25,
+  '6': 587.33,
+  '7': 659.25,
+  '8': 739.99,
+  '9': 830.61,
+  OPEN: 1174.66,
+};
+
+function playKeypadTone(key: string) {
+  try {
+    const AudioCtx = (window as any).AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const freq = KEYPAD_TONES[key] ?? 466.16;
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, ctx.currentTime);
+    gain.gain.setValueAtTime(0.18, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + (key === 'OPEN' ? 0.35 : 0.18));
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + (key === 'OPEN' ? 0.36 : 0.2));
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 450);
+  } catch {
+    // WebAudio optional in headless/browser-restricted modes
+  }
+}
+
 export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swappedClues }) => {
   const [state, setState] = useState<any>(null);
   const [selectedChapter, setSelectedChapter] = useState<number>(1);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [timelineOrders, setTimelineOrders] = useState<Record<string, string[]>>({});
-  const [vaultCoords, setVaultCoords] = useState({ instigator: '', firmware: '', sealBadge: '', utcTime: '' });
   const [fallbackInputs, setFallbackInputs] = useState<Record<string, string>>({});
   const [draftVersions, setDraftVersions] = useState<Record<string, number>>({});
   const [saveBadge, setSaveBadge] = useState<'IDLE' | 'SAVING' | 'SAVED' | 'CONFLICT' | 'FAILED'>('IDLE');
@@ -210,15 +247,8 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
     [draftVersions]
   );
 
-  // Sync structured 4-coordinate Vault Vector into Chapter 5 primary input
-  const synthesizedVaultVector = useMemo(() => {
-    const a = vaultCoords.instigator.trim().toUpperCase().replace(/\s+/g, '');
-    const b = vaultCoords.firmware.trim().toUpperCase().replace(/\s+/g, '');
-    const c = vaultCoords.sealBadge.trim().replace(/[^0-9]/g, '');
-    const d = vaultCoords.utcTime.trim().replace(/[^0-9]/g, '');
-    if (!a && !b && !c && !d) return '';
-    return `${a}-${b}-${c}-${d}`;
-  }, [vaultCoords]);
+  // Characters roster for Gate 5 Suspect Identification (zero culprit metadata exposed)
+  const charactersList: Array<{ id: string; name: string }> = state?.characters ?? [];
 
   const moveTimelineItem = (questionId: string, idx: number, dir: -1 | 1) => {
     setTimelineOrders((prev) => {
@@ -259,10 +289,7 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
     if (submittingQId === qId) return;
     setError('');
     setFeedback('');
-    let payload: unknown = gateNumber === 4 && question.question_role !== 'OPTIONAL' ? timelineOrders[qId] : answers[qId] ?? '';
-    if (gateNumber === 5 && (!payload || String(payload).trim() === '') && synthesizedVaultVector) {
-      payload = synthesizedVaultVector;
-    }
+    const payload: unknown = gateNumber === 4 && question.question_role !== 'OPTIONAL' ? timelineOrders[qId] : answers[qId] ?? '';
 
     const doSubmit = async () => {
       if (submittingQId === qId) return;
@@ -318,10 +345,11 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
     };
 
     if (gateNumber === 5 && question.question_role !== 'OPTIONAL') {
+      const selectedChar = charactersList.find((c) => c.id === String(payload));
       setPendingConfirm({
-        title: 'Stabilize Doomsday Vault (Final Lock)',
-        description: `Submit Final Vault Stabilization Vector "${String(payload || '(empty)')}"? Successful validation locks your official finale completion and triggers the Stage 1 Ending Debrief.`,
-        confirmLabel: 'Confirm & Stabilize Vault',
+        title: 'Confirm Final Imposter Identification',
+        description: `Accuse "${selectedChar ? selectedChar.name : String(payload || '(unselected)')}" as the Vault sabotage mastermind? A verified identification completes the Doomsday Vault finale.`,
+        confirmLabel: 'Confirm & Identify Imposter',
         tone: 'emerald',
         action: doSubmit,
       });
@@ -931,7 +959,17 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                   </div>
                 )}
 
-                {/* Chapter 4 Timeline Ordering vs Text Inputs vs Chapter 5 Multi-Step Vault Synthesizer */}
+                {/* Gate 2 Server-Gated Revealed Clue (ONLY shown after solving Gate 2) */}
+                {q.gate_number === 2 && !isOptional && qSolved && q.unlockedClueText && (
+                  <div className="rounded-xl border-2 border-latveria bg-latveria/15 p-4 space-y-1 text-xs">
+                    <p className="font-mono text-[11px] font-bold uppercase tracking-wider text-latveria">
+                      DECRYPTED AI OBSERVATION CLUE UNLOCKED (CH.02)
+                    </p>
+                    <p className="text-sm text-white leading-relaxed">{q.unlockedClueText}</p>
+                  </div>
+                )}
+
+                {/* Chapter 4 Timeline Ordering vs Gate 3 Physical Locker Keypad vs Gate 5 Suspect Dropdown vs Standard Input */}
                 {q.gate_number === 4 && !isOptional && Array.isArray(q.options_json) ? (
                   <div className="space-y-2">
                     {(timelineOrders[q.id] ?? []).map((evtId, idx) => {
@@ -971,62 +1009,104 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                       </p>
                     )}
                   </div>
+                ) : q.gate_number === 3 && !isOptional ? (
+                  <div className="mx-auto max-w-xs rounded-2xl border-2 border-slateborder bg-[#050811] p-4 space-y-3 shadow-inner">
+                    <div className="flex items-center justify-between font-mono text-[10px] text-avengergold uppercase">
+                      <span>VAULT LOCKER KEYPAD</span>
+                      <span>6-DIGIT ACCESS CODE</span>
+                    </div>
+                    {/* LCD Keypad Display */}
+                    <div className="rounded-xl border border-arcblue/50 bg-[#020408] px-4 py-3 text-center">
+                      <p className="font-mono text-2xl font-black tracking-[0.45em] text-avengergold">
+                        {(answers[q.id] ?? '').padEnd(6, '_').split('').join(' ')}
+                      </p>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        aria-label="6-digit locker keypad code"
+                        disabled={qSolved}
+                        value={answers[q.id] ?? ''}
+                        onChange={(e) => {
+                          const clean = e.target.value.replace(/[^0-9]/g, '').slice(0, 6);
+                          setAnswers((p) => ({ ...p, [q.id]: clean }));
+                        }}
+                        placeholder="Type or tap 6 digits"
+                        className="mt-2 w-full rounded border border-slateborder/60 bg-[#070A14] px-2.5 py-1 text-center font-mono text-xs text-slate-200 focus:border-avengergold focus:outline-none"
+                      />
+                    </div>
+                    {/* Physical 0-9 + CLR/BACK Keypad Buttons */}
+                    <div className="grid grid-cols-3 gap-2 font-mono">
+                      {['1', '2', '3', '4', '5', '6', '7', '8', '9', 'CLR', '0', 'BACK'].map((k) => (
+                        <button
+                          key={k}
+                          type="button"
+                          disabled={qSolved}
+                          onClick={() => {
+                            const cur = answers[q.id] ?? '';
+                            if (k === 'CLR') {
+                              setAnswers((p) => ({ ...p, [q.id]: '' }));
+                              void autosaveDraft('gate_3', { answer: '' });
+                            } else if (k === 'BACK') {
+                              const nextVal = cur.slice(0, -1);
+                              setAnswers((p) => ({ ...p, [q.id]: nextVal }));
+                            } else {
+                              playKeypadTone(k);
+                              if (cur.length < 6) {
+                                const nextVal = cur + k;
+                                setAnswers((p) => ({ ...p, [q.id]: nextVal }));
+                              }
+                            }
+                          }}
+                          className={`rounded-xl border py-3 text-base font-extrabold transition active:scale-95 disabled:opacity-45 ${
+                            k === 'CLR' || k === 'BACK'
+                              ? 'border-crimson/50 bg-crimson/15 text-red-200 text-xs hover:bg-crimson/25'
+                              : 'border-slateborder bg-[#0E1428] text-white hover:border-avengergold hover:bg-[#17203d]'
+                          }`}
+                        >
+                          {k === 'BACK' ? '⌫' : k}
+                        </button>
+                      ))}
+                    </div>
+                    {!qSolved && activeChapterProg?.status === 'UNLOCKED' && (
+                      <button
+                        type="button"
+                        disabled={submittingQId === q.id || (answers[q.id] ?? '').length !== 6}
+                        onClick={() => {
+                          playKeypadTone('OPEN');
+                          void handleSubmit(3, q);
+                        }}
+                        className="w-full rounded-xl bg-latveria py-3 font-display text-base font-black uppercase tracking-widest text-[#04060B] shadow-[0_0_20px_rgba(16,185,129,0.25)] hover:bg-emerald-400 disabled:opacity-45"
+                      >
+                        {submittingQId === q.id ? 'VERIFYING...' : 'OPEN'}
+                      </button>
+                    )}
+                  </div>
                 ) : q.gate_number === 5 && !isOptional ? (
                   <div className="space-y-3">
-                    <div className="grid gap-2.5 sm:grid-cols-2">
-                      <label className="text-xs space-y-1">
-                        <span className="font-mono text-slate-300">1. Suspect Surname (Ch.2)</span>
-                        <input
-                          type="text"
-                          disabled={qSolved}
-                          value={vaultCoords.instigator}
-                          onChange={(e) => setVaultCoords((p) => ({ ...p, instigator: e.target.value }))}
-                          placeholder="e.g. ORLOV"
-                          className="command-inset w-full rounded-lg px-3 py-2 text-sm text-white"
-                        />
-                      </label>
-                      <label className="text-xs space-y-1">
-                        <span className="font-mono text-slate-300">2. Mirror Scarf Color (Ch.1)</span>
-                        <input
-                          type="text"
-                          disabled={qSolved}
-                          value={vaultCoords.firmware}
-                          onChange={(e) => setVaultCoords((p) => ({ ...p, firmware: e.target.value }))}
-                          placeholder="e.g. CRIMSON"
-                          className="command-inset w-full rounded-lg px-3 py-2 text-sm text-white"
-                        />
-                      </label>
-                      <label className="text-xs space-y-1">
-                        <span className="font-mono text-slate-300">3. Chime Seal Code (Ch.3)</span>
-                        <input
-                          type="text"
-                          disabled={qSolved}
-                          value={vaultCoords.sealBadge}
-                          onChange={(e) => setVaultCoords((p) => ({ ...p, sealBadge: e.target.value }))}
-                          placeholder="3 digits"
-                          className="command-inset w-full rounded-lg px-3 py-2 text-sm text-white"
-                        />
-                      </label>
-                      <label className="text-xs space-y-1">
-                        <span className="font-mono text-slate-300">4. Tamper UTC HHMM (Ch.4)</span>
-                        <input
-                          type="text"
-                          disabled={qSolved}
-                          value={vaultCoords.utcTime}
-                          onChange={(e) => setVaultCoords((p) => ({ ...p, utcTime: e.target.value }))}
-                          placeholder="4 digits UTC (HHMM)"
-                          className="command-inset w-full rounded-lg px-3 py-2 text-sm text-white"
-                        />
-                      </label>
-                    </div>
-                    <input
-                      type="text"
-                      disabled={qSolved}
-                      value={answers[q.id] ?? synthesizedVaultVector}
-                      onChange={(e) => setAnswers((p) => ({ ...p, [q.id]: e.target.value }))}
-                      placeholder="Synthesized Key (<SURNAME>-<SCARF>-<SEAL>-<HHMM>)"
-                      className="command-inset w-full rounded-xl px-4 py-3 font-mono text-sm text-white"
-                    />
+                    <label className="block text-xs space-y-1.5">
+                      <span className="font-mono font-bold uppercase tracking-wider text-avengergold">
+                        Identify the Vault Sabotage Imposter (Synthesize Clues 1–4)
+                      </span>
+                      <select
+                        aria-label="Select the imposter"
+                        disabled={qSolved}
+                        value={answers[q.id] ?? ''}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setAnswers((p) => ({ ...p, [q.id]: val }));
+                          void autosaveDraft('gate_5', { answer: val });
+                        }}
+                        className="command-inset w-full rounded-xl px-4 py-3 text-base font-semibold text-white focus:border-avengergold focus:outline-none disabled:opacity-60"
+                      >
+                        <option value="">SELECT THE IMPOSTER</option>
+                        {charactersList.map((ch) => (
+                          <option key={ch.id} value={ch.id}>
+                            {ch.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
                   </div>
                 ) : (
                   <input
@@ -1038,23 +1118,29 @@ export const Round5DoomsdayVault: React.FC<{ swappedClues?: boolean }> = ({ swap
                       setAnswers((p) => ({ ...p, [q.id]: val }));
                     }}
                     onBlur={() => void autosaveDraft(`gate_${q.gate_number}`, { answer: answers[q.id] ?? '' })}
-                    placeholder={isOptional ? 'Enter optional discovery finding...' : 'Enter your evidence-backed answer...'}
+                    placeholder={
+                      isOptional
+                        ? 'Enter optional discovery finding...'
+                        : q.gate_number === 2
+                        ? 'Enter single-word answer (case-insensitive)...'
+                        : 'Enter your evidence-backed answer...'
+                    }
                     className="command-inset w-full rounded-xl px-4 py-3 text-base text-white focus:border-avengergold focus:outline-none disabled:opacity-60"
                   />
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  {!qSolved && activeChapterProg?.status === 'UNLOCKED' && (
+                  {!qSolved && activeChapterProg?.status === 'UNLOCKED' && !(q.gate_number === 3 && !isOptional) && (
                     <button
                       type="button"
-                      disabled={submittingQId === q.id}
+                      disabled={submittingQId === q.id || (q.gate_number === 5 && !isOptional && !(answers[q.id] ?? '').trim())}
                       onClick={() => void handleSubmit(q.gate_number, q)}
                       className="rounded-lg bg-avengergold px-5 py-2.5 font-display text-sm font-extrabold uppercase tracking-wider text-[#04060B] shadow-[0_0_20px_rgba(255,194,26,0.25)] transition hover:bg-[#ffd04d] disabled:opacity-50"
                     >
                       {submittingQId === q.id
                         ? 'Verifying...'
                         : q.gate_number === 5
-                        ? 'Stabilize Vault & Lock Ending'
+                        ? 'Identify Imposter & Seal Vault'
                         : isOptional
                         ? 'Verify Optional Bonus'
                         : `Verify Chapter 0${q.gate_number}`}

@@ -31,7 +31,7 @@ import { ConfirmModal } from '../../components/ConfirmModal';
 import { CountdownBadge } from '../../components/CountdownBadge';
 import { EventSnapshot } from '../../hooks/useEventStream';
 
-type WorkspaceTab = 'briefing' | 'triage' | 'case1' | 'case2' | 'case3' | 'case4' | 'case5' | 'review';
+type WorkspaceTab = 'briefing' | 'triage' | 'case1' | 'case2' | 'case3' | 'case4' | 'review';
 
 interface BureauWorkspacePayload {
   round: { id: number; title: string; tagline: string; status: string };
@@ -71,6 +71,10 @@ interface BureauWorkspacePayload {
     briefing: string;
     objective: string;
     publicRubric: Array<{ key: string; label: string; maxPoints: number }>;
+    publicChoices?: {
+      inconsistencyChoices?: Array<{ id: string; label: string }>;
+      reconciliationChoices?: Array<{ id: string; label: string }>;
+    };
   }>;
   evidence: Array<{
     id: string;
@@ -93,8 +97,6 @@ interface BureauWorkspacePayload {
     case3Version: number;
     case4: any;
     case4Version: number;
-    case5: any;
-    case5Version: number;
     notesText: string;
     notesVersion: number;
     bookmarks: string[];
@@ -133,7 +135,6 @@ export const Round3ForensicsLab: React.FC<{
   const [c2, setC2] = useState<any>({});
   const [c3, setC3] = useState<any>({});
   const [c4, setC4] = useState<any>({});
-  const [c5, setC5] = useState<any>({});
   const [notes, setNotes] = useState<string>('');
   const [versions, setVersions] = useState<Record<string, number>>({});
   const [dirtySections, setDirtySections] = useState<Record<string, boolean>>({});
@@ -175,7 +176,6 @@ export const Round3ForensicsLab: React.FC<{
       case2: w.case2Version,
       case3: w.case3Version,
       case4: w.case4Version,
-      case5: w.case5Version,
       notes: w.notesVersion,
       bookmarks: w.bookmarksVersion,
     });
@@ -195,7 +195,6 @@ export const Round3ForensicsLab: React.FC<{
         });
       }
       if (forceOverwrite || !dirty.case4) setC4(w.case4 ?? {});
-      if (forceOverwrite || !dirty.case5) setC5(w.case5 ?? {});
       if (forceOverwrite || !dirty.notes) setNotes(w.notesText ?? '');
       return forceOverwrite ? {} : dirty;
     });
@@ -251,7 +250,7 @@ export const Round3ForensicsLab: React.FC<{
     data.workspace.submissionStatus !== 'IN_PROGRESS' ||
     data.timer.isDeadlineExpired;
 
-  const saveSection = async (section: 'case1' | 'case2' | 'case3' | 'case4' | 'case5' | 'notes' | 'bookmarks', payload: any) => {
+  const saveSection = async (section: 'case1' | 'case2' | 'case3' | 'case4' | 'notes' | 'bookmarks', payload: any) => {
     if (isLocked) return;
     setError('');
     setSaveIndicator('SAVING');
@@ -299,7 +298,6 @@ export const Round3ForensicsLab: React.FC<{
     if (section === 'case2') setC2(latestData ?? {});
     if (section === 'case3') setC3(latestData ?? {});
     if (section === 'case4') setC4(latestData ?? {});
-    if (section === 'case5') setC5(latestData ?? {});
     if (section === 'notes') setNotes(String(latestData ?? ''));
     setDirtySections((prev) => ({ ...prev, [section]: false }));
     setConflictState(null);
@@ -396,7 +394,31 @@ export const Round3ForensicsLab: React.FC<{
     setError('');
     setSubmitting(true);
     try {
+      // Save any dirty Case 1-4 or Notes edits cleanly before final submission
+      const sectionData: Array<['case1' | 'case2' | 'case3' | 'case4' | 'notes', any]> = [
+        ['case1', c1],
+        ['case2', c2],
+        ['case3', c3],
+        ['case4', c4],
+        ['notes', notes],
+      ];
+      for (const [sec, payload] of sectionData) {
+        if (dirtySections[sec]) {
+          await apiRequest(`/round3/bureau/workspace/${sec}`, {
+            method: 'PUT',
+            body: JSON.stringify({ expectedVersion: versions[sec] ?? 1, data: payload }),
+          });
+        }
+      }
       if (triageSubmission?.status !== 'LOCKED' && Object.values(triageAnswers).some((a) => Boolean(a?.selected_classification))) {
+        for (const [imgId, ans] of Object.entries(triageAnswers)) {
+          if (ans?.selected_classification) {
+            await apiRequest(`/round3/drafts/${imgId}`, {
+              method: 'PUT',
+              body: JSON.stringify({ selectedClassification: ans.selected_classification }),
+            });
+          }
+        }
         await apiRequest('/round3/lock', { method: 'POST', idempotencyKey: crypto.randomUUID() }).catch(() => {});
       }
       const res = await apiRequest<{ receipt: any }>('/round3/bureau/submit', {
@@ -405,7 +427,7 @@ export const Round3ForensicsLab: React.FC<{
         body: JSON.stringify({ confirmSubmission: true }),
       });
       setConfirmSubmitOpen(false);
-      setNotice(`Official Report Locked • Receipt: ${res.receipt.receiptCode}`);
+      setNotice(`ALL ROUND 3 SUBMISSIONS LOCKED • Receipt: ${res.receipt.receiptCode}`);
       await loadWorkspace(true);
     } catch (err) {
       setConfirmSubmitOpen(false);
@@ -414,35 +436,6 @@ export const Round3ForensicsLab: React.FC<{
       setSubmitting(false);
     }
   };
-
-  const validEvidenceCodes = useMemo(() => new Set((data?.evidence ?? []).map((e) => e.evidenceCode)), [data?.evidence]);
-  const case5RefStatus = useMemo(() => {
-    const combined = [
-      c5.overallConclusion,
-      c5.strongestSupportingEvidence,
-      c5.misleadingEvidence,
-      c5.crossCaseConnections,
-      c5.mostImportantContradiction,
-      c5.reconstructedSequence,
-      c5.remainingUncertainties,
-      c5.confidenceJustification,
-    ]
-      .map((s) => String(s || '').toUpperCase())
-      .join(' ');
-    const explicit: string[] = Array.isArray(c5.evidenceReferences)
-      ? c5.evidenceReferences.map((x: any) => String(typeof x === 'string' ? x : x?.id || '').trim().toUpperCase()).filter(Boolean)
-      : [];
-    const matched = new Set<string>();
-    const invalid: string[] = [];
-    for (const id of explicit) {
-      if (validEvidenceCodes.has(id)) matched.add(id);
-      else invalid.push(id);
-    }
-    for (const code of validEvidenceCodes) {
-      if (combined.includes(code)) matched.add(code);
-    }
-    return { validCount: matched.size, validList: Array.from(matched), invalidList: invalid };
-  }, [c5, validEvidenceCodes]);
 
   if (!data) {
     return (
@@ -540,22 +533,21 @@ export const Round3ForensicsLab: React.FC<{
         </div>
       </div>
 
-      {/* Advisory Phase Navigation (10-Image Triage + 5 Bureau Cases Always Accessible) */}
+      {/* Advisory Phase Navigation (6-Image Classification + Cases 1–4 Always Accessible) */}
       <div className="command-surface rounded-xl border border-slateborder p-2.5 flex flex-wrap items-center gap-2">
         {[
           { key: 'briefing' as WorkspaceTab, label: 'Briefing', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.briefing ?? 120) / 60)}m` },
           {
             key: 'triage' as WorkspaceTab,
-            label: `10-Image Triage (${triageClassifiedCount}/${triageImages.length || 10})`,
+            label: `6-Image Triage (${triageClassifiedCount}/${triageImages.length || 6})`,
             sub: triageSubmission?.status === 'LOCKED' ? 'SEALED ✓' : 'Authentic vs Compromised',
             done: triageImages.length > 0 && triageClassifiedCount === triageImages.length,
           },
-          { key: 'case1' as WorkspaceTab, label: 'Case 1 • Overlay', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.case1 ?? 360) / 60)}m`, dirty: dirtySections.case1, done: Boolean(c1.verdict && c1.explanation) },
-          { key: 'case2' as WorkspaceTab, label: 'Case 2 • Sources', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.case2 ?? 300) / 60)}m`, dirty: dirtySections.case2, done: Object.keys(c2.classifications ?? {}).length === 5 },
-          { key: 'case3' as WorkspaceTab, label: 'Case 3 • Timeline', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.case3 ?? 360) / 60)}m`, dirty: dirtySections.case3, done: Boolean(c3.temporalInconsistency) },
-          { key: 'case4' as WorkspaceTab, label: 'Case 4 • Witnesses', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.case4 ?? 300) / 60)}m`, dirty: dirtySections.case4, done: Object.keys(c4.classifications ?? {}).length === 4 },
-          { key: 'case5' as WorkspaceTab, label: 'Case 5 • Final Report', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.case5 ?? 240) / 60)}m`, dirty: dirtySections.case5, done: Boolean(c5.overallConclusion && case5RefStatus.validCount >= 4) },
-          { key: 'review' as WorkspaceTab, label: 'Final Review & Lock', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.review ?? 120) / 60)}m` },
+          { key: 'case1' as WorkspaceTab, label: 'Case 1 • Overlay (Judge)', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.case1 ?? 360) / 60)}m`, dirty: dirtySections.case1, done: Boolean((c1.technicalExplanation || c1.explanation || '').trim()) },
+          { key: 'case2' as WorkspaceTab, label: 'Case 2 • Sources (Auto)', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.case2 ?? 300) / 60)}m`, dirty: dirtySections.case2, done: Object.keys(c2.classifications ?? {}).length === 5 && Boolean(c2.overallConclusion) },
+          { key: 'case3' as WorkspaceTab, label: 'Case 3 • Timeline (Auto)', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.case3 ?? 360) / 60)}m`, dirty: dirtySections.case3, done: Boolean(c3.inconsistencyChoiceId) },
+          { key: 'case4' as WorkspaceTab, label: 'Case 4 • Witnesses (Auto)', sub: `Suggested: ${Math.round((data.settings.phasePacingSeconds.case4 ?? 300) / 60)}m`, dirty: dirtySections.case4, done: Object.keys(c4.classifications ?? {}).length === 4 && Boolean(c4.reconciliationChoiceId) },
+          { key: 'review' as WorkspaceTab, label: 'Final Submit', sub: `Submit Everything` },
         ].map((item) => (
           <button
             key={item.key}
@@ -648,7 +640,7 @@ export const Round3ForensicsLab: React.FC<{
               <div className="grid gap-3 sm:grid-cols-3 text-xs font-mono">
                 <div className="rounded-xl border border-slateborder bg-[#070A14] p-3">
                   <p className="text-purple-300 font-bold">FREE CASE NAVIGATION</p>
-                  <p className="text-slate-300 mt-1">All 5 cases stay unlocked throughout the full 30-minute window. Suggested timings are advisory only.</p>
+                  <p className="text-slate-300 mt-1">All 6 images and Cases 1–4 stay unlocked throughout the full 30-minute window. Cases 2–4 and Triage auto-score; Case 1 is evaluated by Judges.</p>
                 </div>
                 <div className="rounded-xl border border-slateborder bg-[#070A14] p-3">
                   <p className="text-avengergold font-bold">COLLABORATION &amp; SUBMITTER</p>
@@ -665,7 +657,7 @@ export const Round3ForensicsLab: React.FC<{
                   onClick={() => setTab('triage')}
                   className="rounded-lg bg-avengergold px-5 py-2.5 font-mono text-xs font-black uppercase text-obsidian hover:bg-amber-300"
                 >
-                  Begin Part I • 10-Image Triage ({triageClassifiedCount}/{triageImages.length || 10})
+                  Begin Part I • 6-Image Triage ({triageClassifiedCount}/{triageImages.length || 6})
                 </button>
                 <button
                   type="button"
@@ -705,7 +697,7 @@ export const Round3ForensicsLab: React.FC<{
                   </select>
                   {triageSubmission?.status === 'LOCKED' ? (
                     <span className="inline-flex items-center gap-1 rounded border border-latveria bg-latveria/20 px-3 py-1.5 font-mono text-xs font-bold text-emerald-100">
-                      <Lock className="h-3.5 w-3.5" /> 10-Image Triage Sealed
+                      <Lock className="h-3.5 w-3.5" /> 6-Image Triage Sealed
                     </span>
                   ) : (
                     <button
@@ -714,7 +706,7 @@ export const Round3ForensicsLab: React.FC<{
                       onClick={() => setTriageLockConfirm(true)}
                       className="inline-flex items-center gap-1.5 rounded bg-latveria px-3.5 py-1.5 font-mono text-xs font-black text-obsidian hover:bg-emerald-400 disabled:opacity-45"
                     >
-                      <Lock className="h-3.5 w-3.5" /> Lock Triage ({triageClassifiedCount}/{triageImages.length})
+                      <Lock className="h-3.5 w-3.5" /> Save &amp; Lock Triage ({triageClassifiedCount}/{triageImages.length || 6})
                     </button>
                   )}
                 </div>
@@ -818,49 +810,9 @@ export const Round3ForensicsLab: React.FC<{
                             );
                           })}
                         </div>
-
-                        {activeTriageAns.selected_classification === 'COMPROMISED' && (
-                          <div className="space-y-3">
-                            <label className="block space-y-1">
-                              <span className="font-mono text-[10px] uppercase text-slate-300">Anomaly Observed (Optional Note)</span>
-                              <textarea
-                                rows={3}
-                                disabled={isTriageLocked}
-                                maxLength={300}
-                                value={activeTriageAns.anomaly_description ?? ''}
-                                onChange={(e) =>
-                                  setTriageAnswers((p) => ({
-                                    ...p,
-                                    [activeTriageImg.id]: { ...activeTriageAns, anomaly_description: e.target.value },
-                                  }))
-                                }
-                                onBlur={() => void saveTriageDraft(activeTriageImg.id, activeTriageAns)}
-                                placeholder="Describe what looks altered or inconsistent..."
-                                className="w-full rounded-lg border border-slateborder bg-[#070A14] p-2.5 text-white"
-                              />
-                            </label>
-                            {activeTriageImg.requires_explanation && (
-                              <label className="block space-y-1">
-                                <span className="font-mono text-[10px] uppercase text-slate-300">Why It Is Impossible / Tampered</span>
-                                <textarea
-                                  rows={2}
-                                  disabled={isTriageLocked}
-                                  maxLength={400}
-                                  value={activeTriageAns.contradiction_explanation ?? ''}
-                                  onChange={(e) =>
-                                    setTriageAnswers((p) => ({
-                                      ...p,
-                                      [activeTriageImg.id]: { ...activeTriageAns, contradiction_explanation: e.target.value },
-                                    }))
-                                  }
-                                  onBlur={() => void saveTriageDraft(activeTriageImg.id, activeTriageAns)}
-                                  placeholder="Explain the contradiction (clock, lighting, geometry)..."
-                                  className="w-full rounded-lg border border-slateborder bg-[#070A14] p-2.5 text-white"
-                                />
-                              </label>
-                            )}
-                          </div>
-                        )}
+                        <p className="text-[11px] text-slate-400">
+                          Classify purely as <strong>AUTHENTIC</strong> or <strong>COMPROMISED</strong> (auto-scored cleanly on lock).
+                        </p>
 
                         <div className="flex justify-between gap-2 pt-2 border-t border-slateborder">
                           <button
@@ -996,63 +948,22 @@ export const Round3ForensicsLab: React.FC<{
                   )}
                 </div>
 
-                {/* Structured Case 1 Response Form */}
+                {/* Structured Case 1 Response Form (Technical Explanation ONLY — Judge Evaluated 0-25 pts) */}
                 <div className="space-y-3 pt-2 text-xs">
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <label className="space-y-1">
-                      <span className="font-mono text-slate-300">Alteration Verdict (6 pts)</span>
-                      <select
-                        disabled={isLocked}
-                        value={c1.verdict || ''}
-                        onChange={(e) => {
-                          setC1((p: any) => ({ ...p, verdict: e.target.value }));
-                          setDirtySections((d) => ({ ...d, case1: true }));
-                        }}
-                        className="w-full rounded border border-slateborder bg-[#070A14] p-2 text-white"
-                      >
-                        <option value="">Select finding...</option>
-                        <option value="ALTERED">ALTERED — EV-1B Contains Deliberate Modifications</option>
-                        <option value="AUTHENTIC">AUTHENTIC — No Deliberate Alterations Present</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1">
-                      <span className="font-mono text-slate-300">Altered Location &amp; Exact Properties (4 pts)</span>
-                      <input
-                        disabled={isLocked}
-                        value={c1.alteredProperty || ''}
-                        onChange={(e) => {
-                          setC1((p: any) => ({ ...p, alteredProperty: e.target.value }));
-                          setDirtySections((d) => ({ ...d, case1: true }));
-                        }}
-                        placeholder="e.g. NE quadrant Valve V-B3 rotated +45 deg, arc gap +18px, footer CHK-9B42"
-                        className="w-full rounded border border-slateborder bg-[#070A14] p-2 text-white"
-                      />
-                    </label>
-                  </div>
                   <label className="block space-y-1">
-                    <span className="font-mono text-slate-300">Technical Explanation of Alteration (3 pts)</span>
+                    <span className="font-mono text-slate-200 font-bold">
+                      Technical Explanation (Judge Evaluated • 0–25 pts)
+                    </span>
                     <textarea
-                      rows={2}
+                      rows={5}
                       disabled={isLocked}
-                      value={c1.explanation || ''}
+                      value={c1.technicalExplanation ?? c1.explanation ?? ''}
                       onChange={(e) => {
-                        setC1((p: any) => ({ ...p, explanation: e.target.value }));
+                        setC1((p: any) => ({ ...p, technicalExplanation: e.target.value, explanation: e.target.value }));
                         setDirtySections((d) => ({ ...d, case1: true }));
                       }}
-                      className="w-full rounded border border-slateborder bg-[#070A14] p-2.5 text-white"
-                    />
-                  </label>
-                  <label className="block space-y-1">
-                    <span className="font-mono text-slate-300">Distinguishing Alteration vs Crop / Scale / Compression (2 pts)</span>
-                    <textarea
-                      rows={2}
-                      disabled={isLocked}
-                      value={c1.renderingDistinction || ''}
-                      onChange={(e) => {
-                        setC1((p: any) => ({ ...p, renderingDistinction: e.target.value }));
-                        setDirtySections((d) => ({ ...d, case1: true }));
-                      }}
-                      className="w-full rounded border border-slateborder bg-[#070A14] p-2.5 text-white"
+                      placeholder="Summarize what changed between EV-1A and EV-1B using the Overlay / Diff tools, and explain technically why image geometry rules out accidental crop, scale, or compression..."
+                      className="w-full rounded border border-slateborder bg-[#070A14] p-3 text-white"
                     />
                   </label>
                   {!isLocked && (
@@ -1087,7 +998,7 @@ export const Round3ForensicsLab: React.FC<{
                       </div>
                     </div>
                     <p className="text-slate-200 leading-relaxed">{src.contentBody}</p>
-                    <div className="grid gap-2 sm:grid-cols-2 pt-1">
+                    <div className="pt-1">
                       <select
                         disabled={isLocked}
                         value={c2.classifications?.[src.evidenceCode] || ''}
@@ -1095,7 +1006,7 @@ export const Round3ForensicsLab: React.FC<{
                           setC2((p: any) => ({ ...p, classifications: { ...(p.classifications ?? {}), [src.evidenceCode]: e.target.value } }));
                           setDirtySections((d) => ({ ...d, case2: true }));
                         }}
-                        className="rounded border border-slateborder bg-slatecard p-2 text-white font-mono text-[11px]"
+                        className="w-full sm:w-80 rounded border border-slateborder bg-slatecard p-2 text-white font-mono text-[11px]"
                       >
                         <option value="">Classify Source...</option>
                         <option value="AUTHENTIC_RELEVANT">AUTHENTIC_RELEVANT</option>
@@ -1103,16 +1014,6 @@ export const Round3ForensicsLab: React.FC<{
                         <option value="ALTERED_OR_FABRICATED">ALTERED_OR_FABRICATED</option>
                         <option value="INSUFFICIENT_TO_VERIFY">INSUFFICIENT_TO_VERIFY</option>
                       </select>
-                      <input
-                        disabled={isLocked}
-                        value={c2.justifications?.[src.evidenceCode] || ''}
-                        onChange={(e) => {
-                          setC2((p: any) => ({ ...p, justifications: { ...(p.justifications ?? {}), [src.evidenceCode]: e.target.value } }));
-                          setDirtySections((d) => ({ ...d, case2: true }));
-                        }}
-                        placeholder={`Short justification for ${src.evidenceCode}...`}
-                        className="rounded border border-slateborder bg-slatecard p-2 text-white"
-                      />
                     </div>
                   </div>
                 ))}
@@ -1120,7 +1021,7 @@ export const Round3ForensicsLab: React.FC<{
 
               <div className="grid gap-3 sm:grid-cols-3 pt-2 border-t border-slateborder">
                 <label className="space-y-1">
-                  <span className="font-mono text-slate-300">Strongest Support Source (2 pts)</span>
+                  <span className="font-mono text-slate-300">Strongest Support Source (5 pts)</span>
                   <select
                     disabled={isLocked}
                     value={c2.strongestSupport || ''}
@@ -1135,7 +1036,7 @@ export const Round3ForensicsLab: React.FC<{
                   </select>
                 </label>
                 <label className="space-y-1">
-                  <span className="font-mono text-slate-300">Misleading / Fabricated Source (2 pts)</span>
+                  <span className="font-mono text-slate-300">Misleading / Fabricated Source (3 pts)</span>
                   <select
                     disabled={isLocked}
                     value={c2.misleadingSource || ''}
@@ -1150,7 +1051,7 @@ export const Round3ForensicsLab: React.FC<{
                   </select>
                 </label>
                 <label className="space-y-1">
-                  <span className="font-mono text-slate-300">Overall External Claim Status (3 pts)</span>
+                  <span className="font-mono text-slate-300">Overall External Claim Status (2 pts)</span>
                   <select
                     disabled={isLocked}
                     value={c2.overallConclusion || ''}
@@ -1167,17 +1068,6 @@ export const Round3ForensicsLab: React.FC<{
                   </select>
                 </label>
               </div>
-              <textarea
-                rows={3}
-                disabled={isLocked}
-                value={c2.justification || ''}
-                onChange={(e) => {
-                  setC2((p: any) => ({ ...p, justification: e.target.value }));
-                  setDirtySections((d) => ({ ...d, case2: true }));
-                }}
-                placeholder="Overall source verification justification (3 pts)..."
-                className="w-full rounded border border-slateborder bg-[#070A14] p-2.5 text-white"
-              />
               {!isLocked && (
                 <button type="button" onClick={() => void saveSection('case2', c2)} className="inline-flex items-center gap-1.5 rounded bg-latveria px-4 py-2 font-mono font-bold text-obsidian">
                   <Save className="h-3.5 w-3.5" /> Save Case 2 (v{versions.case2 ?? 1})
@@ -1224,18 +1114,41 @@ export const Round3ForensicsLab: React.FC<{
                 })}
               </div>
 
-              <label className="block space-y-1">
-                <span className="font-mono text-slate-300">Temporal Inconsistency Identification (5 pts)</span>
-                <textarea rows={2} disabled={isLocked} value={c3.temporalInconsistency || ''} onChange={(e) => { setC3((p: any) => ({ ...p, temporalInconsistency: e.target.value })); setDirtySections((d) => ({ ...d, case3: true })); }} placeholder="Which event cites/triggers something before it existed when normalized to UTC?" className="w-full rounded border border-slateborder bg-[#070A14] p-2.5 text-white" />
-              </label>
-              <label className="block space-y-1">
-                <span className="font-mono text-slate-300">Timestamp Semantics Explanation (3 pts)</span>
-                <textarea rows={2} disabled={isLocked} value={c3.timestampSemantics || ''} onChange={(e) => { setC3((p: any) => ({ ...p, timestampSemantics: e.target.value })); setDirtySections((d) => ({ ...d, case3: true })); }} placeholder="Explain timezone offsets vs occurred_at vs record_created_at / ingestion meanings..." className="w-full rounded border border-slateborder bg-[#070A14] p-2.5 text-white" />
-              </label>
-              <label className="block space-y-1">
-                <span className="font-mono text-slate-300">Chronological Reasoning (4 pts)</span>
-                <textarea rows={2} disabled={isLocked} value={c3.reasoning || ''} onChange={(e) => { setC3((p: any) => ({ ...p, reasoning: e.target.value })); setDirtySections((d) => ({ ...d, case3: true })); }} className="w-full rounded border border-slateborder bg-[#070A14] p-2.5 text-white" />
-              </label>
+              <div className="space-y-2">
+                <span className="block font-mono text-slate-200 font-bold">
+                  Objective Temporal Contradiction Identification (Auto-Scored • 10 pts)
+                </span>
+                <div className="space-y-2">
+                  {(caseMeta(3)?.publicChoices?.inconsistencyChoices ?? [
+                    { id: 'INC_PRE_STAGED_TICKET', label: 'EVT-03 logged ticket INC-9914 seven minutes before the station breach (EVT-04) occurred' },
+                    { id: 'INC_TZ_OFFSET', label: 'Los Angeles local clock is 3 hours ahead of New York time' },
+                    { id: 'INC_CAFETERIA_OVERLAP', label: 'Cafeteria supply delivery happened in the same hour as the override' },
+                    { id: 'INC_NO_CONTRADICTION', label: 'All timestamps reflect normal timezone sync jitter' },
+                  ]).map((opt) => (
+                    <label
+                      key={opt.id}
+                      className={`flex items-start gap-2.5 rounded-xl border p-3 cursor-pointer ${
+                        c3.inconsistencyChoiceId === opt.id
+                          ? 'border-avengergold bg-avengergold/15 text-white'
+                          : 'border-slateborder bg-[#070A14] text-slate-300'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="case3-inc-choice"
+                        disabled={isLocked}
+                        checked={c3.inconsistencyChoiceId === opt.id}
+                        onChange={() => {
+                          setC3((p: any) => ({ ...p, inconsistencyChoiceId: opt.id }));
+                          setDirtySections((d) => ({ ...d, case3: true }));
+                        }}
+                        className="mt-0.5 accent-avengergold"
+                      />
+                      <span>{opt.label}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
               {!isLocked && (
                 <button type="button" onClick={() => void saveSection('case3', c3)} className="inline-flex items-center gap-1.5 rounded bg-latveria px-4 py-2 font-mono font-bold text-obsidian">
                   <Save className="h-3.5 w-3.5" /> Save Case 3 (v{versions.case3 ?? 1})
@@ -1302,8 +1215,41 @@ export const Round3ForensicsLab: React.FC<{
                   })}
                 </div>
               </div>
-              <textarea rows={2} disabled={isLocked} value={c4.coexistenceAnalysis || ''} onChange={(e) => { setC4((p: any) => ({ ...p, coexistenceAnalysis: e.target.value })); setDirtySections((d) => ({ ...d, case4: true })); }} placeholder="Explain whether the observations can coexist or which contradiction holds (5 pts)..." className="w-full rounded border border-slateborder bg-[#070A14] p-2.5 text-white" />
-              <textarea rows={2} disabled={isLocked} value={c4.reasoning || ''} onChange={(e) => { setC4((p: any) => ({ ...p, reasoning: e.target.value })); setDirtySections((d) => ({ ...d, case4: true })); }} placeholder="Analytical justification & explicit uncertainties (4 pts)..." className="w-full rounded border border-slateborder bg-[#070A14] p-2.5 text-white" />
+              <div className="space-y-2 pt-2 border-t border-slateborder">
+                <span className="block font-mono text-slate-200 font-bold">
+                  Objective Contradiction Reconciliation (Auto-Scored • 4 pts)
+                </span>
+                <div className="space-y-2">
+                  {(caseMeta(4)?.publicChoices?.reconciliationChoices ?? [
+                    { id: 'REC_ISOLATED_CIRCUIT', label: 'Downstairs security lobby runs on an isolated local backup circuit while orbital comm relay lost power' },
+                    { id: 'REC_GUARD_LYING', label: 'Night Guard Kim fabricated his log to cover for an unauthorized visitor' },
+                    { id: 'REC_ORBITAL_HOAX', label: 'No outage occurred anywhere on the facility because lobby lights remained green' },
+                    { id: 'REC_CLOCK_BROKEN', label: 'All witness statements were recorded on the wrong calendar date' },
+                  ]).map((opt) => (
+                    <label
+                      key={opt.id}
+                      className={`flex items-start gap-2.5 rounded-xl border p-3 cursor-pointer ${
+                        c4.reconciliationChoiceId === opt.id
+                          ? 'border-avengergold bg-avengergold/15 text-white'
+                          : 'border-slateborder bg-[#070A14] text-slate-300'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="case4-rec-choice"
+                        disabled={isLocked}
+                        checked={c4.reconciliationChoiceId === opt.id}
+                        onChange={() => {
+                          setC4((p: any) => ({ ...p, reconciliationChoiceId: opt.id }));
+                          setDirtySections((d) => ({ ...d, case4: true }));
+                        }}
+                        className="mt-0.5 accent-avengergold"
+                      />
+                      <span>{opt.label}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
               {!isLocked && (
                 <button type="button" onClick={() => void saveSection('case4', c4)} className="inline-flex items-center gap-1.5 rounded bg-latveria px-4 py-2 font-mono font-bold text-obsidian">
                   <Save className="h-3.5 w-3.5" /> Save Case 4 (v{versions.case4 ?? 1})
@@ -1312,88 +1258,19 @@ export const Round3ForensicsLab: React.FC<{
             </div>
           )}
 
-          {/* CASE 5 — FINAL INVESTIGATION REPORT */}
-          {tab === 'case5' && (
-            <div className="command-surface rounded-2xl border border-slateborder p-5 space-y-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <p className="font-mono text-[11px] font-bold text-purple-300">CASE 5 • FINAL INVESTIGATION REPORT ({caseMeta(5)?.maxPoints ?? 30} PTS)</p>
-                  <h3 className="font-display text-lg font-bold text-white">{caseMeta(5)?.title}</h3>
-                </div>
-                <span className={`rounded border px-2.5 py-1 font-mono text-[11px] font-bold ${case5RefStatus.validCount >= 4 ? 'border-latveria bg-latveria/15 text-emerald-200' : 'border-amber-400 bg-amber-500/15 text-amber-200'}`}>
-                  Distinct Valid Refs: {case5RefStatus.validCount} / 4 Min
-                </span>
-              </div>
-              {case5RefStatus.invalidList.length > 0 && (
-                <div className="rounded border border-crimson bg-crimson/15 px-3 py-1.5 font-mono text-[11px] text-red-200">
-                  Unrecognized Evidence ID(s): {case5RefStatus.invalidList.join(', ')} (will earn 0 ref credit)
-                </div>
-              )}
-
-              {[
-                ['overallConclusion', '1. Overall Forensic Conclusion (6 pts)'],
-                ['strongestSupportingEvidence', '2. Strongest Supporting Evidence'],
-                ['misleadingEvidence', '3. Misleading or Unreliable Evidence'],
-                ['crossCaseConnections', '4. Cross-Case Connections (Cases 1–4) (6 pts)'],
-                ['mostImportantContradiction', '5. Most Important Contradiction'],
-                ['reconstructedSequence', '6. Reconstructed Sequence Summary'],
-                ['remainingUncertainties', '7. Remaining Uncertainties & Evidence Gaps (4 pts)'],
-                ['confidenceJustification', '8. Confidence Assessment Justification (4 pts)'],
-              ].map(([field, label]) => (
-                <label key={field} className="block space-y-1">
-                  <span className="font-mono text-slate-300">{label}</span>
-                  <textarea
-                    rows={field === 'overallConclusion' || field === 'crossCaseConnections' ? 3 : 2}
-                    disabled={isLocked}
-                    value={c5[field] || ''}
-                    onChange={(e) => {
-                      setC5((p: any) => ({ ...p, [field]: e.target.value }));
-                      setDirtySections((d) => ({ ...d, case5: true }));
-                    }}
-                    className="w-full rounded border border-slateborder bg-[#070A14] p-2.5 text-white"
-                  />
-                </label>
-              ))}
-
-              <label className="block space-y-1">
-                <span className="font-mono text-slate-300">Confidence Level</span>
-                <select
-                  disabled={isLocked}
-                  value={c5.confidenceLevel || ''}
-                  onChange={(e) => {
-                    setC5((p: any) => ({ ...p, confidenceLevel: e.target.value }));
-                    setDirtySections((d) => ({ ...d, case5: true }));
-                  }}
-                  className="w-full rounded border border-slateborder bg-[#070A14] p-2 text-white"
-                >
-                  <option value="">Select calibrated confidence...</option>
-                  <option value="HIGH">HIGH — Direct physical/cryptographic proof across subsystems</option>
-                  <option value="MODERATE">MODERATE — Sequence proven, insider attribution incomplete</option>
-                  <option value="LOW">LOW — Insufficient core proof</option>
-                </select>
-              </label>
-
-              {!isLocked && (
-                <button type="button" onClick={() => void saveSection('case5', c5)} className="inline-flex items-center gap-1.5 rounded bg-latveria px-4 py-2 font-mono font-bold text-obsidian">
-                  <Save className="h-3.5 w-3.5" /> Save Final Report Draft (v{versions.case5 ?? 1})
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* FINAL REVIEW & LOCK */}
+          {/* FINAL REVIEW & UNIFIED SUBMIT */}
           {tab === 'review' && (
             <div className="command-surface rounded-2xl border border-avengergold/50 p-6 space-y-4 text-xs">
               <h3 className="font-display text-lg font-bold uppercase text-avengergold">
-                Final Submission Checklist &amp; Lock
+                Unified Submission Checklist &amp; Final Lock
               </h3>
               <div className="space-y-2 font-mono">
                 {[
-                  ['Case 1 Alteration & Explanation', Boolean(c1.verdict && c1.explanation)],
-                  ['Case 2 All 5 Source Classifications', Object.keys(c2.classifications ?? {}).length === 5],
-                  ['Case 3 Timeline & Inconsistency', Boolean(c3.temporalInconsistency)],
-                  ['Case 4 All 4 Witness Classifications', Object.keys(c4.classifications ?? {}).length === 4],
-                  ['Case 5 Conclusion & >=4 Valid Evidence IDs', Boolean(c5.overallConclusion && case5RefStatus.validCount >= 4)],
+                  ['Part I: 6-Image Archive Classification', triageClassifiedCount >= (triageImages.length || 6)],
+                  ['Case 1: Visual Overlay Technical Explanation (Judge)', Boolean((c1.technicalExplanation || c1.explanation || '').trim())],
+                  ['Case 2: 5 Sources + Objective Selection (Auto)', Object.keys(c2.classifications ?? {}).length === 5 && Boolean(c2.strongestSupport && c2.misleadingSource && c2.overallConclusion)],
+                  ['Case 3: Chronological Timeline + Contradiction Choice (Auto)', Boolean(c3.inconsistencyChoiceId)],
+                  ['Case 4: 4 Witnesses + Evidence IDs + Reconciliation (Auto)', Object.keys(c4.classifications ?? {}).length === 4 && Boolean(c4.reconciliationChoiceId)],
                 ].map(([label, ok]) => (
                   <div key={String(label)} className={`flex justify-between rounded border px-3 py-2 ${ok ? 'border-latveria/50 bg-latveria/10 text-emerald-100' : 'border-amber-400/50 bg-amber-500/10 text-amber-100'}`}>
                     <span>{String(label)}</span>
@@ -1401,12 +1278,6 @@ export const Round3ForensicsLab: React.FC<{
                   </div>
                 ))}
               </div>
-
-              {Object.values(dirtySections).some(Boolean) && (
-                <p className="rounded border border-amber-400 bg-amber-500/15 px-3 py-2 text-amber-100 font-mono">
-                  Note: Save any starred (*) edited case drafts first; only server-confirmed saved state enters the official submission.
-                </p>
-              )}
 
               {!isLocked && (
                 data.team.isDesignatedSubmitter ? (
@@ -1416,7 +1287,7 @@ export const Round3ForensicsLab: React.FC<{
                     onClick={() => setConfirmSubmitOpen(true)}
                     className="inline-flex items-center gap-2 rounded-xl bg-avengergold px-6 py-3 font-mono font-black uppercase text-obsidian hover:bg-amber-300"
                   >
-                    <Lock className="h-4 w-4" /> Submit &amp; Lock Official Team Report
+                    <Lock className="h-4 w-4" /> SUBMIT EVERYTHING — FINAL SUBMISSION
                   </button>
                 ) : (
                   <div className="rounded-xl border border-slateborder bg-[#070A14] p-4 font-mono text-sky-200">
@@ -1515,8 +1386,8 @@ export const Round3ForensicsLab: React.FC<{
         open={triageLockConfirm}
         tone="gold"
         busy={triageLocking}
-        title="Seal All 10-Image Triage Classifications?"
-        description={`You classified ${triageClassifiedCount} of ${triageImages.length} archive images. Once sealed, classifications are locked and scored automatically for Judges.`}
+        title="Seal 6-Image Triage Classifications?"
+        description={`You classified ${triageClassifiedCount} of ${triageImages.length || 6} archive images. Once sealed, classifications lock and score automatically.`}
         confirmLabel="Confirm & Lock Triage"
         onConfirm={() => void lockTriageSubmission()}
         onCancel={() => setTriageLockConfirm(false)}

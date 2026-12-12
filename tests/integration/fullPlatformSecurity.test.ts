@@ -30,14 +30,10 @@ describe('Operation Doomsday — Full Integration & Adversarial Security Suite',
       withTransaction: (fn) => pg.transaction((tx) => fn(tx as any)),
     });
 
-    const sql1 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/001_complete_schema.sql'), 'utf8');
-    const sql2 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/002_seed_defaults.sql'), 'utf8');
-    const sql6 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/006_gemini_onboarding.sql'), 'utf8');
-    const sql7 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/007_round1_overhaul.sql'), 'utf8');
-    await pg.exec(sql1);
-    await pg.exec(sql2);
-    await pg.exec(sql6);
-    await pg.exec(sql7);
+    const migrationsDir = path.resolve(__dirname, '../../database/migrations');
+    for (const mig of fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort()) {
+      await pg.exec(fs.readFileSync(path.join(migrationsDir, mig), 'utf8'));
+    }
 
     const saHash = await hashPassword('SuperSecret#2026!');
     const admHash = await hashPassword('AdminSecret#2026!');
@@ -305,7 +301,8 @@ describe('Operation Doomsday — Full Integration & Adversarial Security Suite',
     const teamB = await loginAs('doom02', 'TeamSecret#2026!');
     const sa = await loginAs('super1', 'SuperSecret#2026!');
 
-    // Seed Gate 1, Gate 2, Gate 3, Gate 4, Gate 5 questions
+    // Seed custom isolated Gate 1–5 test questions
+    await pg.query('DELETE FROM r5_questions');
     const q1 = await admin.agent.post('/api/v1/admin/round5/questions').set('X-CSRF-Token', admin.csrf).send({
       gateNumber: 1, displayOrder: 1, promptText: 'Name the hero in this frame', correctAnswer: 'Iron Man', acceptedAliases: ['tony stark'], vaultClueReward: 'DOOM',
     });

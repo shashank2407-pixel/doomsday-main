@@ -123,12 +123,31 @@ export const ProjectorDisplay: React.FC<{
   const activeRoundNum = snapshot?.event.active_round_number ?? 1;
   const activeRound = snapshot?.rounds.find((r) => r.id === activeRoundNum);
   const r1Round = snapshot?.rounds.find((r) => r.id === 1) ?? activeRound;
-  const r1RefAssetId = r1Round?.reference_asset_id ?? null;
-  const r1ObsSeconds = Number(r1Round?.config_json?.observation_seconds ?? 15);
+  const r1Schedule = snapshot?.round1Schedule;
+  const r1SlotCount = r1Schedule?.slotCount ?? 6;
+  const r1SlotDuration = r1Schedule?.slotDurationSeconds ?? 300;
+  const r1TotalDuration = r1Schedule?.totalDurationSeconds ?? r1SlotCount * r1SlotDuration;
+  const r1ObsSeconds = Number(r1Round?.config_json?.observation_seconds ?? r1SlotDuration);
   const r1RevealStartedAtMs =
     typeof snapshot?.event?.projector_payload_json?.r1RevealStartedAtMs === 'number'
       ? snapshot.event.projector_payload_json.r1RevealStartedAtMs
       : null;
+  const [r1LiveTick, setR1LiveTick] = useState<{
+    activeSlot: number;
+    slotTitle: string;
+    refAssetId: string | null;
+    slotLeft: number;
+    roundLeft: number;
+    allExpired: boolean;
+  }>({
+    activeSlot: 1,
+    slotTitle: 'Reference Scene 01',
+    refAssetId: r1Round?.reference_asset_id ?? null,
+    slotLeft: r1SlotDuration,
+    roundLeft: r1TotalDuration,
+    allExpired: false,
+  });
+  const r1RefAssetId = r1LiveTick.refAssetId ?? r1Schedule?.activeReferenceAssetId ?? r1Round?.reference_asset_id ?? null;
   const globalStatus = snapshot?.event.global_status ?? 'SETUP';
   const roundTheme = ROUND_THEMES[activeRoundNum] ?? ROUND_THEMES[1];
 
@@ -225,28 +244,52 @@ export const ProjectorDisplay: React.FC<{
   }, [scene, activeRoundNum, snapshot?.event.version]);
 
   useEffect(() => {
-    if (scene !== 'R1_REFERENCE_15S' || !r1RefAssetId) {
-      setR1SecondsLeft(0);
-      return;
-    }
-    const receivedAtMs = Date.now();
-    const serverNowAtReceipt = snapshot?.serverNowMs ?? receivedAtMs;
-    const anchorStartMs = r1RevealStartedAtMs ?? receivedAtMs;
+    const receiptClientMs = Date.now();
+    const closesAtMs = r1Round?.closes_at ? new Date(r1Round.closes_at).getTime() : null;
+    const pausedAtMs = r1Round?.paused_at ? new Date(r1Round.paused_at).getTime() : null;
+    const serverOffsetMs = (snapshot?.serverNowMs ?? receiptClientMs) - receiptClientMs;
 
-    const computeLeft = () => {
-      const currentEstNow = r1RevealStartedAtMs
-        ? serverNowAtReceipt + (Date.now() - receivedAtMs)
-        : Date.now();
+    const computeTick = () => {
+      if (r1Schedule && r1Round?.status === 'ACTIVE' && closesAtMs) {
+        const estNowMs = pausedAtMs ?? Date.now() + serverOffsetMs;
+        const roundLeft = Math.max(0, Math.ceil((closesAtMs - estNowMs) / 1000));
+        const elapsedTotal = Math.max(0, r1TotalDuration - roundLeft);
+        const zeroIdx = Math.min(r1SlotCount - 1, Math.floor(elapsedTotal / r1SlotDuration));
+        const activeSlot = zeroIdx + 1;
+        const slotLeft = roundLeft <= 0 ? 0 : Math.max(0, r1SlotDuration - (elapsedTotal - zeroIdx * r1SlotDuration));
+        const matchedSlot = r1Schedule.slots?.find((s) => s.slot_number === activeSlot);
+        setR1LiveTick({
+          activeSlot,
+          slotTitle: matchedSlot?.title ?? `Reference Scene ${String(activeSlot).padStart(2, '0')}`,
+          refAssetId: matchedSlot?.reference_asset_id ?? r1Schedule.activeReferenceAssetId ?? r1Round?.reference_asset_id ?? null,
+          slotLeft,
+          roundLeft,
+          allExpired: roundLeft <= 0,
+        });
+        setR1SecondsLeft(slotLeft);
+        return;
+      }
+
+      // Fallback for non-ACTIVE / legacy 15s observation trigger
+      const anchorStartMs = r1RevealStartedAtMs ?? receiptClientMs;
+      const currentEstNow = r1RevealStartedAtMs ? (snapshot?.serverNowMs ?? receiptClientMs) + (Date.now() - receiptClientMs) : Date.now();
       const elapsedSec = Math.max(0, Math.floor((currentEstNow - anchorStartMs) / 1000));
-      return Math.max(0, r1ObsSeconds - elapsedSec);
+      const left = Math.max(0, r1ObsSeconds - elapsedSec);
+      setR1SecondsLeft(left);
+      setR1LiveTick({
+        activeSlot: r1Schedule?.activeSlotNumber ?? 1,
+        slotTitle: r1Schedule?.activeSlotTitle ?? 'Reference Scene 01',
+        refAssetId: r1Schedule?.activeReferenceAssetId ?? r1Round?.reference_asset_id ?? null,
+        slotLeft: left,
+        roundLeft: left,
+        allExpired: false,
+      });
     };
 
-    setR1SecondsLeft(computeLeft());
-    const id = window.setInterval(() => {
-      setR1SecondsLeft(computeLeft());
-    }, 250);
+    computeTick();
+    const id = window.setInterval(computeTick, 500);
     return () => clearInterval(id);
-  }, [scene, r1RefAssetId, r1RevealStartedAtMs, r1ObsSeconds, snapshot?.serverNowMs]);
+  }, [scene, r1Round?.status, r1Round?.closes_at, r1Round?.paused_at, r1Round?.reference_asset_id, r1Schedule, r1RevealStartedAtMs, r1ObsSeconds, r1SlotCount, r1SlotDuration, r1TotalDuration, snapshot?.serverNowMs]);
 
   useEffect(() => {
     if (!lastSseEvent) return;
@@ -755,23 +798,57 @@ export const ProjectorDisplay: React.FC<{
 
         {effectiveScene === 'R1_REFERENCE_15S' && (
           <div className="mx-auto max-w-6xl space-y-4 text-center">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="font-display text-3xl sm:text-4xl font-extrabold uppercase tracking-wide text-avengergold">
-                ROUND 01 — VISUAL MEMORY OBSERVATION
-              </h2>
-              <span
-                className={`rounded-lg border px-4 py-1.5 font-mono text-base font-bold ${
-                  !r1RefAssetId
-                    ? 'border-crimson/70 bg-crimson/20 text-[#FFE4E6]'
-                    : 'border-avengergold/60 bg-avengergold/20 text-[#FEF08A]'
-                }`}
-              >
-                {!r1RefAssetId
-                  ? 'NO REFERENCE IMAGE LINKED'
-                  : r1SecondsLeft > 0
-                  ? `${r1SecondsLeft}s REMAINING`
-                  : 'MEMORY WINDOW CLOSED'}
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="text-left">
+                <p className="font-mono text-xs font-bold uppercase tracking-[0.2em] text-arcblue">
+                  ROUND 01 • SLOT {String(r1LiveTick.activeSlot).padStart(2, '0')} OF {String(r1SlotCount).padStart(2, '0')} • AUTO-ADVANCING REFERENCE FEED
+                </p>
+                <h2 className="font-display text-2xl sm:text-4xl font-extrabold uppercase tracking-wide text-avengergold">
+                  {r1LiveTick.slotTitle}
+                </h2>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 font-mono">
+                <span
+                  className={`rounded-lg border px-4 py-1.5 text-base font-bold ${
+                    !r1RefAssetId
+                      ? 'border-crimson/70 bg-crimson/20 text-[#FFE4E6]'
+                      : 'border-avengergold/60 bg-avengergold/20 text-[#FEF08A]'
+                  }`}
+                >
+                  {!r1RefAssetId
+                    ? 'NO REFERENCE IMAGE LINKED'
+                    : r1SecondsLeft > 0
+                    ? `SLOT LOCKS IN ${Math.floor(r1SecondsLeft / 60)}:${String(r1SecondsLeft % 60).padStart(2, '0')}`
+                    : 'ALL SLOTS COMPLETE'}
+                </span>
+                {r1Round?.status === 'ACTIVE' && (
+                  <span className="rounded-lg border border-arcblue/50 bg-arcblue/15 px-3 py-1.5 text-xs font-bold text-[#E0F2FE]">
+                    ROUND TOTAL {Math.floor(r1LiveTick.roundLeft / 60)}:{String(r1LiveTick.roundLeft % 60).padStart(2, '0')}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* 6-Slot Progress Strip */}
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-left font-mono text-[11px]">
+              {Array.from({ length: r1SlotCount }, (_, idx) => idx + 1).map((sNum) => {
+                const isActive = sNum === r1LiveTick.activeSlot && !r1LiveTick.allExpired && r1Round?.status === 'ACTIVE';
+                const isDone = r1LiveTick.allExpired || (r1Round?.status === 'ACTIVE' && sNum < r1LiveTick.activeSlot);
+                return (
+                  <div
+                    key={sNum}
+                    className={`rounded-lg border px-2.5 py-1.5 ${
+                      isActive
+                        ? 'border-avengergold bg-avengergold/20 text-[#FEF08A] font-bold'
+                        : isDone
+                        ? 'border-latveria/50 bg-latveria/15 text-[#D1FAE5]'
+                        : 'border-slateborder bg-[#0E1428] text-slate-300'
+                    }`}
+                  >
+                    REF 0{sNum} • {isActive ? 'LIVE NOW' : isDone ? 'LOCKED' : 'NEXT'}
+                  </div>
+                );
+              })}
             </div>
 
             {!r1RefAssetId ? (
@@ -779,10 +856,10 @@ export const ProjectorDisplay: React.FC<{
                 <div className="command-surface rounded-2xl border border-crimson/55 p-6 text-center space-y-2">
                   <AlertTriangle className="mx-auto h-10 w-10 text-avengergold" />
                   <h3 className="font-display text-2xl sm:text-3xl font-extrabold uppercase text-white">
-                    No Round 1 Reference Image Linked Yet
+                    No Round 1 Reference Image Linked for Slot #{r1LiveTick.activeSlot}
                   </h3>
                   <p className="mx-auto max-w-2xl text-sm sm:text-base text-slate-200">
-                    Open <strong className="text-avengergold">Admin → CMS &amp; Media Assets</strong>, upload an image under <strong className="text-white">1. Upload Sanitized Image</strong>, click <strong className="text-white">Set Round 1 Reference</strong>, then click <strong className="text-avengergold">R1_REFERENCE_15S</strong> (or <strong className="text-avengergold">Flash 15s Reference</strong>) in Live Event Control.
+                    Open <strong className="text-avengergold">Admin → CMS &amp; Media Assets → Round 1 Reference Slots (1–6)</strong> to upload or select curated scenes for all 6 slots.
                   </p>
                 </div>
                 {renderRoundTelemetryCard(1)}
@@ -792,14 +869,14 @@ export const ProjectorDisplay: React.FC<{
                 <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#0E1428] border border-slateborder">
                   <div
                     className="h-full bg-avengergold transition-all duration-300"
-                    style={{ width: `${Math.round((r1SecondsLeft / r1ObsSeconds) * 100)}%` }}
+                    style={{ width: `${Math.min(100, Math.round((r1SecondsLeft / Math.max(1, r1Round?.status === 'ACTIVE' ? r1SlotDuration : r1ObsSeconds)) * 100))}%` }}
                   />
                 </div>
                 <img
-                  key={`${r1RefAssetId}_${r1RevealStartedAtMs ?? 0}`}
+                  key={`${r1RefAssetId}_slot_${r1LiveTick.activeSlot}`}
                   src={`/api/v1/media/display/${r1RefAssetId}`}
-                  alt="Round 1 Reference"
-                  className="mx-auto max-h-[60vh] rounded-2xl border-2 border-avengergold/70 bg-black object-contain shadow-[0_0_45px_rgba(255,194,26,0.25)]"
+                  alt={`Round 1 Reference Slot ${r1LiveTick.activeSlot}`}
+                  className="mx-auto max-h-[58vh] rounded-2xl border-2 border-avengergold/70 bg-black object-contain shadow-[0_0_45px_rgba(255,194,26,0.25)]"
                 />
               </div>
             ) : (
@@ -807,10 +884,10 @@ export const ProjectorDisplay: React.FC<{
                 <div className="command-surface rounded-2xl border border-arcblue/50 p-6 text-center space-y-2">
                   <Shield className="mx-auto h-10 w-10 text-arcblue" />
                   <h3 className="font-display text-3xl font-extrabold uppercase text-white">
-                    OBSERVATION COMPLETE — RECONSTRUCT FROM MEMORY
+                    ALL 6 REFERENCE WINDOWS COMPLETE — SUBMISSIONS AUTO-SEALED
                   </h3>
                   <p className="text-base text-slate-200">
-                    Squads have one prompt (max {r1Round?.config_json?.max_prompt_chars ?? 1000} characters) to reconstruct the target scene for blind AI image evaluation.
+                    Every unsubmitted slot automatically locked each squad&apos;s most recent generated image for blind evaluation.
                   </p>
                 </div>
                 {renderRoundTelemetryCard(1)}

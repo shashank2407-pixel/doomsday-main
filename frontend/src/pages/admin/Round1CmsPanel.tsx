@@ -44,6 +44,19 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
   const cfg = round1?.config_json ?? {};
   const isSuperAdmin = userRole === 'SUPER_ADMIN';
 
+  const [maxGenerationsPerSlot, setMaxGenerationsPerSlot] = useState<string>(
+    String(cfg.max_generations_per_slot ?? 3)
+  );
+  const [slotDurationSeconds, setSlotDurationSeconds] = useState<string>(
+    String(cfg.slot_duration_seconds ?? 300)
+  );
+  const [slots, setSlots] = useState<Array<{
+    slot_number: number;
+    title: string;
+    reference_asset_id: string | null;
+    observation_seconds: number;
+  }>>([]);
+  const [slotBusy, setSlotBusy] = useState<number | null>(null);
   const [maxGenerations, setMaxGenerations] = useState<string>(
     typeof cfg.max_generations === 'number' ? String(cfg.max_generations) : ''
   );
@@ -87,8 +100,14 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
 
   const loadCfStatus = useCallback(async () => {
     try {
-      const data = await apiRequest<any>('/admin/round1/cloudflare-status');
-      setCfStatus(data);
+      const [cfData, slotsData] = await Promise.all([
+        apiRequest<any>('/admin/round1/cloudflare-status'),
+        apiRequest<{ slots: any[] }>('/admin/round1/slots').catch(() => ({ slots: [] })),
+      ]);
+      setCfStatus(cfData);
+      if (Array.isArray(slotsData.slots)) {
+        setSlots(slotsData.slots);
+      }
     } catch {
       // ignore cleanly
     }
@@ -112,6 +131,8 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
 
   useEffect(() => {
     const c = round1?.config_json ?? {};
+    setMaxGenerationsPerSlot(String(c.max_generations_per_slot ?? 3));
+    setSlotDurationSeconds(String(c.slot_duration_seconds ?? 300));
     setMaxGenerations(typeof c.max_generations === 'number' ? String(c.max_generations) : '');
     setImageProvider(c.image_provider === 'gemini' || c.image_provider === 'auto' ? c.image_provider : 'cloudflare');
     setCloudflareImageModel(c.cloudflare_image_model || '@cf/black-forest-labs/flux-1-schnell');
@@ -137,8 +158,10 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     const parsedMax = Number(maxGenerations);
-    if (!Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 50) {
-      onNotice('Error: Please configure a valid Max Image Generations integer (1–50) before saving.');
+    const parsedPerSlot = Number(maxGenerationsPerSlot) || 3;
+    const parsedSlotDur = Number(slotDurationSeconds) || 300;
+    if (!Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 120) {
+      onNotice('Error: Please configure a valid Max Image Generations integer (1–120) before saving.');
       return;
     }
     if (isSuperAdmin && Math.abs(rubricSum - 100) > 0.01) {
@@ -149,6 +172,9 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
     setSaving(true);
     try {
       const payload: Record<string, any> = {
+        slotCount: 6,
+        slotDurationSeconds: Math.max(10, Math.min(900, parsedSlotDur)),
+        maxGenerationsPerSlot: Math.max(1, Math.min(20, parsedPerSlot)),
         maxGenerations: parsedMax,
         imageProvider,
         cloudflareImageModel: cloudflareImageModel.trim() || '@cf/black-forest-labs/flux-1-schnell',
@@ -271,10 +297,158 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
     }
   };
 
+  const handleSelectSlotCurated = async (slotNumber: number, sceneId: 'rooftop' | 'lab') => {
+    setSlotBusy(slotNumber);
+    try {
+      await apiRequest(`/admin/round1/slots/${slotNumber}/use-curated`, {
+        method: 'POST',
+        body: JSON.stringify({ sceneId }),
+      });
+      await loadCfStatus();
+      await onUpdated();
+      onNotice(`Slot #${slotNumber} reference updated cleanly.`);
+    } catch (err) {
+      onNotice(err instanceof ApiError ? err.message : `Failed to update Slot #${slotNumber}.`);
+    } finally {
+      setSlotBusy(null);
+    }
+  };
+
+  const handleUploadSlotImage = async (slotNumber: number, file: File) => {
+    setSlotBusy(slotNumber);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const token = sessionStorage.getItem('doomsday_csrf_token') || '';
+      const resp = await fetch(`/api/v1/admin/round1/slots/${slotNumber}/upload`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: token ? { 'x-csrf-token': token } : undefined,
+        body: fd,
+      });
+      if (!resp.ok) {
+        const body = await resp.json().catch(() => ({}));
+        throw new Error(body.message || `Upload failed (${resp.status})`);
+      }
+      await loadCfStatus();
+      await onUpdated();
+      onNotice(`Uploaded custom reference image for Slot #${slotNumber}.`);
+    } catch (err: any) {
+      onNotice(err?.message || `Failed to upload image for Slot #${slotNumber}.`);
+    } finally {
+      setSlotBusy(null);
+    }
+  };
+
+  const handleSaveSlotTitle = async (slotNumber: number, title: string) => {
+    setSlotBusy(slotNumber);
+    try {
+      await apiRequest(`/admin/round1/slots/${slotNumber}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ title }),
+      });
+      await loadCfStatus();
+      onNotice(`Saved title for Slot #${slotNumber}.`);
+    } catch (err) {
+      onNotice(err instanceof ApiError ? err.message : `Failed to rename Slot #${slotNumber}.`);
+    } finally {
+      setSlotBusy(null);
+    }
+  };
+
   const isAllowanceMissing = typeof cfg.max_generations !== 'number' || cfg.max_generations < 1;
 
   return (
     <div className="space-y-4">
+      {/* 6 Reference Slots Manager (5 min each = 30 min) */}
+      <div className="command-surface rounded-2xl border border-avengergold/45 p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-avengergold">
+              ROUND 1 STAGE TIMELINE • 6 REFERENCE SLOTS (5 MIN EACH = 30 MIN TOTAL)
+            </p>
+            <h3 className="font-display text-base font-extrabold uppercase text-white">
+              Manage 6 Sequential Reference Images Displayed on /display
+            </h3>
+          </div>
+          <span className="font-mono text-xs text-slate-300">
+            Auto-advances every {slotDurationSeconds}s • Max {maxGenerationsPerSlot} gen/slot
+          </span>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {slots.map((slot) => (
+            <div key={slot.slot_number} className="command-inset rounded-xl border border-slateborder p-3 space-y-2 text-xs">
+              <div className="flex items-center justify-between font-mono">
+                <span className="font-bold text-avengergold">SLOT 0{slot.slot_number}</span>
+                <span className="text-[10px] text-slate-400">
+                  Min {(slot.slot_number - 1) * Math.round(Number(slotDurationSeconds || 300) / 60)}–{slot.slot_number * Math.round(Number(slotDurationSeconds || 300) / 60)}
+                </span>
+              </div>
+              {slot.reference_asset_id ? (
+                <img
+                  src={`/api/v1/media/private/${slot.reference_asset_id}`}
+                  alt={slot.title}
+                  className="h-28 w-full rounded-lg bg-black object-cover border border-white/10"
+                />
+              ) : (
+                <div className="flex h-28 items-center justify-center rounded-lg border border-dashed border-slateborder text-slate-400">
+                  No image assigned
+                </div>
+              )}
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={slot.title}
+                  onChange={(e) =>
+                    setSlots((prev) => prev.map((s) => (s.slot_number === slot.slot_number ? { ...s, title: e.target.value } : s)))
+                  }
+                  className="flex-1 rounded border border-slateborder bg-[#070A14] px-2 py-1 text-white"
+                />
+                <button
+                  type="button"
+                  disabled={slotBusy === slot.slot_number}
+                  onClick={() => void handleSaveSlotTitle(slot.slot_number, slot.title)}
+                  className="rounded border border-slateborder px-2 py-1 font-mono text-[10px] text-slate-200 hover:border-white"
+                >
+                  Save
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                <label className="cursor-pointer rounded border border-avengergold/60 bg-avengergold/15 px-2 py-1 font-bold text-avengergold hover:bg-avengergold hover:text-black">
+                  Upload File
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleUploadSlotImage(slot.slot_number, f);
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  disabled={slotBusy === slot.slot_number}
+                  onClick={() => void handleSelectSlotCurated(slot.slot_number, 'rooftop')}
+                  className="rounded border border-arcblue/50 px-2 py-1 text-[#BAE6FD] hover:bg-arcblue/20"
+                >
+                  Rooftop
+                </button>
+                <button
+                  type="button"
+                  disabled={slotBusy === slot.slot_number}
+                  onClick={() => void handleSelectSlotCurated(slot.slot_number, 'lab')}
+                  className="rounded border border-arcblue/50 px-2 py-1 text-[#BAE6FD] hover:bg-arcblue/20"
+                >
+                  Workshop
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
       <div className="command-surface rounded-2xl border border-arcblue/45 p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -344,19 +518,47 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4 text-xs">
           <div>
             <label htmlFor="cms-r1-max-gen" className="block font-mono text-[11px] font-bold text-slate-200 mb-1">
-              Max Image Generations / Squad *
+              Total Allowance (6 Slots × Per-Slot) *
             </label>
             <input
               id="cms-r1-max-gen"
               type="number"
               min={1}
-              max={50}
+              max={120}
               value={maxGenerations}
               onChange={(e) => setMaxGenerations(e.target.value)}
-              placeholder="e.g. 5"
+              placeholder="e.g. 18"
               required
-              className="command-inset w-full rounded-lg px-3 py-2 font-mono text-sm text-white"
+              className="command-inset w-full rounded-lg px-3 py-2 font-mono text-sm text-white mb-1.5"
             />
+            <div className="grid grid-cols-2 gap-1.5 font-mono text-[10px]">
+              <div>
+                <span className="text-slate-400">Gen/Slot:</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={maxGenerationsPerSlot}
+                  onChange={(e) => {
+                    setMaxGenerationsPerSlot(e.target.value);
+                    const per = Number(e.target.value) || 3;
+                    setMaxGenerations(String(per * 6));
+                  }}
+                  className="command-inset w-full rounded px-2 py-1 text-xs text-avengergold"
+                />
+              </div>
+              <div>
+                <span className="text-slate-400">Slot Secs:</span>
+                <input
+                  type="number"
+                  min={10}
+                  max={900}
+                  value={slotDurationSeconds}
+                  onChange={(e) => setSlotDurationSeconds(e.target.value)}
+                  className="command-inset w-full rounded px-2 py-1 text-xs text-arcblue"
+                />
+              </div>
+            </div>
           </div>
 
           <div>

@@ -17,9 +17,12 @@ export async function ensureDefaultRound3DossierArchive(forceMissing = false): P
   if (archiveSeedPromise && !forceMissing) return archiveSeedPromise;
   const runner = (async () => {
     try {
-      const existing = await pool.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM r3_images WHERE is_active = TRUE`);
+      const targetRecords = DEFAULT_R3_10_RECORDS.slice(0, 6);
+      const existing = await pool.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM r3_images WHERE is_active = TRUE AND display_order <= 6`);
       const count = existing.rows[0]?.cnt ?? 0;
-      if (count > 0 && !forceMissing) {
+      if (count >= 6 && !forceMissing) {
+        // Ensure records 7..10 stay inactive cleanly
+        await pool.query(`UPDATE r3_images SET is_active = FALSE WHERE display_order > 6 AND is_active = TRUE`).catch(() => {});
         return { seeded: false, imageCount: count };
       }
 
@@ -33,7 +36,7 @@ export async function ensureDefaultRound3DossierArchive(forceMissing = false): P
 
       const dossierIdByCode = new Map<string, string>();
       const seenDossiers = new Set<string>();
-      for (const spec of DEFAULT_R3_10_RECORDS) {
+      for (const spec of targetRecords) {
         if (seenDossiers.has(spec.dossierCode)) continue;
         seenDossiers.add(spec.dossierCode);
         const dRes = await pool.query<{ id: string }>(
@@ -47,9 +50,12 @@ export async function ensureDefaultRound3DossierArchive(forceMissing = false): P
       }
 
       let createdNow = 0;
-      for (const spec of DEFAULT_R3_10_RECORDS) {
+      for (const spec of targetRecords) {
         const existsImg = await pool.query(`SELECT id FROM r3_images WHERE display_code = $1`, [spec.displayCode]);
-        if (existsImg.rows.length > 0) continue;
+        if (existsImg.rows.length > 0) {
+          await pool.query(`UPDATE r3_images SET is_active = TRUE, requires_explanation = FALSE WHERE id = $1`, [existsImg.rows[0].id]);
+          continue;
+        }
 
         const pngBuffer = await renderDossier10RecordPng(spec.displayCode);
         const asset = await ingestSanitizedImage({
@@ -64,10 +70,10 @@ export async function ensureDefaultRound3DossierArchive(forceMissing = false): P
         const dossierId = dossierIdByCode.get(spec.dossierCode)!;
         const imgRes = await pool.query<{ id: string }>(
           `INSERT INTO r3_images (dossier_id, display_code, competition_asset_id, display_order, requires_explanation, is_active)
-           VALUES ($1, $2, $3, $4, $5, TRUE)
+           VALUES ($1, $2, $3, $4, FALSE, TRUE)
            ON CONFLICT (display_code) DO NOTHING
            RETURNING id`,
-          [dossierId, spec.displayCode, asset.id, spec.displayOrder, spec.requiresExplanation]
+          [dossierId, spec.displayCode, asset.id, spec.displayOrder]
         );
         if (imgRes.rows.length > 0) {
           createdNow += 1;
@@ -75,7 +81,7 @@ export async function ensureDefaultRound3DossierArchive(forceMissing = false): P
             `INSERT INTO r3_answer_keys
               (image_id, correct_classification, anomaly_category, canonical_description, accepted_keywords_json,
                max_classification_pts, max_anomaly_pts, max_explanation_pts, updated_by)
-             VALUES ($1, $2, $3, $4, $5, 4.00, 0.00, 0.00, $6)
+             VALUES ($1, $2, $3, $4, $5, 5.00, 0.00, 0.00, $6)
              ON CONFLICT (image_id) DO NOTHING`,
             [
               imgRes.rows[0].id,
@@ -88,6 +94,8 @@ export async function ensureDefaultRound3DossierArchive(forceMissing = false): P
           );
         }
       }
+
+      await pool.query(`UPDATE r3_images SET is_active = FALSE WHERE display_order > 6 AND is_active = TRUE`).catch(() => {});
 
       if (createdNow > 0) {
         r3CatalogCache = null;

@@ -101,17 +101,18 @@ describe('Round 1 Overhaul — 12-Team Competition, Image Generation, AI Copilot
       withTransaction: (fn) => pg.transaction((tx) => fn(tx as any)),
     });
 
-    for (const mig of [
-      '001_complete_schema.sql',
-      '002_seed_defaults.sql',
-      '003_round5_strategy.sql',
-      '005_admin_purge_guard.sql',
-      '006_gemini_onboarding.sql',
-      '007_round1_overhaul.sql',
-    ]) {
-      const sql = fs.readFileSync(path.resolve(__dirname, '../../database/migrations', mig), 'utf8');
+    const migrationsDir = path.resolve(__dirname, '../../database/migrations');
+    for (const mig of fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort()) {
+      const sql = fs.readFileSync(path.join(migrationsDir, mig), 'utf8');
       await pg.exec(sql);
     }
+
+    // Force Gemini mode & unset generation limits initially so Scenarios 7-8/13 test strict image gating & unconfigured cap
+    await pg.query(
+      `UPDATE rounds
+          SET config_json = (COALESCE(config_json, '{}'::jsonb) || '{"image_provider":"gemini","max_generations":null}'::jsonb) - 'max_generations_per_slot'
+        WHERE id = 1`
+    );
 
     const [saHash, admHash, j1Hash, j2Hash, teamHash] = await Promise.all([
       hashPassword('SuperSecret#2026!'),
@@ -640,5 +641,186 @@ describe('Round 1 Overhaul — 12-Team Competition, Image Generation, AI Copilot
     expect(sq1UnlockedWs.body.session.workflowStatus).toBe('IN_PROGRESS');
     expect(sq1UnlockedWs.body.session.resubmissionCount).toBe(1);
     expect(sq1UnlockedWs.body.finalSubmission).toBeNull();
+  });
+
+  it('Scenarios 48+: 6-slot 5-min reference rotation, /display auto-advance, unsubmitted auto-save & 6-slot Judge averaging', async () => {
+    vi.restoreAllMocks();
+    mockGeminiRouting();
+
+    const sa = await loginAs('r1_super', 'SuperSecret#2026!');
+    const admin = await loginAs('r1_admin', 'AdminSecret#2026!');
+    const judge2 = await loginAs('r1_judge2', 'JudgeTwoSecret#2026!');
+    const sq3 = await loginAs('r1sq03', 'TeamSecret#2026!');
+    const sq4 = await loginAs('r1sq04', 'TeamSecret#2026!');
+
+    // Reset Round 1 into a fresh 6-slot schedule (10s per slot = 60s accelerated for test determinism)
+    await pg.query(`SET LOCAL app.allow_admin_purge = 'on'`).catch(() => {});
+    await pg.transaction(async (tx) => {
+      await tx.query(`SET LOCAL app.allow_admin_purge = 'on'`);
+      await tx.query(`DELETE FROM r1_ai_jobs`);
+      await tx.query(`DELETE FROM r1_judge_scores`);
+      await tx.query(`DELETE FROM r1_bonus_point_awards`);
+      await tx.query(`DELETE FROM r1_slot_submissions`);
+      await tx.query(`DELETE FROM r1_submissions`);
+      await tx.query(`DELETE FROM r1_generations`);
+      await tx.query(`DELETE FROM r1_generation_sessions`);
+    });
+
+    await admin.agent
+      .patch('/api/v1/admin/rounds/1/config')
+      .set('X-CSRF-Token', admin.csrf)
+      .send({ slotCount: 6, slotDurationSeconds: 10, maxGenerationsPerSlot: 3, maxGenerations: 18, blindJudging: true });
+
+    // Create 6 distinct curated reference scenes for Slots 1..6 via Admin CMS
+    const slotListBefore = await admin.agent.get('/api/v1/admin/round1/slots');
+    expect(slotListBefore.status).toBe(200);
+    expect(slotListBefore.body.slots).toHaveLength(6);
+
+    for (let sNum = 1; sNum <= 6; sNum++) {
+      const curRes = await admin.agent
+        .post(`/api/v1/admin/round1/slots/${sNum}/use-curated`)
+        .set('X-CSRF-Token', admin.csrf)
+        .send({ sceneId: sNum % 2 === 1 ? 'lab' : 'rooftop' });
+      expect(curRes.status).toBe(200);
+    }
+
+    await sa.agent.post('/api/v1/super-admin/emergency-state').set('X-CSRF-Token', sa.csrf).send({
+      targetStatus: 'ROUND_ACTIVE', roundNumber: 1, reason: 'Start 6-slot test rotation',
+    });
+
+    // Public /display snapshot exposes ONLY active Slot #1 reference image (Team private proxy still blocks refs!)
+    const snapSlot1 = await request(app).get('/api/v1/event/state');
+    expect(snapSlot1.status).toBe(200);
+    expect(snapSlot1.body.round1Schedule.slotCount).toBe(6);
+    expect(snapSlot1.body.round1Schedule.activeSlotNumber).toBe(1);
+    const slot1RefId = snapSlot1.body.round1Schedule.activeReferenceAssetId;
+    expect(slot1RefId).toBeTruthy();
+
+    const blockedPrivateRef = await sq3.agent.get(`/api/v1/media/private/${slot1RefId}`);
+    expect(blockedPrivateRef.status).toBe(403);
+
+    // SQ-03 generates 2 images in Slot #1 and does NOT click Submit Slot
+    for (let k = 1; k <= 2; k++) {
+      const g = await sq3.agent
+        .post('/api/v1/round1/generations')
+        .set('X-CSRF-Token', sq3.csrf)
+        .set('Idempotency-Key', `slot1-sq3-${k}`)
+        .send({ promptText: `Slot 1 draft number ${k} matching Stark Workshop lighting` });
+      expect(g.status).toBe(201);
+      expect(g.body.generation.slot_number).toBe(1);
+    }
+
+    // SQ-03 attempts 3rd image on Slot 1 OK, then 4th on Slot 1 hits per-slot cap of 3!
+    const g3 = await sq3.agent
+      .post('/api/v1/round1/generations')
+      .set('X-CSRF-Token', sq3.csrf)
+      .set('Idempotency-Key', 'slot1-sq3-3')
+      .send({ promptText: 'Slot 1 draft number 3 final lighting adjustment' });
+    expect(g3.status).toBe(201);
+
+    const g4Over = await sq3.agent
+      .post('/api/v1/round1/generations')
+      .set('X-CSRF-Token', sq3.csrf)
+      .set('Idempotency-Key', 'slot1-sq3-4')
+      .send({ promptText: 'Slot 1 over cap attempt number 4 should fail cleanly' });
+    expect([409, 429]).toContain(g4Over.status);
+
+    // SQ-04 explicitly submits Slot 1 manually
+    const gSq4 = await sq4.agent
+      .post('/api/v1/round1/generations')
+      .set('X-CSRF-Token', sq4.csrf)
+      .set('Idempotency-Key', 'slot1-sq4-1')
+      .send({ promptText: 'SQ-04 explicit Slot 1 workshop render with warm rim shadows' });
+    expect(gSq4.status).toBe(201);
+    const subSq4Slot1 = await sq4.agent
+      .post('/api/v1/round1/slots/1/submit')
+      .set('X-CSRF-Token', sq4.csrf)
+      .send({ generationId: gSq4.body.generation.id });
+    expect([200, 201]).toContain(subSq4Slot1.status);
+    expect(subSq4Slot1.body.slotSubmission.auto_saved).toBe(false);
+
+    // Simulate 11 seconds elapsed so Slot #2 opens automatically and Slot #1 closes!
+    await pg.query(
+      `UPDATE rounds SET opens_at = opens_at - INTERVAL '11 seconds', closes_at = closes_at - INTERVAL '11 seconds' WHERE id = 1`
+    );
+    const { invalidateSnapshotCache } = await import('../../backend/src/services/shared/stateMachineService');
+    invalidateSnapshotCache();
+
+    const snapSlot2 = await request(app).get('/api/v1/event/state');
+    expect(snapSlot2.body.round1Schedule.activeSlotNumber).toBe(2);
+    expect(snapSlot2.body.round1Schedule.activeReferenceAssetId).not.toBe(slot1RefId);
+
+    // Loading SQ-03 workspace reconciles expired Slot #1 and AUTO_SAVES latest SUCCEEDED image (gen #3)!
+    const sq3WsSlot2 = await sq3.agent.get('/api/v1/round1/workspace');
+    expect(sq3WsSlot2.status).toBe(200);
+    expect(sq3WsSlot2.body.schedule.activeSlotNumber).toBe(2);
+    const sq3Slot1Sub = sq3WsSlot2.body.slotSubmissions.find((s: any) => s.slot_number === 1);
+    expect(sq3Slot1Sub).toBeTruthy();
+    expect(sq3Slot1Sub.auto_saved).toBe(true);
+    expect(sq3Slot1Sub.status).toBe('AUTO_SAVED');
+    expect(sq3Slot1Sub.selected_generation_id).toBe(g3.body.generation.id);
+
+    // Generating explicitly against locked Slot #1 rejects 409 R1_SLOT_LOCKED
+    const lateSlot1 = await sq3.agent
+      .post('/api/v1/round1/generations')
+      .set('X-CSRF-Token', sq3.csrf)
+      .set('Idempotency-Key', 'late-slot1-attempt')
+      .send({ promptText: 'Late generation targeting closed Slot 1 must reject', slotNumber: 1 });
+    expect(lateSlot1.status).toBe(409);
+    expect(lateSlot1.body.error).toBe('R1_SLOT_LOCKED');
+
+    // Generate inside active Slot #2 cleanly
+    const gSq3Slot2 = await sq3.agent
+      .post('/api/v1/round1/generations')
+      .set('X-CSRF-Token', sq3.csrf)
+      .set('Idempotency-Key', 'slot2-sq3-1')
+      .send({ promptText: 'SQ-03 rooftop sentinel night scene with atmospheric beacon light' });
+    expect(gSq3Slot2.status).toBe(201);
+    expect(gSq3Slot2.body.generation.slot_number).toBe(2);
+
+    // Fast-forward round to EVALUATION and verify Judge 6-slot per-slot scoring averages cleanly across 6 slots!
+    const evNow = await admin.agent.get('/api/v1/event/state');
+    await admin.agent
+      .post('/api/v1/admin/event/transition')
+      .set('X-CSRF-Token', admin.csrf)
+      .send({ targetStatus: 'ROUND_LOCKED', roundNumber: 1, expectedVersion: evNow.body.event.version });
+    const evLocked = await admin.agent.get('/api/v1/event/state');
+    await admin.agent
+      .post('/api/v1/admin/event/transition')
+      .set('X-CSRF-Token', admin.csrf)
+      .send({ targetStatus: 'EVALUATION', roundNumber: 1, expectedVersion: evLocked.body.event.version });
+
+    const judgeEntries = await judge2.agent.get('/api/v1/round1/judge/entries');
+    expect(judgeEntries.status).toBe(200);
+    const sq3JudgeEntry = judgeEntries.body.entries.find((e: any) =>
+      Array.isArray(e.slots) && e.slots.some((s: any) => s.slot_number === 1 && s.auto_saved === true)
+    );
+    expect(sq3JudgeEntry).toBeTruthy();
+
+    // Judge scores all 6 slots (60 each -> total average across 6 slots = 60.00)
+    for (let slotNum = 1; slotNum <= 6; slotNum++) {
+      const slotScoreRes = await judge2.agent
+        .post('/api/v1/round1/judge/scores')
+        .set('X-CSRF-Token', judge2.csrf)
+        .send({
+          submissionId: sq3JudgeEntry.submission_id,
+          slotNumber: slotNum,
+          scoreSubject: 15,
+          scoreComposition: 12,
+          scoreSpatial: 12,
+          scoreColorLighting: 9,
+          scoreBackground: 6,
+          scoreFineDetails: 6,
+          judgeNotes: `Slot ${slotNum} evaluation`,
+          lockScore: true,
+        });
+      expect(slotScoreRes.status).toBe(200);
+      expect(Number(slotScoreRes.body.score.total_score)).toBe(60);
+    }
+
+    const after6Slots = await judge2.agent.get('/api/v1/round1/judge/entries');
+    const updatedEntry = after6Slots.body.entries.find((e: any) => e.submission_id === sq3JudgeEntry.submission_id);
+    expect(Number(updatedEntry.scored_slots_count)).toBe(6);
+    expect(Number(updatedEntry.average_rubric_score)).toBe(60);
   });
 });

@@ -100,7 +100,7 @@ round2Router.post(
   async (req, res, next) => {
     try {
       const challengeOrder = Number(req.params.order);
-      if (!Number.isInteger(challengeOrder) || challengeOrder < 1 || challengeOrder > 5) {
+      if (!Number.isInteger(challengeOrder) || challengeOrder < 1 || challengeOrder > 6) {
         return res.status(400).json({ error: 'INVALID_CHALLENGE_ORDER' });
       }
       const out = await submitChallengeDecision({
@@ -130,7 +130,7 @@ round2Router.post(
   async (req, res, next) => {
     try {
       const challengeOrder = Number(req.params.order);
-      if (!Number.isInteger(challengeOrder) || challengeOrder < 1 || challengeOrder > 5) {
+      if (!Number.isInteger(challengeOrder) || challengeOrder < 1 || challengeOrder > 6) {
         return res.status(400).json({ error: 'INVALID_CHALLENGE_ORDER' });
       }
       const out = await interrogateChallengeAi({
@@ -161,7 +161,7 @@ round2Router.post(
   async (req, res, next) => {
     try {
       const challengeOrder = Number(req.params.order);
-      if (!Number.isInteger(challengeOrder) || challengeOrder < 1 || challengeOrder > 5) {
+      if (!Number.isInteger(challengeOrder) || challengeOrder < 1 || challengeOrder > 6) {
         return res.status(400).json({ error: 'INVALID_CHALLENGE_ORDER' });
       }
       const out = await submitChallengeAnswer({
@@ -193,7 +193,7 @@ round2Router.post(
   async (req, res, next) => {
     try {
       const challengeOrder = Number(req.params.order);
-      if (!Number.isInteger(challengeOrder) || challengeOrder < 1 || challengeOrder > 5) {
+      if (!Number.isInteger(challengeOrder) || challengeOrder < 1 || challengeOrder > 6) {
         return res.status(400).json({ error: 'INVALID_CHALLENGE_ORDER' });
       }
       const out = await sendChallengeBreachChat({
@@ -216,7 +216,7 @@ round2Router.post(
   async (req, res, next) => {
     try {
       const challengeOrder = Number(req.params.order);
-      if (!Number.isInteger(challengeOrder) || challengeOrder < 1 || challengeOrder > 5) {
+      if (!Number.isInteger(challengeOrder) || challengeOrder < 1 || challengeOrder > 6) {
         return res.status(400).json({ error: 'INVALID_CHALLENGE_ORDER' });
       }
       const out = await unlockChallengeBreachHint({

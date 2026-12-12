@@ -29,6 +29,7 @@ import { useAuth } from '../../hooks/useAuth';
 
 interface GenerationItem {
   id: string;
+  slot_number?: number;
   generation_number: number;
   prompt_text: string;
   model_name: string;
@@ -40,6 +41,18 @@ interface GenerationItem {
   provider_latency_ms: number | null;
   created_at: string;
   completed_at: string | null;
+}
+
+interface SlotSubmissionItem {
+  id: string;
+  slot_number: number;
+  selected_generation_id: string | null;
+  final_asset_id: string | null;
+  prompt_text: string;
+  status: 'SUBMITTED' | 'AUTO_SAVED' | 'MISSING';
+  auto_saved: boolean;
+  generation_number: number | null;
+  submitted_at: string;
 }
 
 interface ChatMessage {
@@ -64,6 +77,10 @@ interface WorkspaceResponse {
     referenceAssetId: string | null;
   };
   config: {
+    slotCount?: number;
+    slotDurationSeconds?: number;
+    durationSeconds?: number;
+    maxGenerationsPerSlot?: number;
     maxGenerations: number | null;
     imageProvider?: 'cloudflare' | 'gemini' | 'auto';
     cloudflareImageModel?: string;
@@ -74,7 +91,28 @@ interface WorkspaceResponse {
     submissionLocked: boolean;
     minPromptChars: number;
     maxPromptChars: number;
+    challengeBrief?: string;
   };
+  schedule?: {
+    slotCount: number;
+    slotDurationSeconds: number;
+    totalDurationSeconds: number;
+    roundStatus: string;
+    activeSlotNumber: number;
+    slotElapsedSeconds: number;
+    slotRemainingSeconds: number;
+    roundRemainingSeconds: number;
+    allSlotsExpired: boolean;
+    activeSlotTitle: string;
+    slots: Array<{
+      slot_number: number;
+      title: string;
+      observation_seconds: number;
+      status: 'UPCOMING' | 'ACTIVE' | 'EXPIRED';
+    }>;
+  };
+  slotUsage?: Record<number, { used: number; reserved: number; failed: number; remaining: number; maxPerSlot: number }>;
+  slotSubmissions?: SlotSubmissionItem[];
   session: {
     id: string;
     workflowStatus: 'NOT_STARTED' | 'IN_PROGRESS' | 'READY_TO_SUBMIT' | 'SUBMITTED' | 'LOCKED';
@@ -147,6 +185,10 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
   const [lightboxGen, setLightboxGen] = useState<GenerationItem | null>(null);
   const [confirmSubmitOpen, setConfirmSubmitOpen] = useState(false);
   const [submittingFinal, setSubmittingFinal] = useState(false);
+  const [slotFilterView, setSlotFilterView] = useState<'ACTIVE' | 'ALL' | number>('ALL');
+  const [liveSlotSecLeft, setLiveSlotSecLeft] = useState(0);
+  const [liveRoundSecLeft, setLiveRoundSecLeft] = useState(0);
+  const [submittingSlot, setSubmittingSlot] = useState(false);
 
   // Integrated AI Assistant (collapsible)
   const [assistantOpen, setAssistantOpen] = useState(true);
@@ -187,7 +229,33 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
 
   useEffect(() => {
     void loadWorkspace(page);
-  }, [loadWorkspace, page, round?.status, user?.imageGenerationVerified]);
+  }, [loadWorkspace, page, round?.status, round?.version, user?.imageGenerationVerified]);
+
+  useEffect(() => {
+    if (!workspace?.schedule) return;
+    const baseSlotLeft = workspace.schedule.slotRemainingSeconds;
+    const baseRoundLeft = workspace.schedule.roundRemainingSeconds;
+    const mountedAt = Date.now();
+    const isActiveRound = workspace.round.status === 'ACTIVE' && !workspace.round.pausedAt;
+    let triggeredAdvance = false;
+
+    const tick = () => {
+      const elapsed = isActiveRound ? Math.floor((Date.now() - mountedAt) / 1000) : 0;
+      const sLeft = Math.max(0, baseSlotLeft - elapsed);
+      const rLeft = Math.max(0, baseRoundLeft - elapsed);
+      setLiveSlotSecLeft(sLeft);
+      setLiveRoundSecLeft(rLeft);
+      if (isActiveRound && baseSlotLeft > 0 && sLeft === 0 && !triggeredAdvance) {
+        triggeredAdvance = true;
+        window.setTimeout(() => {
+          void loadWorkspace(1);
+        }, 1200);
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [workspace?.schedule?.activeSlotNumber, workspace?.schedule?.slotRemainingSeconds, workspace?.schedule?.roundRemainingSeconds, workspace?.round.status, workspace?.round.pausedAt, loadWorkspace]);
 
   const handleReverifyExistingKey = async () => {
     setReverifyBusy(true);
@@ -243,14 +311,15 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
+    const activeSlotNum = workspace.schedule?.activeSlotNumber ?? 1;
     try {
       const res = await apiRequest<{ generation: GenerationItem }>('/round1/generations', {
         method: 'POST',
         idempotencyKey,
-        body: JSON.stringify({ promptText: clean }),
+        body: JSON.stringify({ promptText: clean, slotNumber: activeSlotNum }),
       });
       setGenNotice(
-        `Generation #${res.generation.generation_number} created cleanly. Inspect, compare, refine your prompt, or choose it as your final submission.`
+        `Slot #${activeSlotNum} Generation #${res.generation.generation_number} created cleanly. Inspect, refine your prompt, or press Submit Slot #${activeSlotNum}.`
       );
       setPage(1);
       await loadWorkspace(1);
@@ -310,6 +379,26 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
       setGenError(err instanceof ApiError ? err.message : 'Final submission failed.');
     } finally {
       setSubmittingFinal(false);
+    }
+  };
+
+  const handleSubmitActiveSlot = async (generationId: string) => {
+    if (!workspace || submittingSlot) return;
+    const activeSlotNum = workspace.schedule?.activeSlotNumber ?? 1;
+    setSubmittingSlot(true);
+    setGenError('');
+    setGenNotice('');
+    try {
+      await apiRequest(`/round1/slots/${activeSlotNum}/submit`, {
+        method: 'POST',
+        body: JSON.stringify({ generationId }),
+      });
+      setGenNotice(`Slot #${activeSlotNum} image officially submitted cleanly!`);
+      await loadWorkspace(page);
+    } catch (err) {
+      setGenError(err instanceof ApiError ? err.message : 'Unable to submit active slot image.');
+    } finally {
+      setSubmittingSlot(false);
     }
   };
 
@@ -429,15 +518,41 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
   const { session, config, generations, selectedGeneration, finalSubmission } = workspace;
   const isLocked = session.workflowStatus === 'LOCKED' || Boolean(finalSubmission);
   const needsCloudflareSetup = config.imageProvider === 'cloudflare' && config.cloudflareConfigured === false;
+  const activeSlotNum = workspace.schedule?.activeSlotNumber ?? 1;
+  const slotCount = workspace.schedule?.slotCount ?? config.slotCount ?? 6;
+  const slotSubmissions = workspace.slotSubmissions ?? [];
+  const activeSlotSubmission = slotSubmissions.find((s) => s.slot_number === activeSlotNum) ?? null;
+  const activeSlotUsage = workspace.slotUsage?.[activeSlotNum] ?? {
+    used: 0,
+    reserved: 0,
+    failed: 0,
+    remaining: config.maxGenerationsPerSlot ?? 3,
+    maxPerSlot: config.maxGenerationsPerSlot ?? 3,
+  };
+  const activeSlotGens = generations.filter((g) => (g.slot_number ?? 1) === activeSlotNum && g.status === 'SUCCEEDED');
+  const activeCandidateForSlot =
+    selectedGeneration && (selectedGeneration.slot_number ?? 1) === activeSlotNum && selectedGeneration.status === 'SUCCEEDED'
+      ? selectedGeneration
+      : activeSlotGens[0] ?? null;
+
   const canGenerate =
     workspace.round.status === 'ACTIVE' &&
     !isLocked &&
     !config.submissionLocked &&
     !needsCloudflareSetup &&
+    !workspace.schedule?.allSlotsExpired &&
+    activeSlotSubmission?.status !== 'SUBMITTED' &&
+    activeSlotUsage.remaining > 0 &&
     config.maxGenerations !== null &&
     (session.remainingGenerations ?? 0) > 0;
 
   const workflowMeta = WORKFLOW_BADGE[session.workflowStatus] ?? WORKFLOW_BADGE.IN_PROGRESS;
+  const visibleGenerations =
+    slotFilterView === 'ALL'
+      ? generations
+      : slotFilterView === 'ACTIVE'
+      ? generations.filter((g) => (g.slot_number ?? 1) === activeSlotNum)
+      : generations.filter((g) => (g.slot_number ?? 1) === slotFilterView);
   const succeededList = generations.filter((g) => g.status === 'SUCCEEDED');
   const compareItems = succeededList.filter((g) => compareIds.includes(g.id));
 
@@ -471,19 +586,42 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {/* Generation Allowance Meter */}
+          {/* Active 5-Min Reference Slot Meter */}
+          <div className="command-inset rounded-xl px-3.5 py-2 text-right font-mono border border-avengergold/40">
+            <p className="text-[10px] uppercase tracking-wider text-avengergold">
+              Slot #{activeSlotNum} / {slotCount} Window
+            </p>
+            <p className="text-sm font-bold text-white">
+              {workspace.round.status === 'ACTIVE' && !workspace.schedule?.allSlotsExpired ? (
+                <>
+                  <span className="text-[#FEF08A]">
+                    {Math.floor(liveSlotSecLeft / 60)}:{String(liveSlotSecLeft % 60).padStart(2, '0')}
+                  </span>{' '}
+                  <span className="text-xs text-slate-400">
+                    ({Math.floor(liveRoundSecLeft / 60)}m total left)
+                  </span>
+                </>
+              ) : (
+                <span className="text-slate-300">{workspace.round.status}</span>
+              )}
+            </p>
+          </div>
+
+          {/* Per-Slot & Total Generation Allowance Meter */}
           <div className="command-inset rounded-xl px-3.5 py-2 text-right font-mono">
             {config.maxGenerations === null ? (
               <span className="text-xs font-bold text-amber-300">Allowance Pending Admin CMS</span>
             ) : (
               <div>
-                <p className="text-[10px] uppercase tracking-wider text-slate-400">Generation Allowance</p>
+                <p className="text-[10px] uppercase tracking-wider text-slate-400">
+                  Slot #{activeSlotNum} Attempts
+                </p>
                 <p className="text-sm font-bold text-white">
-                  <span className={(session.remainingGenerations ?? 0) > 0 ? 'text-latveria' : 'text-crimson'}>
-                    {session.remainingGenerations} left
+                  <span className={activeSlotUsage.remaining > 0 ? 'text-latveria' : 'text-crimson'}>
+                    {activeSlotUsage.remaining} / {activeSlotUsage.maxPerSlot} left
                   </span>{' '}
                   <span className="text-xs text-slate-400">
-                    ({session.successfulGenerations}/{config.maxGenerations} used)
+                    (Total {session.successfulGenerations}/{config.maxGenerations})
                   </span>
                 </p>
               </div>
@@ -500,6 +638,81 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
               AI Assistant
             </button>
           )}
+        </div>
+      </div>
+
+      {/* 6-Slot Timed Reference Progress & Auto-Save Tracker */}
+      <div className="command-surface rounded-2xl border border-arcblue/40 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="font-mono text-[11px] font-bold uppercase tracking-[0.18em] text-arcblue">
+              6-REFERENCE STAGE TIMELINE (5 MIN PER IMAGE • 30 MIN TOTAL)
+            </p>
+            <p className="text-xs text-slate-300">
+              Watch the stage screen for the current Reference Image. Generate up to {activeSlotUsage.maxPerSlot} images per 5-minute window and press Submit—or your most recent generated image auto-saves when the 5-minute timer expires.
+            </p>
+          </div>
+          <span className="font-mono text-xs font-bold text-avengergold">
+            Active: {workspace.schedule?.activeSlotTitle ?? `Reference Scene 0${activeSlotNum}`}
+          </span>
+        </div>
+
+        <div className="grid gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+          {Array.from({ length: slotCount }, (_, idx) => idx + 1).map((sNum) => {
+            const slotMeta = workspace.schedule?.slots?.find((s) => s.slot_number === sNum);
+            const sub = slotSubmissions.find((s) => s.slot_number === sNum);
+            const usage = workspace.slotUsage?.[sNum] ?? { used: 0, remaining: activeSlotUsage.maxPerSlot, maxPerSlot: activeSlotUsage.maxPerSlot };
+            const isActive = sNum === activeSlotNum && workspace.round.status === 'ACTIVE' && !workspace.schedule?.allSlotsExpired;
+            const statusLabel = sub
+              ? sub.status === 'SUBMITTED'
+                ? 'SUBMITTED ✓'
+                : sub.status === 'AUTO_SAVED'
+                ? 'AUTO-SAVED ✓'
+                : 'MISSED'
+              : isActive
+              ? `LIVE (${Math.floor(liveSlotSecLeft / 60)}:${String(liveSlotSecLeft % 60).padStart(2, '0')})`
+              : slotMeta?.status === 'EXPIRED'
+              ? 'CLOSED'
+              : 'LOCKED';
+            return (
+              <div
+                key={sNum}
+                className={`rounded-xl border p-2.5 font-mono text-xs space-y-1.5 ${
+                  isActive
+                    ? 'border-avengergold bg-avengergold/10'
+                    : sub?.status === 'SUBMITTED' || sub?.status === 'AUTO_SAVED'
+                    ? 'border-latveria/55 bg-latveria/10'
+                    : 'border-slateborder bg-[#070A14]'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-white">REF #{sNum}</span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                      sub?.status === 'SUBMITTED' || sub?.status === 'AUTO_SAVED'
+                        ? 'bg-latveria/25 text-[#ECFDF5]'
+                        : isActive
+                        ? 'bg-avengergold text-[#04060B]'
+                        : 'bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {statusLabel}
+                  </span>
+                </div>
+                {sub?.final_asset_id ? (
+                  <img
+                    src={`/api/v1/media/private/${sub.final_asset_id}`}
+                    alt={`Slot ${sNum} saved`}
+                    className="h-14 w-full rounded object-cover border border-white/10 bg-black"
+                  />
+                ) : (
+                  <div className="h-14 w-full rounded border border-dashed border-slateborder/60 flex items-center justify-center text-[10px] text-slate-400">
+                    {usage.used}/{usage.maxPerSlot} gens
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
 
@@ -615,9 +828,11 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
                   className="command-inset w-full rounded-xl p-3.5 text-sm leading-relaxed text-white focus:border-avengergold focus:outline-none disabled:opacity-65"
                 />
 
-                {!isLocked && config.maxGenerations !== null && session.remainingGenerations === 0 && (
+                {!isLocked && (activeSlotUsage.remaining === 0 || activeSlotSubmission?.status === 'SUBMITTED') && (
                   <p className="rounded-lg border border-amber-400/50 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                    Generation allowance reached ({config.maxGenerations}/{config.maxGenerations}). You can still inspect all generated images in your gallery and submit your best entry below.
+                    {activeSlotSubmission?.status === 'SUBMITTED'
+                      ? `Slot #${activeSlotNum} is already submitted. Wait for the 5-minute display advance to begin the next reference scene.`
+                      : `Slot #${activeSlotNum} generation cap (${activeSlotUsage.maxPerSlot}/${activeSlotUsage.maxPerSlot}) reached. Press Submit Slot #${activeSlotNum} Image below or let your latest generation auto-save when this 5-minute window ends.`}
                   </p>
                 )}
 
@@ -635,19 +850,33 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
                     ) : (
                       <>
                         <Wand2 className="h-4 w-4" />
-                        Generate Image
+                        Generate Image (Slot #{activeSlotNum})
                       </>
                     )}
                   </button>
 
-                  {!isLocked && selectedGeneration && (
+                  {!isLocked && activeCandidateForSlot && workspace.round.status === 'ACTIVE' && !workspace.schedule?.allSlotsExpired && (
+                    <button
+                      type="button"
+                      disabled={submittingSlot || activeSlotSubmission?.status === 'SUBMITTED'}
+                      onClick={() => void handleSubmitActiveSlot(activeCandidateForSlot.id)}
+                      className="inline-flex items-center gap-2 rounded-xl bg-latveria px-5 py-2.5 font-display text-sm font-extrabold uppercase tracking-wider text-[#04060B] hover:bg-emerald-400 disabled:opacity-50"
+                    >
+                      <ShieldCheck className="h-4 w-4" />
+                      {activeSlotSubmission?.status === 'SUBMITTED'
+                        ? `Slot #${activeSlotNum} Submitted ✓`
+                        : `Submit Slot #${activeSlotNum} Image (Gen #${activeCandidateForSlot.generation_number})`}
+                    </button>
+                  )}
+
+                  {!isLocked && selectedGeneration && activeSlotNum === slotCount && (
                     <button
                       type="button"
                       onClick={() => setConfirmSubmitOpen(true)}
-                      className="inline-flex items-center gap-2 rounded-xl bg-latveria px-5 py-2.5 font-display text-sm font-extrabold uppercase tracking-wider text-[#04060B] hover:bg-emerald-400"
+                      className="inline-flex items-center gap-2 rounded-xl border border-avengergold bg-avengergold/15 px-4 py-2.5 font-mono text-xs font-bold uppercase text-avengergold hover:bg-avengergold hover:text-[#04060B]"
                     >
-                      <ShieldCheck className="h-4 w-4" />
-                      Submit Selected Final Image
+                      <Lock className="h-4 w-4" />
+                      Seal All Round 1 Early
                     </button>
                   )}
                 </div>
@@ -701,11 +930,27 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
           {/* Generation History Gallery & Comparison */}
           <div className="command-surface rounded-2xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Layers className="h-4 w-4 text-arcblue" />
                 <h3 className="font-display text-base font-bold uppercase text-white">
-                  Generation History ({workspace.pagination.totalItems})
+                  Generation History ({visibleGenerations.length})
                 </h3>
+                <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => setSlotFilterView('ALL')}
+                    className={`rounded border px-2 py-0.5 ${slotFilterView === 'ALL' ? 'border-avengergold bg-avengergold/20 text-avengergold font-bold' : 'border-slateborder text-slate-300'}`}
+                  >
+                    ALL SLOTS
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSlotFilterView('ACTIVE')}
+                    className={`rounded border px-2 py-0.5 ${slotFilterView === 'ACTIVE' ? 'border-arcblue bg-arcblue/20 text-arcblue font-bold' : 'border-slateborder text-slate-300'}`}
+                  >
+                    ACTIVE (#{activeSlotNum})
+                  </button>
+                </div>
               </div>
 
               <div className="flex items-center gap-2">
@@ -730,13 +975,13 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
               </div>
             </div>
 
-            {generations.length === 0 ? (
+            {visibleGenerations.length === 0 ? (
               <p className="text-xs text-slate-400 py-4 text-center">
                 No generation attempts yet. Plan your prompt or use the AI Creative Copilot first!
               </p>
             ) : (
               <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
-                {generations.map((g) => {
+                {visibleGenerations.map((g) => {
                   const isSel = selectedGeneration?.id === g.id;
                   const isComp = compareIds.includes(g.id);
                   return (
@@ -749,7 +994,9 @@ export const Round1Workspace: React.FC<Props> = ({ round }) => {
                       }`}
                     >
                       <div className="flex items-center justify-between font-mono text-[11px]">
-                        <span className="font-bold text-white">GEN #{g.generation_number}</span>
+                        <span className="font-bold text-white">
+                          SLOT #{g.slot_number ?? 1} • GEN #{g.generation_number}
+                        </span>
                         <span
                           className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
                             g.status === 'SUCCEEDED'

@@ -15,6 +15,14 @@ export const Round5CmsPanel: React.FC<{
   const [aiTutorOn, setAiTutorOn] = useState<boolean>(true);
   const [busy, setBusy] = useState(false);
 
+  // Editable Organizer Gate Question & Story Character state
+  const [editGateNum, setEditGateNum] = useState<number>(2);
+  const [gatePrompt, setGatePrompt] = useState('');
+  const [gateAnswer, setGateAnswer] = useState('');
+  const [gateUnlockedClue, setGateUnlockedClue] = useState('');
+  const [charactersJsonText, setCharactersJsonText] = useState('');
+  const [culpritId, setCulpritId] = useState('');
+
   const loadBundle = useCallback(async () => {
     try {
       const res = await apiRequest<any>('/admin/round5/overhaul/cms');
@@ -28,10 +36,21 @@ export const Round5CmsPanel: React.FC<{
         setCheckpointsOn(Boolean(cfg.checkpoint_lockouts_enabled ?? false));
         setAiTutorOn(Boolean(cfg.ai_tutor_enabled ?? true));
       }
+      if (Array.isArray(res.narrativeBible?.characters_json)) {
+        setCharactersJsonText(JSON.stringify(res.narrativeBible.characters_json, null, 2));
+      }
+      const g5Core = (res.questions ?? []).find((q: any) => Number(q.gate_number) === 5 && (q.question_role ?? 'CORE') === 'CORE');
+      if (g5Core) setCulpritId(String(g5Core.correct_answer_json ?? ''));
+      const activeQ = (res.questions ?? []).find((q: any) => Number(q.gate_number) === editGateNum && (q.question_role ?? 'CORE') === 'CORE');
+      if (activeQ) {
+        setGatePrompt(activeQ.prompt_text ?? '');
+        setGateAnswer(typeof activeQ.correct_answer_json === 'string' ? activeQ.correct_answer_json : JSON.stringify(activeQ.correct_answer_json ?? ''));
+        setGateUnlockedClue(activeQ.unlocked_clue_text ?? '');
+      }
     } catch (err) {
       onError?.(err instanceof ApiError ? err.message : 'Unable to load Round 5 Narrative CMS.');
     }
-  }, [onError]);
+  }, [onError, editGateNum]);
 
   useEffect(() => {
     void loadBundle();
@@ -88,6 +107,47 @@ export const Round5CmsPanel: React.FC<{
       await loadBundle();
     } catch (err) {
       onError?.(err instanceof ApiError ? err.message : 'Accelerated clock unavailable in production.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveGateQuestion = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const payload: Record<string, any> = {
+        promptText: gatePrompt,
+        correctAnswer: gateAnswer,
+      };
+      if (editGateNum === 2) {
+        payload.unlockedClueText = gateUnlockedClue;
+      }
+      await apiRequest(`/admin/round5/overhaul/questions/${editGateNum}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      onMessage?.(`Saved Gate 0${editGateNum} configuration${editGateNum === 3 ? ' & regenerated 7-tone Locker WAV' : ''}.`);
+      await loadBundle();
+    } catch (err) {
+      onError?.(err instanceof ApiError ? err.message : `Failed saving Gate 0${editGateNum}.`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveCharactersRoster = async () => {
+    setBusy(true);
+    try {
+      const parsed = JSON.parse(charactersJsonText);
+      await apiRequest('/admin/round5/overhaul/characters', {
+        method: 'PUT',
+        body: JSON.stringify({ characters: parsed, culpritCharacterId: culpritId.trim() || undefined }),
+      });
+      onMessage?.('Saved Gate 5 Story Characters & Culprit selection cleanly.');
+      await loadBundle();
+    } catch (err: any) {
+      onError?.(err?.message || 'Invalid character JSON or save rejected.');
     } finally {
       setBusy(false);
     }
@@ -203,6 +263,81 @@ export const Round5CmsPanel: React.FC<{
           </button>
         </div>
       </form>
+
+      {/* Organizer Gate Content Editor (Gate 1-3, 5 + Unlocked Clue + 6-Digit PIN + Culprit Roster) */}
+      <div className="grid gap-4 lg:grid-cols-2 rounded-lg border border-arcblue/40 bg-obsidian p-4">
+        <form onSubmit={saveGateQuestion} className="space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="font-mono font-bold text-arcblue uppercase">Gate Question &amp; Answer Configurator</span>
+            <select
+              value={editGateNum}
+              onChange={(e) => {
+                const n = Number(e.target.value);
+                setEditGateNum(n);
+                const q = (bundle.questions ?? []).find((item: any) => Number(item.gate_number) === n && (item.question_role ?? 'CORE') === 'CORE');
+                if (q) {
+                  setGatePrompt(q.prompt_text ?? '');
+                  setGateAnswer(typeof q.correct_answer_json === 'string' ? q.correct_answer_json : JSON.stringify(q.correct_answer_json ?? ''));
+                  setGateUnlockedClue(q.unlocked_clue_text ?? '');
+                }
+              }}
+              className="rounded border border-slateborder bg-slatecard px-2 py-1 font-mono text-white"
+            >
+              <option value={1}>Gate 1 (Frame Breaker)</option>
+              <option value={2}>Gate 2 (Single-Word Riddle + Hidden Clue)</option>
+              <option value={3}>Gate 3 (6-Digit Keypad Code + WAV)</option>
+              <option value={5}>Gate 5 (Final Imposter Prompt)</option>
+            </select>
+          </div>
+          <label className="block space-y-1">
+            <span className="font-mono text-slate-300">Prompt Text</span>
+            <textarea rows={2} value={gatePrompt} onChange={(e) => setGatePrompt(e.target.value)} className="w-full rounded border border-slateborder bg-slatecard p-2 text-white" />
+          </label>
+          {editGateNum !== 5 && (
+            <label className="block space-y-1">
+              <span className="font-mono text-slate-300">
+                {editGateNum === 3 ? 'Exact 6-Digit Locker Code (auto-synthesizes 7-tone WAV)' : editGateNum === 2 ? 'Single-Word Riddle Answer (case-insensitive)' : 'Answer Key'}
+              </span>
+              <input value={gateAnswer} onChange={(e) => setGateAnswer(e.target.value)} className="w-full rounded border border-slateborder bg-slatecard p-2 font-mono text-avengergold" />
+            </label>
+          )}
+          {editGateNum === 2 && (
+            <label className="block space-y-1">
+              <span className="font-mono text-latveria">Server-Gated Clue Unlocked When Gate 2 Is Solved</span>
+              <textarea rows={2} value={gateUnlockedClue} onChange={(e) => setGateUnlockedClue(e.target.value)} className="w-full rounded border border-slateborder bg-slatecard p-2 text-white" />
+            </label>
+          )}
+          <button type="submit" disabled={busy} className="rounded bg-arcblue px-3.5 py-1.5 font-mono font-bold text-black hover:bg-sky-300 disabled:opacity-50">
+            Save Gate 0{editGateNum} Settings
+          </button>
+        </form>
+
+        <div className="space-y-2.5">
+          <span className="block font-mono font-bold text-avengergold uppercase">Gate 5 Story Character Roster &amp; Culprit ID</span>
+          <textarea
+            rows={5}
+            value={charactersJsonText}
+            onChange={(e) => setCharactersJsonText(e.target.value)}
+            className="w-full rounded border border-slateborder bg-slatecard p-2 font-mono text-[11px] text-white"
+          />
+          <div className="flex items-center gap-2">
+            <input
+              value={culpritId}
+              onChange={(e) => setCulpritId(e.target.value)}
+              placeholder="Culprit Character ID (e.g. char_orlov)"
+              className="flex-1 rounded border border-slateborder bg-slatecard px-2.5 py-1.5 font-mono text-avengergold"
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void saveCharactersRoster()}
+              className="rounded bg-avengergold px-3.5 py-1.5 font-mono font-bold text-black hover:bg-amber-300 disabled:opacity-50"
+            >
+              Save Roster &amp; Culprit
+            </button>
+          </div>
+        </div>
+      </div>
 
       {/* Evidence Inventory Summary */}
       <details className="rounded-lg border border-slateborder bg-obsidian p-3">

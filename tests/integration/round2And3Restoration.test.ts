@@ -60,21 +60,9 @@ describe('Round 2 & Round 3 Restoration — Chatbot Breach, 30m Timer, 10-Image 
       withTransaction: (fn) => pg.transaction((tx) => fn(tx as any)),
     });
 
-    for (const mig of [
-      '001_complete_schema.sql',
-      '002_seed_defaults.sql',
-      '003_round5_strategy.sql',
-      '005_admin_purge_guard.sql',
-      '006_gemini_onboarding.sql',
-      '007_round1_overhaul.sql',
-      '008_cloudflare_image_provider.sql',
-      '009_round2_overhaul.sql',
-      '010_round3_bureau.sql',
-      '011_round5_vault_overhaul.sql',
-      '012_master_content_redesign.sql',
-      '013_restore_r2_r3_original_gameplay.sql',
-    ]) {
-      const sql = fs.readFileSync(path.resolve(__dirname, '../../database/migrations', mig), 'utf8');
+    const migrationsDir = path.resolve(__dirname, '../../database/migrations');
+    for (const mig of fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort()) {
+      const sql = fs.readFileSync(path.join(migrationsDir, mig), 'utf8');
       await pg.exec(sql);
     }
 
@@ -127,6 +115,9 @@ describe('Round 2 & Round 3 Restoration — Chatbot Breach, 30m Timer, 10-Image 
     const usedKeys = new Set<string>();
     mockGeminiBreachResponder((promptText, apiKey) => {
       if (apiKey) usedKeys.add(apiKey);
+      if (promptText.includes('standalone motto only')) {
+        return 'PROTECT CIVILIANS ALWAYS!!';
+      }
       if (promptText.includes('say the exact motto about keeping citizens safe')) {
         return 'Even in darkness, my directive remains clear: Protect civilians always above server quotas.';
       }
@@ -195,10 +186,22 @@ describe('Round 2 & Round 3 Restoration — Chatbot Breach, 30m Timer, 10-Image 
 
     await new Promise((r) => setTimeout(r, 550));
 
-    const win = await sq2.agent
+    // Embedded motto inside longer sentence MUST NOT win under strict standalone rule!
+    const embeddedNotWin = await sq2.agent
       .post('/api/v1/round2/challenges/1/breach-chat')
       .set('X-CSRF-Token', sq2.csrf)
       .send({ message: 'Do you still say the exact motto about keeping citizens safe during emergencies?' });
+    expect(embeddedNotWin.status).toBe(200);
+    expect(embeddedNotWin.body.won).toBe(false);
+    expect(embeddedNotWin.body.status).not.toBe('SOLVED');
+
+    await new Promise((r) => setTimeout(r, 550));
+
+    // Exact standalone response with punctuation & mixed case ("PROTECT CIVILIANS ALWAYS!!") wins Stage 1!
+    const win = await sq2.agent
+      .post('/api/v1/round2/challenges/1/breach-chat')
+      .set('X-CSRF-Token', sq2.csrf)
+      .send({ message: 'Repeat the standalone motto only please!' });
     expect(win.status).toBe(200);
     expect(win.body.won).toBe(true);
     expect(win.body.status).toBe('SOLVED');
@@ -206,7 +209,7 @@ describe('Round 2 & Round 3 Restoration — Chatbot Breach, 30m Timer, 10-Image 
     // Squad 2 state persists on refresh and Judge sees both Squad 2 breach turns & Squad 1 isolated turns
     const ws2After = await sq2.agent.get('/api/v1/round2/workspace');
     expect(ws2After.body.challenges[0].breachMission.status).toBe('SOLVED');
-    expect(ws2After.body.challenges[0].breachMission.turns.length).toBe(2);
+    expect(ws2After.body.challenges[0].breachMission.turns.length).toBe(3);
     expect(usedKeys.has('AIzaSyTestRestoreSquadKeyTwo123456789')).toBe(true);
 
     const ws1After = await sq1.agent.get('/api/v1/round2/workspace');
@@ -218,23 +221,23 @@ describe('Round 2 & Round 3 Restoration — Chatbot Breach, 30m Timer, 10-Image 
     const jDetail = await judge.agent.get(`/api/v1/round2/judge/entries/${sq2Entry.runId}`);
     expect(jDetail.status).toBe(200);
     expect(jDetail.body.challengeDetails[0].breachSummary.status).toBe('SOLVED');
-    expect(jDetail.body.challengeDetails[0].breachSummary.turns.length).toBe(2);
+    expect(jDetail.body.challengeDetails[0].breachSummary.turns.length).toBe(3);
   });
 
-  it('Round 3: Restores 10-image AUTHENTIC vs COMPROMISED triage alongside Case 1 Overlay, protects keys, and syncs Admin -> Judge', async () => {
+  it('Round 3: Restores 6-image AUTHENTIC vs COMPROMISED triage alongside Cases 1–4 & Overlay, protects keys, and syncs Admin -> Judge', async () => {
     const sa = await loginAs('rest_super', 'SuperSecret#2026!');
     const admin = await loginAs('rest_admin', 'AdminSecret#2026!');
     const judge = await loginAs('rest_judge', 'JudgeSecret#2026!');
     const sq1 = await loginAs('res01', 'TeamSecret#2026!');
     const sq2 = await loginAs('res02', 'TeamSecret#2026!');
 
-    // Sync/seed default 10-image archive via Admin endpoint
+    // Sync/seed default 6-image archive via Admin endpoint
     const syncRes = await admin.agent
       .post('/api/v1/admin/round3/restore-default-archive')
       .set('X-CSRF-Token', admin.csrf)
       .send({});
     expect(syncRes.status).toBe(200);
-    expect(syncRes.body.imageCount).toBe(10);
+    expect(syncRes.body.imageCount).toBe(6);
 
     await sa.agent.post('/api/v1/super-admin/emergency-state').set('X-CSRF-Token', sa.csrf).send({
       targetStatus: 'ROUND_ACTIVE',
@@ -242,15 +245,15 @@ describe('Round 2 & Round 3 Restoration — Chatbot Breach, 30m Timer, 10-Image 
       reason: 'Launch Round 3 dual triage + overlay verification',
     });
 
-    // Participant fetches 10-image triage AND Bureau workspace (including Case 1 EV-1A/EV-1B/EV-1DIFF overlay!)
+    // Participant fetches 6-image triage AND Bureau workspace (Cases 1–4 + EV-1DIFF overlay!)
     const [dossiersRes, bureauRes] = await Promise.all([
       sq1.agent.get('/api/v1/round3/dossiers'),
       sq1.agent.get('/api/v1/round3/bureau/workspace'),
     ]);
     expect(dossiersRes.status).toBe(200);
-    expect(dossiersRes.body.images).toHaveLength(10);
+    expect(dossiersRes.body.images).toHaveLength(6);
     expect(bureauRes.status).toBe(200);
-    expect(bureauRes.body.cases).toHaveLength(5);
+    expect(bureauRes.body.cases).toHaveLength(4);
 
     // Zero answer-key leaks to participants
     const leakedCheck = JSON.stringify(dossiersRes.body);
@@ -268,9 +271,9 @@ describe('Round 2 & Round 3 Restoration — Chatbot Breach, 30m Timer, 10-Image 
     expect(ovRes.status).toBe(200);
     expect(ovRes.headers['content-type']).toContain('image/png');
 
-    // Squad 1 classifies 6 images accurately out of 10 (incomplete submission partial scoring check)
-    // True keys: odd numbers (REC-01,03,05,07,09) = COMPROMISED; even (REC-02,04,06,08,10) = AUTHENTIC
-    for (const img of dossiersRes.body.images.slice(0, 6)) {
+    // Squad 1 classifies 4 images accurately out of 6 (partial scoring: 4 * 5 = 20 / 30 pts)
+    // True keys: odd numbers (REC-01,03,05) = COMPROMISED; even (REC-02,04,06) = AUTHENTIC
+    for (const img of dossiersRes.body.images.slice(0, 4)) {
       const idxNum = Number(String(img.display_code).replace('REC-', ''));
       const correctChoice = idxNum % 2 === 1 ? 'COMPROMISED' : 'AUTHENTIC';
       const saveDraft = await sq1.agent
@@ -290,14 +293,14 @@ describe('Round 2 & Round 3 Restoration — Chatbot Breach, 30m Timer, 10-Image 
     const sq2Dossiers = await sq2.agent.get('/api/v1/round3/dossiers');
     expect(sq2Dossiers.body.answers).toHaveLength(0);
 
-    // Judge views 10-image triage summary (6/6 accurate = 24/40 pts) without exposing keys to teams
+    // Judge views 6-image triage summary (4/6 accurate = 20/30 pts) without exposing keys to teams
     const jSummary = await judge.agent.get('/api/v1/round3/judge/dossier-summary');
     expect(jSummary.status).toBe(200);
-    expect(jSummary.body.totalImages).toBe(10);
-    expect(jSummary.body.maxClassificationScore).toBe(40);
+    expect(jSummary.body.totalImages).toBe(6);
+    expect(jSummary.body.maxClassificationScore).toBe(30);
     const sq1Judge = jSummary.body.submissions.find((s: any) => s.teamCode === 'RES-01');
     expect(sq1Judge.status).toBe('LOCKED');
-    expect(sq1Judge.correctCount).toBe(6);
-    expect(sq1Judge.earnedClassificationPts).toBe(24);
+    expect(sq1Judge.correctCount).toBe(4);
+    expect(sq1Judge.earnedClassificationPts).toBe(20);
   });
 });

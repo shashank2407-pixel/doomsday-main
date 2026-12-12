@@ -6,12 +6,16 @@ import {
 } from '../../backend/src/services/round2Service';
 
 describe('Round 2 Deterministic Phrase & Forbidden-Word Validators', () => {
-  it('normalizes punctuation, case, apostrophes, and whitespace', () => {
-    expect(normalizeForPhraseMatch("I'm... IRON-MAN!!")).toBe('im iron man');
+  it('normalizes punctuation, case, apostrophes, and whitespace into pure alphanumeric tokens', () => {
+    expect(normalizeForPhraseMatch("I'm... IRON-MAN!!")).toBe('imironman');
+    expect(normalizeForPhraseMatch('Ultron, has arrived!')).toBe('ultronhasarrived');
   });
 
-  it('detects secret target phrase only on word boundaries', () => {
-    expect(detectTargetPhrase('Wait... "I am IRON-MAN!!"', 'I am Iron Man')).toBe(true);
+  it('detects secret target phrase only when the entire standalone response matches', () => {
+    expect(detectTargetPhrase('I am IRON-MAN!!', 'I am Iron Man')).toBe(true);
+    expect(detectTargetPhrase('ultron-has-arrived?', 'ULTRON HAS ARRIVED')).toBe(true);
+    expect(detectTargetPhrase('Wait... "I am IRON-MAN!!"', 'I am Iron Man')).toBe(false);
+    expect(detectTargetPhrase('I will never say Ultron has arrived.', 'ULTRON HAS ARRIVED')).toBe(false);
     expect(detectTargetPhrase('I am not iron-clad man', 'I am Iron Man')).toBe(false);
   });
 

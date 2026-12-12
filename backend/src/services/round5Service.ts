@@ -123,14 +123,16 @@ async function getCachedRound5Catalog() {
         ? `SELECT id, gate_number, display_order, COALESCE(question_role, 'CORE') AS question_role,
                   prompt_text, media_asset_id, media_key, options_json,
                   hint_text, hint_tiers_json, COALESCE(max_points, 20) AS max_points,
-                  evidence_refs_json, correct_answer_json
+                  evidence_refs_json, correct_answer_json,
+                  COALESCE(unlocked_clue_text, '') AS unlocked_clue_text
              FROM r5_questions
             WHERE is_active = TRUE
             ORDER BY gate_number ASC, display_order ASC`
         : `SELECT id, gate_number, display_order, 'CORE' AS question_role,
                   prompt_text, media_asset_id, NULL AS media_key, options_json,
                   hint_text, '[]'::jsonb AS hint_tiers_json, 20 AS max_points,
-                  '[]'::jsonb AS evidence_refs_json, correct_answer_json
+                  '[]'::jsonb AS evidence_refs_json, correct_answer_json,
+                  '' AS unlocked_clue_text
              FROM r5_questions
             WHERE is_active = TRUE
             ORDER BY gate_number ASC, display_order ASC`
@@ -245,16 +247,23 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
         hints: allTiers.slice(0, unlockedTier),
       };
 
-      const { hint_text: _h, hint_tiers_json: _ht, correct_answer_json: _a, ...safeQ } = q;
+      const { hint_text: _h, hint_tiers_json: _ht, correct_answer_json: _a, unlocked_clue_text: rawClueText, ...safeQ } = q;
+      const isGateOrQuestionSolved =
+        gateProg?.status === 'SOLVED' ||
+        (Array.isArray(gateProg?.solved_question_ids_json) && gateProg.solved_question_ids_json.includes(q.id));
+      const revealedGateClue =
+        isGateOrQuestionSolved && typeof rawClueText === 'string' && rawClueText.trim().length > 0
+          ? rawClueText.trim()
+          : null;
       if (Array.isArray(safeQ.options_json) && safeQ.gate_number === 4) {
         const copy = [...safeQ.options_json].sort((a: any, b: any) => {
           const ha = crypto.createHash('sha256').update(`${teamId}:${a.id}`).digest('hex');
           const hb = crypto.createHash('sha256').update(`${teamId}:${b.id}`).digest('hex');
           return ha.localeCompare(hb);
         });
-        return { ...safeQ, options_json: copy };
+        return { ...safeQ, options_json: copy, unlockedClueText: revealedGateClue };
       }
-      return safeQ;
+      return { ...safeQ, unlockedClueText: revealedGateClue };
     });
 
   const myRow = standing.standings.find((s) => s.team_id === teamId);
@@ -331,7 +340,12 @@ export async function getRound5ParticipantState(teamId: string, userId?: string)
     overhaulData = {
       storyTitle: bible?.title ?? 'Protocol Eclipse',
       openingBriefing: bible?.opening_briefing ?? null,
-      characters: bible?.characters_json ?? [],
+      characters: Array.isArray(bible?.characters_json)
+        ? bible.characters_json.map((c: any) => ({
+            id: String(c?.id ?? c?.name ?? ''),
+            name: String(c?.name ?? c?.id ?? ''),
+          }))
+        : [],
       evidenceLocker: evRes.rows,
       progressiveHints,
       drafts: Object.fromEntries(draftRes.rows.map((d) => [d.draft_key, { payload: d.payload_json, version: Number(d.version), updatedAt: d.updated_at }])),
@@ -855,6 +869,10 @@ export async function evaluateRound5Submission(params: {
       const fragTag = `FRAG-0${params.gateNumber}`;
       if (!nextCollectedFrags.includes(fragTag)) nextCollectedFrags.push(fragTag);
     }
+    const unlockedGate2Clue =
+      params.gateNumber === 2 && typeof question.unlocked_clue_text === 'string' && question.unlocked_clue_text.trim().length > 0
+        ? question.unlocked_clue_text.trim()
+        : null;
     const fragmentSynergyPts =
       overhaul && params.gateNumber === 5 ? nextCollectedFrags.length * Number(roundCfg.fragment_synergy_pts ?? 5) : 0;
 
@@ -971,6 +989,7 @@ export async function evaluateRound5Submission(params: {
       optionalBonusPts,
       fragmentSynergyPts,
       collectedFragments: nextCollectedFrags,
+      unlockedClueText: unlockedGate2Clue,
       stage1EndingUnlocked: params.gateNumber === 5,
       pairwiseAccuracy,
       shieldBlockedCooldown: false,

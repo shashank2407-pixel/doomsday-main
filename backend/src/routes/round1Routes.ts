@@ -19,6 +19,7 @@ import {
   selectRound1GenerationForTeam,
   sendRound1AssistantChat,
   submitFinalRound1Selection,
+  submitRound1SlotSelection,
 } from '../services/round1OverhaulService';
 
 export const round1Router = Router();
@@ -72,12 +73,14 @@ const r1ChatLimiter = createRateLimiter({
 round1Router.get('/workspace', authMiddleware, requireRound1ImageCapability(), async (req, res, next) => {
   try {
     const page = Number(req.query.page || 1);
-    const pageSize = Number(req.query.pageSize || 12);
+    const pageSize = Number(req.query.pageSize || 18);
+    const slotNumber = req.query.slotNumber ? Number(req.query.slotNumber) : undefined;
     const workspace = await getRound1Workspace({
       teamId: req.auth!.teamId!,
       userId: req.auth!.userId,
       page,
       pageSize,
+      slotNumber,
     });
     res.json(workspace);
   } catch (err) {
@@ -87,6 +90,7 @@ round1Router.get('/workspace', authMiddleware, requireRound1ImageCapability(), a
 
 const generateImageSchema = z.object({
   promptText: z.string().min(1).max(20000),
+  slotNumber: z.number().int().min(1).max(6).optional(),
 }).strict();
 
 round1Router.post(
@@ -102,10 +106,40 @@ round1Router.post(
         teamId: req.auth!.teamId!,
         userId: req.auth!.userId,
         promptText: req.body.promptText,
+        slotNumber: req.body.slotNumber,
         idempotencyKey,
         clientIp: req.ip,
       });
       res.status(result.replayed ? 200 : 201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+const slotSubmitSchema = z.object({
+  generationId: z.string().uuid(),
+}).strict();
+
+round1Router.post(
+  '/slots/:slotNumber/submit',
+  authMiddleware,
+  requireRound1ImageCapability(),
+  validateBody(slotSubmitSchema),
+  async (req, res, next) => {
+    try {
+      const slotNumber = Number(req.params.slotNumber);
+      if (!Number.isInteger(slotNumber) || slotNumber < 1 || slotNumber > 6) {
+        return res.status(400).json({ error: 'INVALID_SLOT_NUMBER' });
+      }
+      const slotSubmission = await submitRound1SlotSelection({
+        teamId: req.auth!.teamId!,
+        userId: req.auth!.userId,
+        slotNumber,
+        generationId: req.body.generationId,
+        clientIp: req.ip,
+      });
+      res.status(201).json({ slotSubmission });
     } catch (err) {
       next(err);
     }
@@ -200,6 +234,7 @@ round1Router.get('/judge/entries', authMiddleware, requireRole(['JUDGE']), async
 
 const judgeScoreSchema = z.object({
   submissionId: z.string().uuid(),
+  slotNumber: z.number().int().min(0).max(6).optional(),
   scoreSubject: z.number().min(0).max(25),
   scoreComposition: z.number().min(0).max(20),
   scoreSpatial: z.number().min(0).max(20),

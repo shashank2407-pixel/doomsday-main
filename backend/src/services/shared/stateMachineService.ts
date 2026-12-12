@@ -68,19 +68,132 @@ export function invalidateSnapshotCache() {
   for (const fn of cacheInvalidateListeners) fn();
 }
 
+export interface Round1SlotRow {
+  slot_number: number;
+  title: string;
+  reference_asset_id: string | null;
+  observation_seconds: number;
+}
+
+export interface Round1ScheduleState {
+  slotCount: number;
+  slotDurationSeconds: number;
+  totalDurationSeconds: number;
+  roundStatus: string;
+  activeSlotNumber: number;
+  slotElapsedSeconds: number;
+  slotRemainingSeconds: number;
+  roundRemainingSeconds: number;
+  allSlotsExpired: boolean;
+  activeReferenceAssetId: string | null;
+  activeSlotTitle: string;
+  slots: Array<Round1SlotRow & { status: 'UPCOMING' | 'ACTIVE' | 'EXPIRED' }>;
+}
+
+export function computeRound1Schedule(
+  roundRow: any | undefined,
+  slotRows: Round1SlotRow[],
+  referenceNowMs = Date.now()
+): Round1ScheduleState {
+  const cfg = roundRow?.config_json && typeof roundRow.config_json === 'object' ? roundRow.config_json : {};
+  const slotCount = Math.min(6, Math.max(1, Number(cfg.slot_count ?? 6) || 6));
+  const slotDurationSeconds = Math.max(10, Number(cfg.slot_duration_seconds ?? 300) || 300);
+  const totalDurationSeconds = Math.max(slotCount * slotDurationSeconds, Number(cfg.duration_seconds ?? slotCount * slotDurationSeconds) || slotCount * slotDurationSeconds);
+  const roundStatus = String(roundRow?.status ?? 'LOCKED');
+
+  const slotMap = new Map<number, Round1SlotRow>();
+  for (const row of slotRows) {
+    slotMap.set(Number(row.slot_number), row);
+  }
+  const normalizedSlots: Round1SlotRow[] = [];
+  for (let i = 1; i <= slotCount; i++) {
+    const existing = slotMap.get(i);
+    normalizedSlots.push(
+      existing ?? {
+        slot_number: i,
+        title: `Reference Scene ${String(i).padStart(2, '0')}`,
+        reference_asset_id: i === 1 ? roundRow?.reference_asset_id ?? null : null,
+        observation_seconds: 15,
+      }
+    );
+  }
+
+  let activeSlotNumber = 1;
+  let slotElapsedSeconds = 0;
+  let slotRemainingSeconds = slotDurationSeconds;
+  let roundRemainingSeconds = totalDurationSeconds;
+  let allSlotsExpired = false;
+
+  if (['SUBMISSION_CLOSED', 'EVALUATION', 'REVEAL', 'FINALIZED'].includes(roundStatus)) {
+    activeSlotNumber = slotCount;
+    slotElapsedSeconds = slotDurationSeconds;
+    slotRemainingSeconds = 0;
+    roundRemainingSeconds = 0;
+    allSlotsExpired = true;
+  } else if (roundStatus === 'ACTIVE' && roundRow?.closes_at) {
+    const pausedMs = roundRow.paused_at ? new Date(roundRow.paused_at).getTime() : null;
+    const effectiveNowMs = pausedMs ?? referenceNowMs;
+    const closesAtMs = new Date(roundRow.closes_at).getTime();
+    roundRemainingSeconds = Math.max(0, Math.ceil((closesAtMs - effectiveNowMs) / 1000));
+    const elapsedTotal = Math.max(0, totalDurationSeconds - roundRemainingSeconds);
+    if (roundRemainingSeconds <= 0) {
+      activeSlotNumber = slotCount;
+      slotElapsedSeconds = slotDurationSeconds;
+      slotRemainingSeconds = 0;
+      allSlotsExpired = true;
+    } else {
+      const zeroIdx = Math.min(slotCount - 1, Math.floor(elapsedTotal / slotDurationSeconds));
+      activeSlotNumber = zeroIdx + 1;
+      slotElapsedSeconds = elapsedTotal - zeroIdx * slotDurationSeconds;
+      slotRemainingSeconds = Math.max(0, slotDurationSeconds - slotElapsedSeconds);
+    }
+  }
+
+  const activeSlotObj = normalizedSlots.find((s) => s.slot_number === activeSlotNumber);
+  const annotatedSlots = normalizedSlots.map((s) => {
+    let status: 'UPCOMING' | 'ACTIVE' | 'EXPIRED' = 'UPCOMING';
+    if (allSlotsExpired) status = 'EXPIRED';
+    else if (roundStatus !== 'ACTIVE') status = 'UPCOMING';
+    else if (s.slot_number < activeSlotNumber) status = 'EXPIRED';
+    else if (s.slot_number === activeSlotNumber) status = 'ACTIVE';
+    return { ...s, status };
+  });
+
+  return {
+    slotCount,
+    slotDurationSeconds,
+    totalDurationSeconds,
+    roundStatus,
+    activeSlotNumber,
+    slotElapsedSeconds,
+    slotRemainingSeconds,
+    roundRemainingSeconds,
+    allSlotsExpired,
+    activeReferenceAssetId:
+      activeSlotObj?.reference_asset_id ?? (activeSlotNumber === 1 ? roundRow?.reference_asset_id ?? null : null),
+    activeSlotTitle: activeSlotObj?.title ?? `Reference Scene ${String(activeSlotNumber).padStart(2, '0')}`,
+    slots: annotatedSlots,
+  };
+}
+
 export async function getPublicEventSnapshot() {
   const now = Date.now();
   if (cachedSnapshot && now < cachedSnapshot.expiresAtMs) {
-    return { ...cachedSnapshot.data, serverNowMs: now };
+    const r1 = cachedSnapshot.data.rounds?.find((r: any) => Number(r.id) === 1);
+    const round1Schedule = computeRound1Schedule(r1, cachedSnapshot.data.round1Slots ?? [], now);
+    return { ...cachedSnapshot.data, round1Schedule, serverNowMs: now };
   }
   if (inFlightSnapshot) {
     const data = await inFlightSnapshot;
-    return { ...data, serverNowMs: Date.now() };
+    const nowInFlight = Date.now();
+    const r1 = data.rounds?.find((r: any) => Number(r.id) === 1);
+    const round1Schedule = computeRound1Schedule(r1, data.round1Slots ?? [], nowInFlight);
+    return { ...data, round1Schedule, serverNowMs: nowInFlight };
   }
 
   const gen = snapshotGeneration;
   const loader = (async () => {
-    const [stateRes, roundsRes, countsRes, activeDecreeRes] = await Promise.all([
+    const [stateRes, roundsRes, countsRes, activeDecreeRes, r1SlotsRes] = await Promise.all([
       pool.query(
         `SELECT event_title, global_status, active_round_number, initial_squad_count,
                 projector_scene, projector_payload_json, round_intro_version,
@@ -102,13 +215,23 @@ export async function getPublicEventSnapshot() {
           WHERE is_currently_active = TRUE AND expires_at > NOW()
           ORDER BY activated_at DESC LIMIT 1`
       ),
+      pool.query(
+        `SELECT slot_number, title, reference_asset_id, observation_seconds
+           FROM r1_reference_slots
+          ORDER BY slot_number ASC`
+      ).catch(() => ({ rows: [] as Round1SlotRow[] })),
     ]);
+    const nowSnap = Date.now();
+    const r1Row = roundsRes.rows.find((r: any) => Number(r.id) === 1);
+    const round1Slots = r1SlotsRes.rows as Round1SlotRow[];
     const payload = {
-      serverNowMs: Date.now(),
+      serverNowMs: nowSnap,
       event: stateRes.rows[0],
       rounds: roundsRes.rows,
       teamCounts: countsRes.rows,
       activeDoomDecree: activeDecreeRes.rows[0] ?? null,
+      round1Slots,
+      round1Schedule: computeRound1Schedule(r1Row, round1Slots, nowSnap),
     };
     if (snapshotGeneration === gen) {
       cachedSnapshot = { data: payload, expiresAtMs: Date.now() + 1000 };
@@ -211,12 +334,15 @@ export async function transitionEventState(params: {
         );
       } else {
         const cfg = roundRow.config_json ?? {};
+        const r1SlotCount = Math.min(6, Math.max(1, Number(cfg.slot_count ?? 6) || 6));
+        const r1SlotDur = Math.max(10, Number(cfg.slot_duration_seconds ?? 300) || 300);
+        const r1Duration = Number(cfg.duration_seconds ?? r1SlotCount * r1SlotDur);
         const r3Duration = cfg.test_mode?.enabled
           ? Number(cfg.test_mode.accelerated_duration_seconds ?? 30)
           : Number(cfg.duration_seconds ?? 1800);
         const durationSec =
           roundId === 1
-            ? (cfg.submission_seconds ?? 300)
+            ? r1Duration
             : roundId === 3
             ? r3Duration
             : roundId === 2
@@ -354,6 +480,8 @@ export async function transitionEventState(params: {
         [roundId]
       );
       if (roundId === 1) {
+        const { reconcileAllRound1SlotsWithClient } = await import('../round1OverhaulService');
+        await reconcileAllRound1SlotsWithClient(client, true);
         const { assignBlindAliasesForRound1WithClient } = await import('../round1Service');
         await assignBlindAliasesForRound1WithClient(client);
       }
@@ -372,6 +500,8 @@ export async function transitionEventState(params: {
         [roundId]
       );
       if (roundId === 1) {
+        const { reconcileAllRound1SlotsWithClient } = await import('../round1OverhaulService');
+        await reconcileAllRound1SlotsWithClient(client, true);
         const { assignBlindAliasesForRound1WithClient } = await import('../round1Service');
         await assignBlindAliasesForRound1WithClient(client);
       }

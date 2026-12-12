@@ -41,7 +41,8 @@ interface ChallengeCmsEntry {
 }
 
 interface CmsSettingsState {
-  challengeCount: 3 | 4 | 5;
+  mode?: 'ULTRON_BREACH_ONLY' | 'CAMPAIGN';
+  challengeCount: 3 | 4 | 5 | 6;
   maxTotalScore: number;
   assistanceLevel: 1 | 2 | 3 | 4;
   progressiveReveal: boolean;
@@ -115,7 +116,15 @@ export const Round2CmsPanel: React.FC<{
       }>('/admin/round2/cms', {
         method: 'PUT',
         body: JSON.stringify({
-          ...settings,
+          mode: settings.mode ?? 'ULTRON_BREACH_ONLY',
+          challengeCount: settings.challengeCount,
+          maxTotalScore: settings.maxTotalScore,
+          assistanceLevel: settings.assistanceLevel,
+          progressiveReveal: settings.progressiveReveal,
+          allowAiInterrogation: settings.allowAiInterrogation,
+          durationSeconds: settings.durationSeconds,
+          reviewSeconds: settings.reviewSeconds,
+          published: settings.published,
           challenges: challenges.map((c) => ({
             challengeOrder: c.challengeOrder,
             title: c.title,
@@ -191,19 +200,20 @@ export const Round2CmsPanel: React.FC<{
       {/* Round-Level Pacing & Policy Controls */}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 rounded border border-slateborder bg-obsidian p-3.5">
         <label className="space-y-1">
-          <span className="font-mono text-[11px] text-slate-300">Active Challenges (3–5)</span>
+          <span className="font-mono text-[11px] text-slate-300">Active Breach Stages (3–6)</span>
           <select
             value={settings.challengeCount}
             onChange={(e) => {
-              const cnt = Number(e.target.value) as 3 | 4 | 5;
+              const cnt = Number(e.target.value) as 3 | 4 | 5 | 6;
               setSettings((s) => (s ? { ...s, challengeCount: cnt } : s));
               if (activeTab > cnt) setActiveTab(cnt);
             }}
             className="w-full rounded border border-slateborder bg-slatecard p-2 text-white"
           >
-            <option value={3}>3 Challenges (Default 30m Gauntlet)</option>
-            <option value={4}>4 Challenges (Extended Systems Track)</option>
-            <option value={5}>5 Challenges (Full Containment Track)</option>
+            <option value={6}>6 Stages (Live Ultron Breach Gauntlet • Default)</option>
+            <option value={5}>5 Stages (Extended Breach Track)</option>
+            <option value={4}>4 Stages</option>
+            <option value={3}>3 Stages</option>
           </select>
         </label>
 
@@ -341,11 +351,11 @@ export const Round2CmsPanel: React.FC<{
               />
             </label>
             <label className="space-y-1">
-              <span className="font-mono text-[10px] text-slate-400">Difficulty (1–5)</span>
+              <span className="font-mono text-[10px] text-slate-400">Difficulty (1–6)</span>
               <input
                 type="number"
                 min={1}
-                max={5}
+                max={6}
                 value={activeChallenge.difficultyLevel}
                 onChange={(e) => updateActiveChallenge({ difficultyLevel: Number(e.target.value || 1) })}
                 className="w-full rounded border border-slateborder bg-slatecard p-2 text-white"

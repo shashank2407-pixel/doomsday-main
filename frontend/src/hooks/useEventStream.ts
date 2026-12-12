@@ -39,6 +39,32 @@ export interface EventSnapshot {
     description: string;
     expires_at: string;
   } | null;
+  round1Slots?: Array<{
+    slot_number: number;
+    title: string;
+    reference_asset_id: string | null;
+    observation_seconds: number;
+  }>;
+  round1Schedule?: {
+    slotCount: number;
+    slotDurationSeconds: number;
+    totalDurationSeconds: number;
+    roundStatus: string;
+    activeSlotNumber: number;
+    slotElapsedSeconds: number;
+    slotRemainingSeconds: number;
+    roundRemainingSeconds: number;
+    allSlotsExpired: boolean;
+    activeReferenceAssetId: string | null;
+    activeSlotTitle: string;
+    slots: Array<{
+      slot_number: number;
+      title: string;
+      reference_asset_id: string | null;
+      observation_seconds: number;
+      status: 'UPCOMING' | 'ACTIVE' | 'EXPIRED';
+    }>;
+  };
 }
 
 export function useEventStream(mode: 'auth' | 'display' = 'auth', enabled = true) {

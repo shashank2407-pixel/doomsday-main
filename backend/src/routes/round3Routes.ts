@@ -299,7 +299,7 @@ round3Router.get('/judge/bureau/submissions/:submissionId', authMiddleware, requ
 
 const judgeBureauScoreSchema = z.object({
   expectedJudgeVersion: z.number().int().min(1),
-  freeTextScores: z.record(z.string(), z.number().min(0).max(10)),
+  freeTextScores: z.record(z.string(), z.number().min(0).max(25)),
   judgeComments: z.string().max(2500).default(''),
   overrideReason: z.string().max(1000).optional(),
 }).strict();

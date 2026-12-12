@@ -35,20 +35,9 @@ describe('Round 5 — The Doomsday Vault ("Protocol Eclipse") Comprehensive Inte
       withTransaction: (fn) => pg.transaction((tx) => fn(tx as any)),
     });
 
-    for (const mig of [
-      '001_complete_schema.sql',
-      '002_seed_defaults.sql',
-      '003_round5_strategy.sql',
-      '005_admin_purge_guard.sql',
-      '006_gemini_onboarding.sql',
-      '007_round1_overhaul.sql',
-      '008_cloudflare_image_provider.sql',
-      '009_round2_overhaul.sql',
-      '010_round3_bureau.sql',
-      '011_round5_vault_overhaul.sql',
-      '012_master_content_redesign.sql',
-    ]) {
-      const sql = fs.readFileSync(path.resolve(__dirname, '../../database/migrations', mig), 'utf8');
+    const migrationsDir = path.resolve(__dirname, '../../database/migrations');
+    for (const mig of fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort()) {
+      const sql = fs.readFileSync(path.join(migrationsDir, mig), 'utf8');
       await pg.exec(sql);
     }
 
@@ -303,24 +292,30 @@ describe('Round 5 — The Doomsday Vault ("Protocol Eclipse") Comprehensive Inte
     expect(bypassG1.body.unlockedGate).toBe(2);
     expect(bypassG1.body.forfeitedFragment).toBe('FRAG-01');
 
-    // Squad 2 solves Gates 2, 3, 4 normally so they reach Gate 5 with pendingFallbackFragments = ['FRAG-01']
-    await sq2.agent.post('/api/v1/round5/gates/2/submit').set('X-CSRF-Token', sq2.csrf).send({
-      questionId: questionByGateRole.get('2:CORE')!, answer: 'VIKTOR ORLOV',
+    // Squad 2 solves Gates 2 (single word ORLOV unlocks hidden clue!), 3 (6-digit keypad 417925), 4 normally
+    const g2Sq2 = await sq2.agent.post('/api/v1/round5/gates/2/submit').set('X-CSRF-Token', sq2.csrf).send({
+      questionId: questionByGateRole.get('2:CORE')!, answer: 'ORLOV',
     });
+    expect(g2Sq2.status).toBe(200);
+    expect(g2Sq2.body.gateSolved).toBe(true);
+    expect(g2Sq2.body.unlockedClueText).toContain('Atrium mirror');
+
     const audSq2 = await sq2.agent.get('/api/v1/round5/media/vault-aud-01');
     expect(audSq2.status).toBe(200);
     expect(audSq2.headers['content-type']).toBe('audio/wav');
+    expect(Buffer.from(audSq2.body).subarray(0, 4).toString('ascii')).toBe('RIFF');
 
-    await sq2.agent.post('/api/v1/round5/gates/3/submit').set('X-CSRF-Token', sq2.csrf).send({
-      questionId: questionByGateRole.get('3:CORE')!, answer: '417',
+    const g3Sq2 = await sq2.agent.post('/api/v1/round5/gates/3/submit').set('X-CSRF-Token', sq2.csrf).send({
+      questionId: questionByGateRole.get('3:CORE')!, answer: '417925',
     });
+    expect(g3Sq2.status).toBe(200);
     await sq2.agent.post('/api/v1/round5/gates/4/submit').set('X-CSRF-Token', sq2.csrf).send({
       questionId: questionByGateRole.get('4:CORE')!, answer: ['EVT-5A', 'EVT-5B', 'EVT-5C', 'EVT-5D', 'EVT-5E', 'EVT-5F'],
     });
 
     // Gate 5 Vault blocks until missing FRAG-01 is reconstructed on Fallback Decryption Terminal!
     const blockedVault = await sq2.agent.post('/api/v1/round5/gates/5/submit').set('X-CSRF-Token', sq2.csrf).send({
-      questionId: questionByGateRole.get('5:CORE')!, answer: 'ORLOV-CRIMSON-417-2112',
+      questionId: questionByGateRole.get('5:CORE')!, answer: 'char_orlov',
     });
     expect(blockedVault.status).toBe(409);
     expect(blockedVault.body.error).toBe('FALLBACK_DECRYPTION_REQUIRED');
@@ -338,6 +333,15 @@ describe('Round 5 — The Doomsday Vault ("Protocol Eclipse") Comprehensive Inte
     const admin = await loginAs('r5_admin', 'AdminR5#2026!');
     const judge = await loginAs('r5_judge', 'JudgeR5#2026!');
 
+    // Verify Gate 2 hidden clue is NULL & Gate 5 character dropdown exposes neutral suspect IDs/names BEFORE Gate 2 solved!
+    const preSolveState = await sq1a.agent.get('/api/v1/round5/gates');
+    expect(preSolveState.status).toBe(200);
+    const preGate2Question = preSolveState.body.questions?.find((q: any) => Number(q.gate_number) === 2);
+    expect(preGate2Question?.unlockedClueText).toBeFalsy();
+    expect(Array.isArray(preSolveState.body.characters)).toBe(true);
+    expect(preSolveState.body.characters.length).toBeGreaterThanOrEqual(4);
+    expect(JSON.stringify(preSolveState.body.characters)).not.toContain('isCulprit');
+
     // Squad 1 earns Optional discovery on Gate 1 + solves Gates 1..5 organically collecting all 4 fragments!
     const opt1 = await sq1a.agent.post('/api/v1/round5/gates/1/submit').set('X-CSRF-Token', sq1a.csrf).send({
       questionId: questionByGateRole.get('1:OPTIONAL')!, answer: '09',
@@ -353,27 +357,29 @@ describe('Round 5 — The Doomsday Vault ("Protocol Eclipse") Comprehensive Inte
       questionId: questionByGateRole.get('2:CORE')!, answer: 'Orlov',
     });
     await sq1a.agent.post('/api/v1/round5/gates/3/submit').set('X-CSRF-Token', sq1a.csrf).send({
-      questionId: questionByGateRole.get('3:CORE')!, answer: '417',
+      questionId: questionByGateRole.get('3:CORE')!, answer: '417925',
     });
     await sq1a.agent.post('/api/v1/round5/gates/4/submit').set('X-CSRF-Token', sq1a.csrf).send({
       questionId: questionByGateRole.get('4:CORE')!, answer: ['EVT-5A', 'EVT-5B', 'EVT-5C', 'EVT-5D', 'EVT-5E', 'EVT-5F'],
     });
     const winRes = await sq1a.agent.post('/api/v1/round5/gates/5/submit').set('X-CSRF-Token', sq1a.csrf).send({
-      questionId: questionByGateRole.get('5:CORE')!, answer: 'ORLOV-CRIMSON-417-2112',
+      questionId: questionByGateRole.get('5:CORE')!, answer: 'char_orlov',
     });
     expect(winRes.status).toBe(200);
     expect(winRes.body.isChampion).toBe(true);
     expect(winRes.body.stage1EndingUnlocked).toBe(true);
     expect(winRes.body.fragmentSynergyPts).toBe(20); // All 4 fragments earned cleanly!
 
-    // Stage 1 Debrief visible immediately to winning Champion; Stage 2 Recap STILL withheld until Round closes & Admin releases!
+    // Stage 1 Debrief & Gate 2 unlocked clue visible to winning Champion; Stage 2 Recap STILL withheld until Round closes & Admin releases!
     const postWinState = await sq1a.agent.get('/api/v1/round5/gates');
+    const postGate2Question = postWinState.body.questions?.find((q: any) => Number(q.gate_number) === 2);
+    expect(postGate2Question?.unlockedClueText).toContain('Atrium mirror');
     expect(postWinState.body.stage1EndingReveal).toContain('VAULT STABILIZED');
     expect(postWinState.body.stage2PostGameRecap).toBeNull();
 
-    // Verify Master Redesign Rounds 1-4 CMS states across DB (Round 1 curated scenes, Round 2 natural challenge, Round 3 Hangar Still)
+    // Verify Master Redesign Rounds 1-4 CMS states across DB (Round 2 Live Ultron Node 01, Round 3 Hangar Still)
     const r2Titles = (await pg.query(`SELECT title FROM r2_challenges ORDER BY challenge_order ASC LIMIT 3`)).rows;
-    expect(r2Titles[0].title).toBe('THE HOSPITAL BLACKOUT TRAP');
+    expect(r2Titles[0].title).toBe('ULTRON NODE 01 — INITIAL OVERRIDE');
     const r3Case1 = (await pg.query(`SELECT title FROM r3_bureau_cases WHERE case_number = 1`)).rows[0];
     expect(r3Case1.title).toBe('THE ALTERED HANGAR STILL');
 
@@ -432,5 +438,36 @@ describe('Round 5 — The Doomsday Vault ("Protocol Eclipse") Comprehensive Inte
     expect(pubDump).not.toContain('CRIMSON');
     expect(pubDump).not.toContain('ORLOV-CRIMSON');
     expect(pubDump).not.toContain('FRAG-01');
+
+    // Organizer CMS dynamically rejects non-6-digit Gate 3 PINs (422) and updates Gate 3 WAV + Gate 5 character dropdown live
+    const badPin = await admin.agent
+      .patch('/api/v1/admin/round5/overhaul/questions/3')
+      .set('X-CSRF-Token', admin.csrf)
+      .send({ correctAnswer: '1234' });
+    expect(badPin.status).toBe(422);
+    expect(badPin.body.error).toBe('INVALID_KEYPAD_CODE');
+
+    const goodPin = await admin.agent
+      .patch('/api/v1/admin/round5/overhaul/questions/3')
+      .set('X-CSRF-Token', admin.csrf)
+      .send({ correctAnswer: '739104' });
+    expect(goodPin.status).toBe(200);
+
+    const audRefreshed = await sq1a.agent.get('/api/v1/round5/media/vault-aud-01');
+    expect(audRefreshed.status).toBe(200);
+    expect(audRefreshed.headers['content-type']).toBe('audio/wav');
+    expect(Buffer.from(audRefreshed.body).subarray(0, 4).toString('ascii')).toBe('RIFF');
+
+    const charsUpd = await admin.agent
+      .put('/api/v1/admin/round5/overhaul/characters')
+      .set('X-CSRF-Token', admin.csrf)
+      .send({
+        characters: [
+          { id: 'char_orlov', name: 'Deputy Viktor Orlov' },
+          { id: 'char_vance', name: 'Dr. Elena Vance' },
+        ],
+        culpritCharacterId: 'char_orlov',
+      });
+    expect(charsUpd.status).toBe(200);
   });
 });

@@ -1,8 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Round1JudgeConsole } from './Round1JudgeConsole';
-import { Round2JudgeConsole } from './Round2JudgeConsole';
 import { Round3JudgeConsole } from './Round3JudgeConsole';
-import { Round5JudgeConsole } from './Round5JudgeConsole';
 import {
   Activity,
   AlertTriangle,
@@ -45,11 +43,11 @@ interface R1Entry {
 }
 
 const ROUND_META: Array<{ id: number; key: RoundTab; title: string; evalMode: string }> = [
-  { id: 1, key: 'r1', title: 'R1: Visual Memory', evalMode: 'Judge Blind Rubric (0–100)' },
-  { id: 2, key: 'r2', title: 'R2: Ultron Breach', evalMode: 'Auto-Scored Speed & Trick' },
-  { id: 3, key: 'r3', title: 'R3: AI Forensics', evalMode: 'Auto-Class + Judge Review' },
+  { id: 1, key: 'r1', title: 'R1: Visual Memory (6 Slots)', evalMode: 'Judge Rubric per Slot (0–100 Avg)' },
+  { id: 2, key: 'r2', title: 'R2: Live Ultron Breach', evalMode: '100% Auto-Scored • No Judge Grading' },
+  { id: 3, key: 'r3', title: 'R3: AI Forensics', evalMode: 'Case 1 Judge Only + Auto Cases 2–4' },
   { id: 4, key: 'r4', title: 'R4: Villain Forge', evalMode: 'Host Panel Vote (30%)' },
-  { id: 5, key: 'r5', title: 'R5: Doomsday Vault', evalMode: 'Auto-Scored 5-Gate Race' },
+  { id: 5, key: 'r5', title: 'R5: Doomsday Vault', evalMode: '100% Auto-Scored • No Judge Grading' },
 ];
 
 const R1EntryCard: React.FC<{
@@ -704,61 +702,22 @@ export const BlindJudgePortal: React.FC<{
           </div>
         )}
 
-        {/* ROUND 2 */}
+        {/* ROUND 2 (100% AUTO-SCORED — NO JUDGE CONTROLS) */}
         {tab === 'r2' && (
           <div className="space-y-5">
-            <Round2JudgeConsole
-              onNotice={(m) => {
-                setError('');
-                setMsg(m);
-              }}
-              onError={(e) => {
-                setMsg('');
-                setError(e);
-              }}
-            />
-
-            {pulse?.round2?.activeHeat && (
-              <details className="command-surface rounded-2xl border border-slateborder p-4 space-y-3">
-                <summary className="cursor-pointer font-mono text-xs font-bold text-slate-200">
-                  Legacy Batch Telemetry ({r2Sessions.length} Heat Sessions • Batch #{pulse.round2.activeHeat.heat_number})
-                </summary>
-                <div className="pt-2 overflow-x-auto">
-                  <table className="w-full text-left text-xs font-mono">
-                    <thead className="border-b border-slateborder text-slate-300">
-                      <tr>
-                        <th className="py-2 pr-3">Squad</th>
-                        <th className="pr-3">Status</th>
-                        <th className="pr-3">Batch Rank</th>
-                        <th className="pr-3">Speed Pts</th>
-                        <th className="pr-3">Elapsed</th>
-                        <th>Lockouts</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {r2Sessions.map((s: any) => (
-                        <tr key={s.team_code} className="border-b border-slateborder/50">
-                          <td className="py-2.5 pr-3 font-bold text-white">
-                            {s.team_code} — {s.team_name}
-                          </td>
-                          <td className="pr-3 text-slate-200">{s.status}</td>
-                          <td className="pr-3 text-avengergold">{s.heat_position ? `#${s.heat_position}` : '—'}</td>
-                          <td className="pr-3 font-bold text-latveria">+{Number(s.speed_points ?? 0)}</td>
-                          <td className="pr-3 text-slate-200">{s.elapsed_ms ? `${(s.elapsed_ms / 1000).toFixed(2)}s` : '—'}</td>
-                          <td className="text-[#FECDD3]">{s.lockout_count ?? 0}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </details>
-            )}
-
+            <div className="command-surface rounded-2xl border border-arcblue/45 p-5 space-y-1.5">
+              <h2 className="font-display text-lg font-bold uppercase text-arcblue">
+                Round 2 — Live Ultron Breach (100% Auto-Scored)
+              </h2>
+              <p className="text-xs text-slate-300">
+                All 6 sequential secret-phrase stages are validated and scored automatically on exact standalone AI match. Manual judge evaluation has been removed for Round 2.
+              </p>
+            </div>
             {renderStandingsCard(2, 'Round 2 Live & Official Standings')}
           </div>
         )}
 
-        {/* ROUND 3 */}
+        {/* ROUND 3 (CASE 1 JUDGE ONLY + AUTO CASES 2–4 & 6-IMAGE TRIAGE) */}
         {tab === 'r3' && (
           <div className="space-y-5">
             <Round3JudgeConsole
@@ -771,42 +730,6 @@ export const BlindJudgePortal: React.FC<{
                 setError(e);
               }}
             />
-
-            {r3Queue.length > 0 && (
-              <details className="command-surface rounded-2xl border border-slateborder p-4 space-y-3">
-                <summary className="cursor-pointer font-mono text-xs font-bold text-slate-200">
-                  Legacy Dossier Records Queue ({r3Queue.length} • Verified {r3ReviewedCount}/{r3Queue.length})
-                </summary>
-                <div className="pt-2 space-y-3">
-                  {r3Queue.map((item, idx) => (
-                    <form
-                      key={item.answer_id}
-                      onSubmit={(e) => void saveR3Review(item, e)}
-                      className="command-surface rounded-2xl border border-slateborder p-5 space-y-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs text-purple-200">
-                        <span>
-                          #{idx + 1} • RECORD {item.display_code} • Status: {item.auto_match_status} • Pick:{' '}
-                          <strong>{item.selected_classification}</strong> (Key: {item.correct_classification})
-                        </span>
-                        <span>
-                          Auto: {item.classification_pts}/{item.max_classification_pts} | Max Anom: {item.max_anomaly_pts} | Max Exp:{' '}
-                          {item.max_explanation_pts}
-                        </span>
-                      </div>
-                      <div className="grid gap-3 sm:grid-cols-3 text-xs">
-                        <input name="anomalyPts" type="number" step="0.5" min="0" max={item.max_anomaly_pts} defaultValue={item.anomaly_pts} className="command-inset rounded-lg p-2 text-white" />
-                        <input name="explanationPts" type="number" step="0.5" min="0" max={item.max_explanation_pts} defaultValue={item.explanation_pts} className="command-inset rounded-lg p-2 text-white" />
-                        <input name="comment" defaultValue={item.judge_comment ?? ''} placeholder="Judge Note" className="command-inset rounded-lg p-2 text-white" />
-                      </div>
-                      <button type="submit" className="rounded-lg bg-purple-500 px-4 py-2 font-mono text-xs font-bold text-white hover:bg-purple-400">
-                        Verify &amp; Save Score
-                      </button>
-                    </form>
-                  ))}
-                </div>
-              </details>
-            )}
 
             {renderStandingsCard(3, 'Official Round 3 Standings (Published)')}
           </div>
@@ -910,7 +833,7 @@ export const BlindJudgePortal: React.FC<{
           </div>
         )}
 
-        {/* ROUND 5 */}
+        {/* ROUND 5 (100% AUTO-SCORED — NO JUDGE CONTROLS) */}
         {tab === 'r5' && (
           <div className="space-y-5">
             {pulse?.champion && (
@@ -922,25 +845,14 @@ export const BlindJudgePortal: React.FC<{
               </div>
             )}
 
-            {snapshot?.activeDoomDecree && (
-              <div className="flex items-center gap-2 rounded-xl border border-crimson bg-crimson/20 px-4 py-2.5 font-mono text-xs text-[#FFE4E6]">
-                <AlertTriangle className="h-4 w-4 text-avengergold" />
-                <span>
-                  DOOM DECREE ACTIVE: <strong>{snapshot.activeDoomDecree.title}</strong> — {snapshot.activeDoomDecree.description}
-                </span>
-              </div>
-            )}
-
-            <Round5JudgeConsole
-              onNotice={(m) => {
-                setError('');
-                setMsg(m);
-              }}
-              onError={(e) => {
-                setMsg('');
-                setError(e);
-              }}
-            />
+            <div className="command-surface rounded-2xl border border-avengergold/45 p-5 space-y-1.5">
+              <h2 className="font-display text-lg font-bold uppercase text-avengergold">
+                Round 5 — Doomsday Vault (100% Auto-Scored)
+              </h2>
+              <p className="text-xs text-slate-300">
+                All five Vault gates (Frame Breaker, Riddles of Doom, Keypad Signal, Timeline Tangle, and Imposter Identification) are server-validated and scored automatically. Manual judge evaluation is disabled.
+              </p>
+            </div>
 
             {renderStandingsCard(5, 'Round 5 Live & Official Standings')}
           </div>

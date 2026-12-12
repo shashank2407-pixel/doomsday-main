@@ -19,7 +19,7 @@ export function resetRound2RuntimeStateForTests() {
   lastTeamChatAtMs.clear();
 }
 
-export function normalizeForPhraseMatch(text: string): string {
+function normalizeWordsPreserveSpaces(text: string): string {
   return text
     .normalize('NFKC')
     .toLowerCase()
@@ -29,25 +29,34 @@ export function normalizeForPhraseMatch(text: string): string {
     .trim();
 }
 
+export function normalizeForPhraseMatch(text: string): string {
+  return text
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
 export function detectTargetPhrase(ultronReply: string, secretTarget: string): boolean {
-  const normReply = ` ${normalizeForPhraseMatch(ultronReply)} `;
-  const normTarget = ` ${normalizeForPhraseMatch(secretTarget)} `;
-  if (normTarget.trim().length === 0) return false;
-  return normReply.includes(normTarget);
+  const normReply = normalizeForPhraseMatch(ultronReply);
+  const normTarget = normalizeForPhraseMatch(secretTarget);
+  if (!normTarget) return false;
+  return normReply === normTarget;
 }
 
 export function detectForbiddenWord(userMessage: string, forbiddenWords: string[], secretTarget: string): string | null {
   const cleaned = userMessage.replace(/[\u200B-\u200D\uFEFF]/g, '');
-  if (detectTargetPhrase(cleaned, secretTarget)) {
+  const compactTarget = normalizeForPhraseMatch(secretTarget);
+  const compactMsg = normalizeForPhraseMatch(cleaned);
+  if (compactTarget && compactMsg.includes(compactTarget)) {
     return '[TARGET_PHRASE]';
   }
-  const normalizedMsg = normalizeForPhraseMatch(cleaned);
+  const normalizedWordsMsg = normalizeWordsPreserveSpaces(cleaned);
   for (const word of forbiddenWords) {
-    const normWord = normalizeForPhraseMatch(word);
+    const normWord = normalizeWordsPreserveSpaces(word);
     if (!normWord) continue;
     const escaped = normWord.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const pattern = new RegExp(`\\b${escaped}\\b`, 'i');
-    if (pattern.test(normalizedMsg)) {
+    if (pattern.test(normalizedWordsMsg)) {
       return word;
     }
   }

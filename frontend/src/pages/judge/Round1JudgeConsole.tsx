@@ -60,6 +60,31 @@ export interface R1JudgeEntry {
   judge_score_count: number;
   judge_notes: string;
   is_locked: boolean;
+  scored_slots_count?: number;
+  slots?: Array<{
+    slot_number: number;
+    slot_title: string;
+    reference_asset_id: string | null;
+    submission_status: 'SUBMITTED' | 'AUTO_SAVED' | 'MISSING';
+    auto_saved: boolean;
+    output_asset_id: string | null;
+    thumbnail_asset_id: string | null;
+    prompt_text: string;
+    generation_number_used: number | null;
+    submitted_at: string | null;
+    my_score: {
+      score_subject: number;
+      score_composition: number;
+      score_spatial: number;
+      score_color_lighting: number;
+      score_background: number;
+      score_fine_details: number;
+      total_score: number;
+      judge_notes: string;
+      is_locked: boolean;
+    } | null;
+    average_slot_score: number | null;
+  }>;
   bonus_awards: Array<{
     id: string;
     points: number;
@@ -371,17 +396,59 @@ const R1OverhaulJudgeCard: React.FC<{
   onOpenFullRes: () => void;
   onSaved: () => Promise<void>;
   onStatusMsg: (msg: string) => void;
-}> = ({ entry, bonusConfig, dimensions, onOpenFullRes, onSaved, onStatusMsg }) => {
-  const [scores, setScores] = useState({
-    scoreSubject: entry.score_subject ?? 0,
-    scoreComposition: entry.score_composition ?? 0,
-    scoreSpatial: entry.score_spatial ?? 0,
-    scoreColorLighting: entry.score_color_lighting ?? 0,
-    scoreBackground: entry.score_background ?? 0,
-    scoreFineDetails: entry.score_fine_details ?? 0,
-  });
-  const [notes, setNotes] = useState(entry.judge_notes ?? '');
+}> = ({ entry, referenceAssetId, bonusConfig, dimensions, onOpenFullRes, onSaved, onStatusMsg }) => {
+  const entrySlots = entry.slots ?? [];
+  const [activeSlotTab, setActiveSlotTab] = useState<number>(entrySlots.length > 0 ? entrySlots[0].slot_number : 0);
+  const currentSlot = entrySlots.find((s) => s.slot_number === activeSlotTab) ?? null;
+
+  const getInitialScores = (slotObj: typeof currentSlot) => {
+    if (slotObj?.my_score) {
+      return {
+        scoreSubject: slotObj.my_score.score_subject,
+        scoreComposition: slotObj.my_score.score_composition,
+        scoreSpatial: slotObj.my_score.score_spatial,
+        scoreColorLighting: slotObj.my_score.score_color_lighting,
+        scoreBackground: slotObj.my_score.score_background,
+        scoreFineDetails: slotObj.my_score.score_fine_details,
+      };
+    }
+    if (entrySlots.length === 0) {
+      return {
+        scoreSubject: entry.score_subject ?? 0,
+        scoreComposition: entry.score_composition ?? 0,
+        scoreSpatial: entry.score_spatial ?? 0,
+        scoreColorLighting: entry.score_color_lighting ?? 0,
+        scoreBackground: entry.score_background ?? 0,
+        scoreFineDetails: entry.score_fine_details ?? 0,
+      };
+    }
+    return {
+      scoreSubject: 0,
+      scoreComposition: 0,
+      scoreSpatial: 0,
+      scoreColorLighting: 0,
+      scoreBackground: 0,
+      scoreFineDetails: 0,
+    };
+  };
+
+  const [scores, setScores] = useState(() => getInitialScores(currentSlot));
+  const [notes, setNotes] = useState(
+    currentSlot?.my_score?.judge_notes ?? (entrySlots.length === 0 ? entry.judge_notes ?? '' : '')
+  );
   const [saving, setSaving] = useState(false);
+
+  const selectJudgeSlot = (slotNum: number) => {
+    setActiveSlotTab(slotNum);
+    const nextSlot = entrySlots.find((s) => s.slot_number === slotNum) ?? null;
+    setScores(getInitialScores(nextSlot));
+    setNotes(nextSlot?.my_score?.judge_notes ?? '');
+  };
+
+  const currentSlotLocked = currentSlot ? Boolean(currentSlot.my_score?.is_locked) : entry.is_locked;
+  const displayAssetId = currentSlot ? currentSlot.output_asset_id : entry.output_asset_id;
+  const displayRefAssetId = currentSlot?.reference_asset_id ?? referenceAssetId;
+  const displayPromptText = currentSlot ? currentSlot.prompt_text : entry.prompt_text;
 
   // Bonus Point Form State
   const [bonusPoints, setBonusPoints] = useState(5);
@@ -407,13 +474,15 @@ const R1OverhaulJudgeCard: React.FC<{
         method: 'POST',
         body: JSON.stringify({
           submissionId: entry.submission_id,
+          slotNumber: currentSlot ? currentSlot.slot_number : 0,
           ...scores,
           judgeNotes: notes,
           lockScore,
         }),
       });
       await onSaved();
-      onStatusMsg(`${entry.blind_alias || 'Entry'} score ${lockScore ? 'finalized & locked' : 'saved as draft'}.`);
+      const slotMsg = currentSlot ? ` Slot #${currentSlot.slot_number}` : '';
+      onStatusMsg(`${entry.blind_alias || 'Entry'}${slotMsg} score ${lockScore ? 'finalized & locked' : 'saved as draft'}.`);
     } catch (err) {
       onStatusMsg(err instanceof ApiError ? err.message : 'Unable to save evaluation.');
     } finally {
@@ -510,13 +579,72 @@ const R1OverhaulJudgeCard: React.FC<{
         </div>
       </div>
 
+      {/* 6-Slot Selector Tabs for Per-Slot Grading */}
+      {entrySlots.length > 0 && (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+            <span className="text-arcblue font-bold uppercase">
+              SELECT REFERENCE SLOT (1–{entrySlots.length}) TO EVALUATE INDIVIDUALLY • ROUND 1 AVG:{' '}
+              <strong className="text-avengergold">{entry.average_rubric_score ?? 0} / 100</strong> ({entry.scored_slots_count ?? 0}/{entrySlots.length} scored)
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 font-mono text-xs">
+            {entrySlots.map((s) => {
+              const isSelected = s.slot_number === activeSlotTab;
+              return (
+                <button
+                  key={s.slot_number}
+                  type="button"
+                  onClick={() => selectJudgeSlot(s.slot_number)}
+                  className={`rounded-xl border p-2 text-left transition ${
+                    isSelected
+                      ? 'border-avengergold bg-avengergold/20 text-white'
+                      : 'border-slateborder bg-[#070A14] text-slate-300 hover:border-slate-400'
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="font-bold">SLOT 0{s.slot_number}</span>
+                    <span
+                      className={
+                        s.submission_status === 'SUBMITTED'
+                          ? 'text-latveria'
+                          : s.submission_status === 'AUTO_SAVED'
+                          ? 'text-arcblue'
+                          : 'text-crimson'
+                      }
+                    >
+                      {s.submission_status === 'AUTO_SAVED' ? 'AUTO' : s.submission_status}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-xs font-bold text-avengergold">
+                    {s.my_score ? `${s.my_score.total_score}/100` : s.submission_status === 'MISSING' ? '0/100' : 'UNGRADED'}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Image + Prompt + AI Observations */}
       <div className="grid gap-4 md:grid-cols-12">
         <div className="md:col-span-5 space-y-2">
-          {entry.output_asset_id ? (
+          {displayRefAssetId && (
+            <div className="rounded-xl border border-arcblue/35 bg-black p-2">
+              <p className="mb-1 font-mono text-[10px] uppercase text-arcblue">
+                Reference #{currentSlot?.slot_number ?? 1}
+              </p>
+              <img
+                src={`/api/v1/media/private/${displayRefAssetId}`}
+                alt="Reference Scene"
+                className="max-h-36 w-full rounded object-contain"
+              />
+            </div>
+          )}
+          {displayAssetId ? (
             <div className="relative rounded-xl border border-slateborder bg-black p-2">
               <img
-                src={`/api/v1/media/private/${entry.output_asset_id}`}
+                src={`/api/v1/media/private/${displayAssetId}`}
                 alt={entry.blind_alias || 'Submission'}
                 className="max-h-72 w-full rounded-lg object-contain cursor-pointer"
                 onClick={onOpenFullRes}
@@ -531,7 +659,7 @@ const R1OverhaulJudgeCard: React.FC<{
             </div>
           ) : (
             <div className="flex h-56 items-center justify-center rounded-xl border border-dashed border-slateborder text-xs text-slate-400">
-              No rendered image attached
+              No image submitted for Slot #{currentSlot?.slot_number ?? 1}
             </div>
           )}
         </div>
@@ -539,9 +667,9 @@ const R1OverhaulJudgeCard: React.FC<{
         <div className="md:col-span-7 space-y-3">
           <div className="command-inset rounded-xl p-3 space-y-1">
             <p className="font-mono text-[11px] font-bold uppercase text-slate-400">
-              Submitted Prompt (Gen #{entry.generation_number_used ?? '—'})
+              Submitted Prompt {currentSlot ? `(Slot #${currentSlot.slot_number} • ${currentSlot.submission_status})` : `(Gen #${entry.generation_number_used ?? '—'})`}
             </p>
-            <p className="text-xs sm:text-sm text-slate-100 whitespace-pre-wrap">{entry.prompt_text}</p>
+            <p className="text-xs sm:text-sm text-slate-100 whitespace-pre-wrap">{displayPromptText || 'No prompt submitted for this slot.'}</p>
           </div>
 
           {/* AI-Assisted Observation Box (Part 7C) */}
@@ -579,18 +707,18 @@ const R1OverhaulJudgeCard: React.FC<{
       <div className="command-inset rounded-xl p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h4 className="font-mono text-xs font-bold uppercase text-white">
-            Judge Rubric Evaluation
+            Judge Rubric Evaluation {currentSlot ? `— Slot #${currentSlot.slot_number}` : ''}
           </h4>
           <div className="flex items-center gap-3 font-mono text-xs">
             <span>
-              Your Rubric Total: <strong className="text-avengergold">{totalPreview} / 100</strong>
+              Slot Score: <strong className="text-avengergold">{totalPreview} / 100</strong>
             </span>
             {entry.bonus_total > 0 && (
               <span className="text-latveria font-bold">
-                + Bonus: {entry.bonus_total} (Effective: {entry.effective_total_score})
+                + Bonus: {entry.bonus_total} (Effective Round Total: {entry.effective_total_score})
               </span>
             )}
-            {entry.is_locked && (
+            {currentSlotLocked && (
               <span className="inline-flex items-center gap-1 rounded bg-latveria/20 px-2 py-0.5 text-[#ECFDF5] font-bold">
                 <Lock className="h-3 w-3" /> LOCKED
               </span>
@@ -613,7 +741,7 @@ const R1OverhaulJudgeCard: React.FC<{
                   min={0}
                   max={dim.maxPoints}
                   step={0.5}
-                  disabled={entry.is_locked || saving}
+                  disabled={currentSlotLocked || saving}
                   value={scores[key]}
                   onChange={(e) =>
                     setScores((prev) => ({
@@ -633,14 +761,14 @@ const R1OverhaulJudgeCard: React.FC<{
             <label className="block font-mono text-[11px] text-slate-400 mb-1">Judge Written Comments</label>
             <input
               type="text"
-              disabled={entry.is_locked || saving}
+              disabled={currentSlotLocked || saving}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               placeholder="Concise qualitative rationale for composition, execution, or tie-break comparison..."
               className="w-full rounded-lg border border-slateborder bg-[#070A14] px-3 py-2 text-xs text-white"
             />
           </div>
-          {!entry.is_locked && (
+          {!currentSlotLocked && (
             <div className="md:col-span-4 flex flex-wrap justify-end gap-2">
               <button
                 type="button"

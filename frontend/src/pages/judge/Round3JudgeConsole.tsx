@@ -90,7 +90,7 @@ export const Round3JudgeConsole: React.FC<{ onNotice?: (m: string) => void; onEr
             Round 3 — Avengers Intelligence Bureau Judge Evaluation Desk
           </h2>
           <p className="text-xs text-slate-300 mt-1">
-            Review both Part I (10-Image Triage classifications, 40 pts auto-graded) and Part II (Cases 1–5 Overlay &amp; Bureau Forensics, 100 pts).
+            Judges evaluate ONLY Case 1 (Visual Overlay + Technical Explanation, 0–25 pts). The 6-Image Triage &amp; Cases 2–4 are 100% auto-scored!
           </p>
         </div>
         <div className="flex rounded-lg border border-slateborder bg-[#070A14] p-1 font-mono text-xs">
@@ -99,14 +99,14 @@ export const Round3JudgeConsole: React.FC<{ onNotice?: (m: string) => void; onEr
             onClick={() => setViewMode('BUREAU')}
             className={`rounded px-3 py-1 font-bold ${viewMode === 'BUREAU' ? 'bg-purple-500 text-white' : 'text-slate-300'}`}
           >
-            Part II: Cases 1–5 Overlay ({list.length})
+            Case 1 Judge Queue
           </button>
           <button
             type="button"
             onClick={() => setViewMode('TRIAGE')}
             className={`rounded px-3 py-1 font-bold ${viewMode === 'TRIAGE' ? 'bg-avengergold text-obsidian' : 'text-slate-300'}`}
           >
-            Part I: 10-Image Triage ({dossierSummary?.submissions.length ?? 0})
+            6-Image Triage ({dossierSummary?.submissions.length ?? 0})
           </button>
         </div>
       </div>
@@ -115,11 +115,11 @@ export const Round3JudgeConsole: React.FC<{ onNotice?: (m: string) => void; onEr
         <div className="command-surface rounded-2xl border border-avengergold/45 p-5 space-y-4 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-mono font-bold text-avengergold">
-              PART I — 10-IMAGE AUTHENTIC vs COMPROMISED TRIAGE ({dossierSummary?.totalImages ?? 0} Active Records • Max {dossierSummary?.maxClassificationScore ?? 40} Pts)
+              6-IMAGE AUTHENTIC vs COMPROMISED TRIAGE ({dossierSummary?.totalImages ?? 6} Active Records • Max {dossierSummary?.maxClassificationScore ?? 30} Pts)
             </span>
           </div>
           {!dossierSummary || dossierSummary.submissions.length === 0 ? (
-            <p className="text-slate-300">No squads have saved 10-image triage classifications yet.</p>
+            <p className="text-slate-300">No squads have saved 6-image triage classifications yet.</p>
           ) : (
             <div className="space-y-3">
               {dossierSummary.submissions.map((sub) => (
@@ -168,9 +168,9 @@ export const Round3JudgeConsole: React.FC<{ onNotice?: (m: string) => void; onEr
                 </span>
               </div>
               <div className="mt-1 flex justify-between font-mono text-[10px] text-slate-300">
-                <span>Layer A: {s.deterministicScore}/52 • AI: {s.aiGradingStatus}</span>
+                <span>Cases 2–4 Auto: {s.deterministicScore}/75 • AI: {s.aiGradingStatus}</span>
                 <strong className="text-avengergold">
-                  {s.finalTotalScore !== null ? `${s.finalTotalScore}/100` : 'Unconfirmed'}
+                  {s.finalTotalScore !== null ? `${s.finalTotalScore}/100` : 'Needs Case 1 Grade'}
                 </strong>
               </div>
             </button>
@@ -194,7 +194,7 @@ export const Round3JudgeConsole: React.FC<{ onNotice?: (m: string) => void; onEr
                   </p>
                 </div>
                 <div className="text-right font-mono">
-                  <p className="text-[10px] text-slate-400">DET ({detTotal}/52) + JUDGE ({freeTotal}/48)</p>
+                  <p className="text-[10px] text-slate-400">CASES 2–4 AUTO ({detTotal}/75) + CASE 1 JUDGE ({freeTotal}/25)</p>
                   <p className="text-xl font-black text-latveria">{projectedGrand} / 100</p>
                 </div>
               </div>
@@ -205,44 +205,46 @@ export const Round3JudgeConsole: React.FC<{ onNotice?: (m: string) => void; onEr
                 </div>
               )}
 
-              {/* Layer A Breakdown Summary */}
+              {/* Automated Cases 2–4 Breakdown Summary */}
               <div className="command-surface rounded-2xl border border-slateborder p-4 space-y-2">
-                <p className="font-mono font-bold text-sky-300">LAYER A — DETERMINISTIC BREAKDOWN ({detTotal} / 52)</p>
-                <div className="grid gap-2 sm:grid-cols-5 font-mono text-[11px]">
-                  {[1, 2, 3, 4, 5].map((n) => {
+                <p className="font-mono font-bold text-sky-300">AUTOMATED OBJECTIVE BREAKDOWN — CASES 2–4 ({detTotal} / 75)</p>
+                <div className="grid gap-2 sm:grid-cols-4 font-mono text-[11px]">
+                  {[1, 2, 3, 4].map((n) => {
                     const b = detail.submission.deterministicBreakdown?.[`case${n}`] ?? {};
                     return (
                       <div key={n} className="rounded border border-slateborder bg-[#070A14] p-2">
                         <p className="text-slate-400">Case {n}</p>
-                        <p className="font-bold text-white">{b.subtotalDeterministic ?? 0} / {b.maxDeterministic ?? 0}</p>
-                        {n === 3 && <p className="text-[10px] text-sky-300">{b.correctPairs ?? 0}/15 pairs</p>}
-                        {n === 5 && <p className="text-[10px] text-emerald-300">{b.validDistinctRefCount ?? 0} valid refs</p>}
+                        {n === 1 ? (
+                          <p className="font-bold text-avengergold">Judge Evaluated (0–25)</p>
+                        ) : (
+                          <>
+                            <p className="font-bold text-white">{b.subtotalDeterministic ?? 0} / {b.maxDeterministic ?? 25}</p>
+                            {n === 3 && <p className="text-[10px] text-sky-300">{b.correctPairs ?? 0}/15 pairs</p>}
+                          </>
+                        )}
                       </div>
                     );
                   })}
                 </div>
               </div>
 
-              {/* Layer B Criteria (AI Suggestion + Judge Score Controls) */}
+              {/* Case 1 Visual Overlay Reference + Judge Evaluation (0-25 pts) */}
               <div className="command-surface rounded-2xl border border-slateborder p-5 space-y-3">
                 <div className="flex items-center justify-between font-mono font-bold text-purple-200">
-                  <span className="flex items-center gap-1.5"><Sparkles className="h-4 w-4" /> LAYER B — REASONING CRITERIA (PROVISIONAL AI + JUDGE)</span>
-                  <span className="text-[11px] text-slate-300">Provider: {detail.submission.aiProvisional?.providerUsed ?? detail.submission.aiGradingStatus}</span>
+                  <span className="flex items-center gap-1.5"><Sparkles className="h-4 w-4" /> CASE 1 ONLY — TECHNICAL FORENSIC EXPLANATION (0–25 PTS)</span>
+                  <span className="text-[11px] text-slate-300">Provisional AI: {detail.submission.aiProvisional?.providerUsed ?? detail.submission.aiGradingStatus}</span>
                 </div>
 
-                {(detail.submission.aiProvisional?.criteria ?? [
-                  { criterionId: 'c1_explanation', label: 'Case 1: Explanation', maxScore: 3, relevantParticipantText: detail.submission.snapshot?.case1?.explanation || '' },
-                  { criterionId: 'c1_rendering', label: 'Case 1: Crop/Scale/Compression', maxScore: 2, relevantParticipantText: detail.submission.snapshot?.case1?.renderingDistinction || '' },
-                  { criterionId: 'c2_justification', label: 'Case 2: Justification', maxScore: 3, relevantParticipantText: detail.submission.snapshot?.case2?.justification || '' },
-                  { criterionId: 'c3_semantics', label: 'Case 3: Semantics', maxScore: 3, relevantParticipantText: detail.submission.snapshot?.case3?.timestampSemantics || '' },
-                  { criterionId: 'c3_reasoning', label: 'Case 3: Reasoning', maxScore: 4, relevantParticipantText: detail.submission.snapshot?.case3?.reasoning || '' },
-                  { criterionId: 'c4_coexistence', label: 'Case 4: Coexistence', maxScore: 5, relevantParticipantText: detail.submission.snapshot?.case4?.coexistenceAnalysis || '' },
-                  { criterionId: 'c4_reasoning', label: 'Case 4: Reasoning', maxScore: 4, relevantParticipantText: detail.submission.snapshot?.case4?.reasoning || '' },
-                  { criterionId: 'c5_conclusion', label: 'Case 5: Conclusion', maxScore: 6, relevantParticipantText: detail.submission.snapshot?.case5?.overallConclusion || '' },
-                  { criterionId: 'c5_crossCase', label: 'Case 5: Cross-Case Links', maxScore: 6, relevantParticipantText: detail.submission.snapshot?.case5?.crossCaseConnections || '' },
-                  { criterionId: 'c5_uncertainties', label: 'Case 5: Uncertainties', maxScore: 4, relevantParticipantText: detail.submission.snapshot?.case5?.remainingUncertainties || '' },
-                  { criterionId: 'c5_consistency', label: 'Case 5: Consistency', maxScore: 4, relevantParticipantText: detail.submission.snapshot?.case5?.reconstructedSequence || '' },
-                  { criterionId: 'c5_justification', label: 'Case 5: Confidence Justification', maxScore: 4, relevantParticipantText: detail.submission.snapshot?.case5?.confidenceJustification || '' },
+                {(detail.submission.aiProvisional?.criteria?.filter((c: any) => c.criterionId === 'c1_explanation') ?? [
+                  {
+                    criterionId: 'c1_explanation',
+                    label: 'Case 1: Visual Overlay Technical Explanation',
+                    maxScore: 25,
+                    relevantParticipantText:
+                      detail.submission.snapshot?.case1?.technicalExplanation ||
+                      detail.submission.snapshot?.case1?.explanation ||
+                      '',
+                  },
                 ]).map((crit: any) => (
                   <div key={crit.criterionId} className="rounded-xl border border-slateborder bg-[#070A14] p-3 space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">

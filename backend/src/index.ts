@@ -8,6 +8,7 @@ import { env } from './config/env';
 import { bootstrapInitialSuperAdmin, runMigrations } from './db/migrate';
 import { getPool } from './db/pool';
 import { startRound3DeadlineSweeper } from './services/round3BureauService';
+import { startRound1SlotSweeper } from './services/round1OverhaulService';
 import { autoFinalizeExpiredRound5Runs } from './services/round5OverhaulService';
 import { ensureDefaultRound1CuratedScene } from './routes/adminRoutes';
 import { ensureDefaultRound3DossierArchive } from './services/round3Service';
@@ -21,6 +22,7 @@ async function start() {
   }
 
   const app = createApp();
+  startRound1SlotSweeper();
   startRound3DeadlineSweeper();
   setInterval(() => {
     void autoFinalizeExpiredRound5Runs('DEADLINE_T0_REACHED').catch(() => {});

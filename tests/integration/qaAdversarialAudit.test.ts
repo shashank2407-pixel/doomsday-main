@@ -29,18 +29,10 @@ describe('QA Director — Adversarial, Concurrency, State Machine & Persistence 
       withTransaction: (fn) => pg.transaction((tx) => fn(tx as any)),
     });
 
-    const sql1 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/001_complete_schema.sql'), 'utf8');
-    const sql2 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/002_seed_defaults.sql'), 'utf8');
-    const sql3 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/003_round5_strategy.sql'), 'utf8');
-    const sql5 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/005_admin_purge_guard.sql'), 'utf8');
-    const sql6 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/006_gemini_onboarding.sql'), 'utf8');
-    const sql7 = fs.readFileSync(path.resolve(__dirname, '../../database/migrations/007_round1_overhaul.sql'), 'utf8');
-    await pg.exec(sql1);
-    await pg.exec(sql2);
-    await pg.exec(sql3);
-    await pg.exec(sql5);
-    await pg.exec(sql6);
-    await pg.exec(sql7);
+    const migrationsDir = path.resolve(__dirname, '../../database/migrations');
+    for (const mig of fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort()) {
+      await pg.exec(fs.readFileSync(path.join(migrationsDir, mig), 'utf8'));
+    }
 
     const saHash = await hashPassword('SuperSecret#2026!');
     const admHash = await hashPassword('AdminSecret#2026!');
@@ -308,6 +300,7 @@ describe('QA Director — Adversarial, Concurrency, State Machine & Persistence 
     const t1 = await loginAs('qa01', 'TeamSecret#2026!');
     const t2 = await loginAs('qa02', 'TeamSecret#2026!');
 
+    await pg.query('DELETE FROM r5_questions');
     const q5 = await admin.agent.post('/api/v1/admin/round5/questions').set('X-CSRF-Token', admin.csrf).send({
       gateNumber: 5, displayOrder: 1, promptText: 'Vault key', correctAnswer: 'VAULT-ALPHA',
     });
