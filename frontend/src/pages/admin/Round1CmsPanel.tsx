@@ -23,6 +23,7 @@ interface Round1CmsPanelProps {
   submissions?: any[];
   onUpdated: () => Promise<void>;
   onNotice: (msg: string) => void;
+  onError?: (err: string) => void;
 }
 
 const DEFAULT_RUBRIC = [
@@ -40,6 +41,7 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
   submissions,
   onUpdated,
   onNotice,
+  onError,
 }) => {
   const cfg = round1?.config_json ?? {};
   const isSuperAdmin = userRole === 'SUPER_ADMIN';
@@ -256,10 +258,13 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
         method: 'POST',
         body: JSON.stringify({ sceneId }),
       });
+      await loadCfStatus();
       await onUpdated();
       onNotice(`Round 1 Reference Scene updated to "${title}" cleanly.`);
     } catch (err) {
-      onNotice(err instanceof ApiError ? err.message : 'Unable to load curated reference scene.');
+      const msg = err instanceof ApiError ? err.message : 'Unable to load curated reference scene.';
+      if (onError) onError(msg);
+      else onNotice(msg);
     } finally {
       setSaving(false);
     }
@@ -319,22 +324,17 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
     try {
       const fd = new FormData();
       fd.append('file', file);
-      const token = sessionStorage.getItem('doomsday_csrf_token') || '';
-      const resp = await fetch(`/api/v1/admin/round1/slots/${slotNumber}/upload`, {
+      await apiRequest(`/admin/round1/slots/${slotNumber}/upload`, {
         method: 'POST',
-        credentials: 'include',
-        headers: token ? { 'x-csrf-token': token } : undefined,
         body: fd,
       });
-      if (!resp.ok) {
-        const body = await resp.json().catch(() => ({}));
-        throw new Error(body.message || `Upload failed (${resp.status})`);
-      }
       await loadCfStatus();
       await onUpdated();
       onNotice(`Uploaded custom reference image for Slot #${slotNumber}.`);
-    } catch (err: any) {
-      onNotice(err?.message || `Failed to upload image for Slot #${slotNumber}.`);
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : `Failed to upload image for Slot #${slotNumber}.`;
+      if (onError) onError(msg);
+      else onNotice(msg);
     } finally {
       setSlotBusy(null);
     }
@@ -423,6 +423,7 @@ export const Round1CmsPanel: React.FC<Round1CmsPanelProps> = ({
                     className="hidden"
                     onChange={(e) => {
                       const f = e.target.files?.[0];
+                      e.target.value = '';
                       if (f) void handleUploadSlotImage(slot.slot_number, f);
                     }}
                   />

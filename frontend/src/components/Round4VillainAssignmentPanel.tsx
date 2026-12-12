@@ -11,7 +11,7 @@ import {
   Unlock,
   UploadCloud,
 } from 'lucide-react';
-import { apiRequest, ApiError } from '../api/httpClient';
+import { apiRequest, ApiError, getCsrfToken } from '../api/httpClient';
 
 function readCookie(name: string): string | null {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -83,7 +83,7 @@ export const Round4VillainAssignmentPanel: React.FC<{
       fd.append('villainTitle', villainTitle.trim());
       if (replaceId) fd.append('replacePortraitId', replaceId);
 
-      const csrf = readCookie('doomsday_csrf');
+      const csrf = getCsrfToken() || readCookie('doomsday_csrf');
       const res = await new Promise<any>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', '/api/v1/admin/round4/villains/portraits', true);

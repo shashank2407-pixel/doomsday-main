@@ -380,6 +380,10 @@ export const CmsManager: React.FC = () => {
           setError('');
           setMsg(text);
         }}
+        onError={(errText) => {
+          setMsg('');
+          setError(errText);
+        }}
       />
 
       <Round2CmsPanel
